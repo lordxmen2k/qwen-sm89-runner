@@ -22,6 +22,7 @@ members = [
   "crates/model",
   "crates/kernels",
   "crates/engine",
+  "xtask",
 ]
 
 [workspace.package]
@@ -35,3 +36,14 @@ half = "2"
 rayon = "1"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+# cudarc 0.19 needs exactly one linking mode (dynamic-loading keeps the build
+# free of cuda.lib and of the CUDA Toolkit) plus one cuda-XXXXX feature, which
+# selects the driver-API bindings. cuda-12080 matches the toolkit the committed
+# PTX is generated with; the driver itself is newer and backward compatible.
+cudarc = { version = "0.19", default-features = false, features = [
+  "std",
+  "driver",
+  "nvrtc",
+  "dynamic-loading",
+  "cuda-12080",
+] }

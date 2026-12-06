@@ -1,6 +1,8 @@
 pub mod cpu_ref;
+pub mod cuda;
 
 pub use cpu_ref::{CpuBuf, CpuRefBackend};
+pub use cuda::{CudaBackend, CudaBuf};
 
 use thiserror::Error;
 
