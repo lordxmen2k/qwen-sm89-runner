@@ -135,14 +135,23 @@ pub fn gguf_bytes_with_data(kv: &[(&str, Value)], tensors: &[TensorSpec], alignm
 /// 2 kv heads, head dim 16, ffn 128, vocab 32. All tensors are F32.
 /// fill receives the element count of each tensor and returns its raw bytes.
 pub fn qwen3_fixture_with(mut fill: impl FnMut(u64) -> Vec<u8>) -> Vec<u8> {
+    qwen3_fixture_with_vocab(32, false, &mut fill)
+}
+
+/// The same model, with a vocabulary of the given size and, when it is asked
+/// for, a byte-level tokenizer in the metadata.
+fn qwen3_fixture_with_vocab(
+    vocab: u64,
+    with_tokenizer: bool,
+    fill: &mut dyn FnMut(u64) -> Vec<u8>,
+) -> Vec<u8> {
     let hidden = 64u64;
     let ffn = 128u64;
-    let vocab = 32u64;
     let q_dim = 64u64;
     let kv_dim = 32u64;
     let head_dim = 16u64;
 
-    let kv = vec![
+    let mut kv = vec![
         ("general.architecture", Value::String("qwen3".into())),
         ("general.alignment", Value::U32(32)),
         ("qwen3.block_count", Value::U32(2)),
@@ -155,6 +164,15 @@ pub fn qwen3_fixture_with(mut fill: impl FnMut(u64) -> Vec<u8>) -> Vec<u8> {
         ("qwen3.rope.dimension_count", Value::U32(head_dim as u32)),
         ("qwen3.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
     ];
+    if with_tokenizer {
+        kv.push(("tokenizer.ggml.model", Value::String("gpt2".into())));
+        kv.push(("tokenizer.ggml.tokens", Value::Array(byte_vocabulary())));
+        kv.push((
+            "tokenizer.ggml.token_type",
+            Value::Array(vec![Value::I32(1); BYTE_VOCABULARY]),
+        ));
+        kv.push(("tokenizer.ggml.merges", Value::Array(Vec::new())));
+    }
 
     let mut specs: Vec<TensorSpec> = Vec::new();
     let mut push = |name: String, dims: Vec<u64>| {
@@ -184,6 +202,18 @@ pub fn qwen3_fixture_with(mut fill: impl FnMut(u64) -> Vec<u8>) -> Vec<u8> {
     gguf_bytes_with_data(&kv_ref, &specs, 32)
 }
 
+/// The size of the byte-level vocabulary: one entry per byte.
+const BYTE_VOCABULARY: usize = 256;
+
+/// The byte-level vocabulary, in the GPT-2 byte-unicode form the tokenizer
+/// uses. A token id is the byte value of the byte it stands for.
+fn byte_vocabulary() -> Vec<Value> {
+    tokenizer::bytes_to_unicode_table()
+        .iter()
+        .map(|c| Value::String(c.to_string()))
+        .collect()
+}
+
 pub fn qwen3_fixture() -> Vec<u8> {
     qwen3_fixture_with(|count| vec![0u8; (count * 4) as usize])
 }
@@ -201,4 +231,53 @@ pub fn qwen3_fixture_seeded(seed: u32) -> Vec<u8> {
         }
         out
     })
+}
+
+/// The tiny qwen3 fixture, with a byte-level tokenizer so that a prompt can
+/// be encoded. The plain fixture carries no tokenizer metadata, and the
+/// tokenizer refuses it.
+///
+/// The vocabulary holds one entry per byte, so a token id is a byte value and
+/// the embedding matrix has one row per byte.
+pub fn qwen3_fixture_seeded_with_tokenizer(seed: u32) -> Vec<u8> {
+    let mut state = (seed as u64) | 1;
+    let mut fill = move |count: u64| {
+        let mut out = Vec::with_capacity((count * 4) as usize);
+        for _ in 0..count {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+            out.extend_from_slice(&((unit - 0.5) * 0.1).to_le_bytes());
+        }
+        out
+    };
+    qwen3_fixture_with_vocab(BYTE_VOCABULARY as u64, true, &mut fill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_ascii_string_round_trips_through_the_tokenizer() {
+        let bytes = qwen3_fixture_seeded_with_tokenizer(7);
+        let file = gguf::parse(&bytes).expect("the fixture parses");
+        let tok = tokenizer::Tokenizer::from_metadata(&file.metadata).expect("the tokenizer");
+        for text in ["hello", "hello world", "a"] {
+            let ids = tok.encode(text).expect("the text encodes");
+            assert_eq!(tok.decode(&ids).expect("the ids decode"), text);
+        }
+    }
+
+    #[test]
+    fn the_plain_fixture_carries_no_tokenizer() {
+        let bytes = qwen3_fixture_seeded(7);
+        let file = gguf::parse(&bytes).expect("the fixture parses");
+        assert!(file.metadata.get("tokenizer.ggml.tokens").is_none());
+        assert!(
+            tokenizer::Tokenizer::from_metadata(&file.metadata).is_err(),
+            "the tokenizer refuses a fixture without its metadata"
+        );
+    }
 }

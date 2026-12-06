@@ -6,4 +6,5 @@
 
 pub mod error;
 pub mod hardware;
+pub mod runtime;
 pub mod tuning;

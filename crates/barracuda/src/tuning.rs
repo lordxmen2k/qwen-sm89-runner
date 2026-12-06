@@ -20,6 +20,10 @@ const CONTEXT_LADDER: [usize; 6] = [512, 1024, 2048, 4096, 8192, 12_288];
 /// The smallest reserve the planner keeps, in bytes.
 const MIN_RESERVE: u64 = 256 * 1024 * 1024;
 
+/// The number of tokens the calibration decodes. Every measurement is taken on
+/// the same work, so the numbers are comparable.
+pub const CALIBRATION_TOKENS: usize = 16;
+
 /// Where a configuration runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
@@ -180,7 +184,9 @@ pub fn choose(candidates: &[Candidate]) -> Result<Configuration, TuningError> {
                 backend: candidate.backend,
                 ctx: candidate.ctx,
                 vram_budget_bytes: candidate.vram_budget_bytes,
-                reason: format!("fastest measured: {rate:.2} tok/s"),
+                reason: format!(
+                    "fastest measured: {rate:.2} tok/s over {CALIBRATION_TOKENS} calibration tokens"
+                ),
             })
         }
         None => {
