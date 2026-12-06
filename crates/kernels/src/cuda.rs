@@ -21,7 +21,60 @@ const KERNEL_NAMES: &[&str] = &[
     "gemv_q4_k",
     "gemv_q6_k",
     "gemv_iq4_xs",
+    "gather_f32",
+    "gather_f16",
+    "gather_q4_k",
+    "gather_q6_k",
+    "gather_iq4_xs",
+    "rmsnorm",
+    "rmsnorm_heads",
+    "rope_neox",
+    "attention_decode_f16",
+    "softmax_inplace",
+    "silu_mul",
+    "add",
+    "kv_write_f16",
 ];
+
+/// Block size for every kernel that uses a shared-memory tree reduction.
+/// It must be a power of two.
+const REDUCE_BLOCK: u32 = 256;
+
+/// The most dynamic shared memory a block may ask for without an opt-in.
+/// 48 KB is the limit on sm_89, and it caps the attention context.
+const MAX_SHARED_BYTES: usize = 48 * 1024;
+
+/// Multiply a list of counts into a byte count. A size that cannot even be
+/// computed is a caller error, so it is reported instead of overflowing.
+fn byte_count(counts: &[usize], what: &str) -> Result<usize, KernelError> {
+    let mut total: usize = 1;
+    for c in counts {
+        total = total.checked_mul(*c).ok_or_else(|| {
+            KernelError::Backend(format!("{what}: the size does not fit in a usize"))
+        })?;
+    }
+    Ok(total)
+}
+
+/// Refuse a buffer that is too small for the kernel that would read it.
+fn need(buf: &CudaBuf, name: &'static str, want: usize) -> Result<(), KernelError> {
+    if buf.data.len() < want {
+        Err(KernelError::BadSize {
+            name,
+            got: buf.data.len(),
+            want,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// A count that has to fit in a kernel argument. A count that does not fit
+/// would be truncated silently, so it is refused instead.
+fn as_u32(count: usize, what: &str) -> Result<u32, KernelError> {
+    u32::try_from(count)
+        .map_err(|_| KernelError::Backend(format!("{what}: {count} does not fit in a u32")))
+}
 
 /// A device buffer addressed in bytes. f32 arrays are len * 4 little-endian
 /// bytes, quantized weights are raw block bytes, the KV cache is f16 bytes —
@@ -199,7 +252,7 @@ impl CudaBackend {
         addend: f32,
     ) -> Result<(), KernelError> {
         let f = self.func("vecadd_scale")?;
-        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let cfg = LaunchConfig::for_num_elems(as_u32(n, "kv thread count")?);
         let n_u32 = n as u32;
         let mut builder = self.stream.launch_builder(f);
         builder.arg(&input.data);
@@ -303,7 +356,7 @@ impl Backend for CudaBackend {
         // The builder keeps a pointer to each argument, so the scalars must
         // live until the launch.
         let rows_u32 = rows as u32;
-        let cols_u32 = cols as u32;
+        let cols_u32 = as_u32(cols, "gather cols")?;
         let mut builder = self.stream.launch_builder(f);
         builder.arg(&w.data);
         builder.arg(&x.data);
@@ -349,106 +402,396 @@ impl Backend for CudaBackend {
 
     fn gather_row(
         &self,
-        _ty: GgmlType,
-        _table: &CudaBuf,
-        _rows: usize,
-        _cols: usize,
-        _row: usize,
-        _out: &mut CudaBuf,
+        ty: GgmlType,
+        table: &CudaBuf,
+        rows: usize,
+        cols: usize,
+        row: usize,
+        out: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend("gather_row arrives in Task 14".into()))
+        let name = match ty {
+            GgmlType::F32 => "gather_f32",
+            GgmlType::F16 => "gather_f16",
+            GgmlType::Q4K => "gather_q4_k",
+            GgmlType::Q6K => "gather_q6_k",
+            GgmlType::Iq4Xs => "gather_iq4_xs",
+        };
+        if row >= rows {
+            return Err(KernelError::Backend(format!(
+                "gather_row: row {row} is outside a table of {rows} rows"
+            )));
+        }
+        if cols == 0 {
+            return Ok(());
+        }
+        // The kernels read whole ggml blocks, so a column count that is not a
+        // multiple of the block size is refused rather than truncated.
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        need(
+            table,
+            "gather table",
+            byte_count(&[rows, row_bytes], "gather table")?,
+        )?;
+        need(out, "gather out", byte_count(&[cols, 4], "gather out")?)?;
+
+        let f = self.func(name)?;
+        let cfg = LaunchConfig::for_num_elems(as_u32(cols, "gather cols")?);
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
+        let cols_u32 = as_u32(cols, "gather cols")?;
+        let row_u32 = as_u32(row, "gather row")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&table.data);
+        builder.arg(&mut out.data);
+        builder.arg(&cols_u32);
+        builder.arg(&row_u32);
+        // SAFETY: the table holds rows * byte_len(ty, cols) bytes and out holds
+        // cols floats; the kernel reads one row and writes cols floats.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!("launch {name} row={row} cols={cols}: {e}"))
+        })
     }
 
     fn rmsnorm(
         &self,
-        _x: &CudaBuf,
-        _weight: &CudaBuf,
-        _len: usize,
-        _eps: f32,
-        _out: &mut CudaBuf,
+        x: &CudaBuf,
+        weight: &CudaBuf,
+        len: usize,
+        eps: f32,
+        out: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend("rmsnorm arrives in Task 14".into()))
+        if len == 0 {
+            return Ok(());
+        }
+        need(x, "rmsnorm x", byte_count(&[len, 4], "rmsnorm x")?)?;
+        need(
+            weight,
+            "rmsnorm weight",
+            byte_count(&[len, 4], "rmsnorm weight")?,
+        )?;
+        need(out, "rmsnorm out", byte_count(&[len, 4], "rmsnorm out")?)?;
+
+        let f = self.func("rmsnorm")?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let len_u32 = as_u32(len, "length")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&weight.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        builder.arg(&eps);
+        // SAFETY: x, weight and out each hold at least len floats.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch rmsnorm len={len}: {e}")))
     }
 
     fn rmsnorm_heads(
         &self,
-        _x: &mut CudaBuf,
-        _weight: &CudaBuf,
-        _heads: usize,
-        _head_dim: usize,
-        _eps: f32,
+        x: &mut CudaBuf,
+        weight: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend(
-            "rmsnorm_heads arrives in Task 14".into(),
-        ))
+        if heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        need(
+            x,
+            "qk norm x",
+            byte_count(&[heads, head_dim, 4], "qk norm x")?,
+        )?;
+        need(
+            weight,
+            "qk norm weight",
+            byte_count(&[head_dim, 4], "qk norm weight")?,
+        )?;
+
+        let f = self.func("rmsnorm_heads")?;
+        let cfg = LaunchConfig {
+            grid_dim: (as_u32(heads, "head count")?, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let heads_u32 = as_u32(heads, "head count")?;
+        let head_dim_u32 = as_u32(head_dim, "head dimension")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&weight.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&eps);
+        // SAFETY: x holds heads * head_dim floats and weight holds head_dim
+        // floats; the kernel rewrites x in place within those bounds.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch rmsnorm_heads heads={heads}: {e}")))
     }
 
     fn rope_neox(
         &self,
-        _x: &mut CudaBuf,
-        _heads: usize,
-        _head_dim: usize,
-        _rope_dim: usize,
-        _pos: usize,
-        _base: f32,
+        x: &mut CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        base: f32,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend("rope_neox arrives in Task 14".into()))
+        let half = rope_dim / 2;
+        if heads == 0 || half == 0 {
+            return Ok(());
+        }
+        // The kernel pairs element i with element i + rope_dim / 2 inside one
+        // head, so a rope dimension wider than the head has nowhere to go.
+        if rope_dim > head_dim {
+            return Err(KernelError::Backend(format!(
+                "rope_neox: the rope dimension {rope_dim} does not fit in a head of {head_dim}"
+            )));
+        }
+        need(x, "rope x", byte_count(&[heads, head_dim, 4], "rope x")?)?;
+
+        let f = self.func("rope_neox")?;
+        let threads = byte_count(&[heads, half], "rope thread count")?;
+        let cfg = LaunchConfig::for_num_elems(as_u32(threads, "rope thread count")?);
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
+        let heads_u32 = as_u32(heads, "head count")?;
+        let head_dim_u32 = as_u32(head_dim, "head dimension")?;
+        let rope_dim_u32 = as_u32(rope_dim, "rope dimension")?;
+        let pos_u32 = as_u32(pos, "position")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rope_dim_u32);
+        builder.arg(&pos_u32);
+        builder.arg(&base);
+        // SAFETY: the kernel touches only the first rope_dim elements of each
+        // of the heads heads, all inside x.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch rope_neox pos={pos}: {e}")))
     }
 
     fn attention_decode(
         &self,
-        _q: &CudaBuf,
-        _k: &CudaBuf,
-        _v: &CudaBuf,
-        _kv_dtype: KvDType,
-        _q_heads: usize,
-        _kv_heads: usize,
-        _head_dim: usize,
-        _pos: usize,
-        _out: &mut CudaBuf,
+        q: &CudaBuf,
+        k: &CudaBuf,
+        v: &CudaBuf,
+        kv_dtype: KvDType,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        out: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend(
-            "attention_decode arrives in Task 14".into(),
-        ))
+        if kv_dtype != KvDType::F16 {
+            return Err(KernelError::Backend(
+                "the CUDA attention kernel only supports an f16 KV cache".into(),
+            ));
+        }
+        if q_heads == 0 || kv_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let positions = pos.checked_add(1).ok_or_else(|| {
+            KernelError::Backend(format!("attention: position {pos} does not fit in a usize"))
+        })?;
+        // The score of every context position lives in shared memory, so the
+        // context is capped by what a block can hold.
+        let shared = byte_count(&[positions, 4], "attention")?;
+        if shared > MAX_SHARED_BYTES {
+            return Err(KernelError::Backend(format!(
+                "attention needs {shared} bytes of shared memory for position {pos}; \
+                 slice 1 caps the context at 12288. Use a smaller --ctx."
+            )));
+        }
+        need(
+            q,
+            "attention q",
+            byte_count(&[q_heads, head_dim, 4], "attention q")?,
+        )?;
+        need(
+            out,
+            "attention out",
+            byte_count(&[q_heads, head_dim, 4], "attention out")?,
+        )?;
+        need(
+            k,
+            "attention k",
+            byte_count(&[positions, kv_heads, head_dim, 2], "attention k")?,
+        )?;
+        need(
+            v,
+            "attention v",
+            byte_count(&[positions, kv_heads, head_dim, 2], "attention v")?,
+        )?;
+
+        let f = self.func("attention_decode_f16")?;
+        let cfg = LaunchConfig {
+            grid_dim: (as_u32(q_heads, "query head count")?, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: shared as u32,
+        };
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
+        let q_heads_u32 = as_u32(q_heads, "query head count")?;
+        let kv_heads_u32 = as_u32(kv_heads, "key value head count")?;
+        let head_dim_u32 = as_u32(head_dim, "head dimension")?;
+        let pos_u32 = as_u32(pos, "position")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&k.data);
+        builder.arg(&v.data);
+        builder.arg(&mut out.data);
+        builder.arg(&q_heads_u32);
+        builder.arg(&kv_heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&pos_u32);
+        // SAFETY: the caches hold (pos + 1) * kv_heads * head_dim f16 values,
+        // q and out hold q_heads * head_dim floats, and the launcher reserved
+        // (pos + 1) floats of shared memory for the scores.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!("launch attention_decode_f16 pos={pos}: {e}"))
+        })
     }
 
-    fn softmax_inplace(&self, _x: &mut CudaBuf, _len: usize) -> Result<(), KernelError> {
-        Err(KernelError::Backend(
-            "softmax_inplace arrives in Task 14".into(),
-        ))
+    fn softmax_inplace(&self, x: &mut CudaBuf, len: usize) -> Result<(), KernelError> {
+        if len == 0 {
+            return Ok(());
+        }
+        need(x, "softmax x", byte_count(&[len, 4], "softmax x")?)?;
+
+        let f = self.func("softmax_inplace")?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let len_u32 = as_u32(len, "length")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&len_u32);
+        // SAFETY: x holds at least len floats and the kernel stays inside them.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch softmax_inplace len={len}: {e}")))
     }
 
     fn silu_mul(
         &self,
-        _gate: &CudaBuf,
-        _up: &CudaBuf,
-        _len: usize,
-        _out: &mut CudaBuf,
+        gate: &CudaBuf,
+        up: &CudaBuf,
+        len: usize,
+        out: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend("silu_mul arrives in Task 14".into()))
+        if len == 0 {
+            return Ok(());
+        }
+        need(gate, "silu gate", byte_count(&[len, 4], "silu gate")?)?;
+        need(up, "silu up", byte_count(&[len, 4], "silu up")?)?;
+        need(out, "silu out", byte_count(&[len, 4], "silu out")?)?;
+
+        let f = self.func("silu_mul")?;
+        let cfg = LaunchConfig::for_num_elems(len as u32);
+        let len_u32 = as_u32(len, "length")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&gate.data);
+        builder.arg(&up.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        // SAFETY: gate, up and out each hold at least len floats.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch silu_mul len={len}: {e}")))
     }
 
     fn add(
         &self,
-        _a: &CudaBuf,
-        _b: &CudaBuf,
-        _len: usize,
-        _out: &mut CudaBuf,
+        a: &CudaBuf,
+        b: &CudaBuf,
+        len: usize,
+        out: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend("add arrives in Task 14".into()))
+        if len == 0 {
+            return Ok(());
+        }
+        need(a, "add a", byte_count(&[len, 4], "add a")?)?;
+        need(b, "add b", byte_count(&[len, 4], "add b")?)?;
+        need(out, "add out", byte_count(&[len, 4], "add out")?)?;
+
+        let f = self.func("add")?;
+        let cfg = LaunchConfig::for_num_elems(len as u32);
+        let len_u32 = as_u32(len, "length")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&a.data);
+        builder.arg(&b.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        // SAFETY: a, b and out each hold at least len floats.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch add len={len}: {e}")))
     }
 
     fn kv_write(
         &self,
-        _k_cache: &mut CudaBuf,
-        _v_cache: &mut CudaBuf,
-        _k: &CudaBuf,
-        _v: &CudaBuf,
-        _kv_heads: usize,
-        _key_length: usize,
-        _value_length: usize,
-        _pos: usize,
+        k_cache: &mut CudaBuf,
+        v_cache: &mut CudaBuf,
+        k: &CudaBuf,
+        v: &CudaBuf,
+        kv_heads: usize,
+        key_length: usize,
+        value_length: usize,
+        pos: usize,
     ) -> Result<(), KernelError> {
-        Err(KernelError::Backend("kv_write arrives in Task 14".into()))
+        let kdim = byte_count(&[kv_heads, key_length], "kv_write")?;
+        let vdim = byte_count(&[kv_heads, value_length], "kv_write")?;
+        let n = kdim.max(vdim);
+        if n == 0 {
+            return Ok(());
+        }
+        let positions = pos.checked_add(1).ok_or_else(|| {
+            KernelError::Backend(format!("kv_write: position {pos} does not fit in a usize"))
+        })?;
+        need(k, "kv_write k", byte_count(&[kdim, 4], "kv_write k")?)?;
+        need(v, "kv_write v", byte_count(&[vdim, 4], "kv_write v")?)?;
+        need(
+            k_cache,
+            "kv_write k_cache",
+            byte_count(&[positions, kdim, 2], "kv_write k_cache")?,
+        )?;
+        need(
+            v_cache,
+            "kv_write v_cache",
+            byte_count(&[positions, vdim, 2], "kv_write v_cache")?,
+        )?;
+
+        let f = self.func("kv_write_f16")?;
+        let cfg = LaunchConfig::for_num_elems(as_u32(n, "kv thread count")?);
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
+        let kv_heads_u32 = as_u32(kv_heads, "key value head count")?;
+        let key_length_u32 = as_u32(key_length, "key length")?;
+        let value_length_u32 = as_u32(value_length, "value length")?;
+        let pos_u32 = as_u32(pos, "position")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut k_cache.data);
+        builder.arg(&mut v_cache.data);
+        builder.arg(&k.data);
+        builder.arg(&v.data);
+        builder.arg(&kv_heads_u32);
+        builder.arg(&key_length_u32);
+        builder.arg(&value_length_u32);
+        builder.arg(&pos_u32);
+        // SAFETY: both caches hold at least (pos + 1) * dim f16 values and k, v
+        // hold at least dim floats; the kernel writes exactly one position.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch kv_write_f16 pos={pos}: {e}")))
     }
 }

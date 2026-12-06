@@ -1,0 +1,342 @@
+// Embedding gather, normalisation, RoPE, single-query GQA attention against an
+// f16 KV cache, softmax, SwiGLU, residual add and the KV cache write.
+//
+// Every kernel here has a CPU twin in crates/kernels/src/cpu_ref.rs, and that
+// twin is the oracle. Where the two could disagree on rounding, the device
+// side follows the host: the CPU reference computes `1.0 / sqrt(x)` with a
+// correctly rounded sqrt and a correctly rounded division, so the kernels use
+// `1.0f / sqrtf(x)` rather than `rsqrtf(x)`, which is only accurate to about
+// two ulp. The remaining differences are the order of the reductions, which
+// move a result by a few ulp at most.
+
+#include <math_constants.h>
+
+#include "quant_device.cuh"
+
+// ---------------------------------------------------------------- gather_row
+
+extern "C" __global__ void gather_f32(
+    const float* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int cols,
+    unsigned int row)
+{
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    out[j] = table[(size_t)row * cols + j];
+}
+
+extern "C" __global__ void gather_f16(
+    const unsigned short* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int cols,
+    unsigned int row)
+{
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    out[j] = __half2float(__ushort_as_half(table[(size_t)row * cols + j]));
+}
+
+extern "C" __global__ void gather_q4_k(
+    const unsigned char* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int cols,
+    unsigned int row)
+{
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    const unsigned int nblocks = cols / QK_K;
+    const unsigned char* blk = table + (size_t)row * nblocks * 144 + (size_t)(j / QK_K) * 144;
+    out[j] = q4k_elem(blk, (int)(j % QK_K));
+}
+
+extern "C" __global__ void gather_q6_k(
+    const unsigned char* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int cols,
+    unsigned int row)
+{
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    const unsigned int nblocks = cols / QK_K;
+    const unsigned char* blk = table + (size_t)row * nblocks * 210 + (size_t)(j / QK_K) * 210;
+    out[j] = q6k_elem(blk, (int)(j % QK_K));
+}
+
+extern "C" __global__ void gather_iq4_xs(
+    const unsigned char* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int cols,
+    unsigned int row)
+{
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    const unsigned int nblocks = cols / QK_K;
+    const unsigned char* blk = table + (size_t)row * nblocks * 136 + (size_t)(j / QK_K) * 136;
+    out[j] = iq4xs_elem(blk, (int)(j % QK_K));
+}
+
+// ------------------------------------------------------------------ rmsnorm
+
+// One block, 256 threads, tree reduction in shared memory. blockDim must be a
+// power of two; the launcher fixes it at 256.
+extern "C" __global__ void rmsnorm(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    unsigned int len,
+    float eps)
+{
+    extern __shared__ float sdata[];
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < len; i += blockDim.x) {
+        ss += x[i] * x[i];
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)len + eps);
+    for (unsigned int i = tid; i < len; i += blockDim.x) {
+        out[i] = x[i] * inv * w[i];
+    }
+}
+
+// One block per head, same reduction over head_dim elements.
+extern "C" __global__ void rmsnorm_heads(
+    float* __restrict__ x,
+    const float* __restrict__ w,
+    unsigned int heads,
+    unsigned int head_dim,
+    float eps)
+{
+    extern __shared__ float sdata[];
+    const unsigned int h = blockIdx.x;
+    if (h >= heads) {
+        return;
+    }
+    float* xh = x + (size_t)h * head_dim;
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        ss += xh[i] * xh[i];
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)head_dim + eps);
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        xh[i] = xh[i] * inv * w[i];
+    }
+}
+
+// --------------------------------------------------------------------- rope
+
+// NeoX half-split RoPE. One thread per (head, i) pair with i < rope_dim / 2.
+// The base is a parameter: a real Qwen3 model uses 1e6, not 10000.
+extern "C" __global__ void rope_neox(
+    float* __restrict__ x,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rope_dim,
+    unsigned int pos,
+    float base)
+{
+    const unsigned int half = rope_dim / 2;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) {
+        return;
+    }
+    const unsigned int h = idx / half;
+    const unsigned int i = idx % half;
+
+    const float freq = 1.0f / powf(base, 2.0f * (float)i / (float)rope_dim);
+    const float angle = (float)pos * freq;
+    const float s = sinf(angle);
+    const float c = cosf(angle);
+
+    float* xh = x + (size_t)h * head_dim;
+    const float a = xh[i];
+    const float b = xh[i + half];
+    xh[i] = a * c - b * s;
+    xh[i + half] = a * s + b * c;
+}
+
+// ---------------------------------------------------------------- attention
+
+// One block per query head. Scores for positions 0..=pos live in dynamic
+// shared memory, so the launcher must pass (pos + 1) * 4 shared bytes.
+extern "C" __global__ void attention_decode_f16(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ k_cache,
+    const unsigned short* __restrict__ v_cache,
+    float* __restrict__ out,
+    unsigned int q_heads,
+    unsigned int kv_heads,
+    unsigned int head_dim,
+    unsigned int pos)
+{
+    extern __shared__ float scores[];
+    const unsigned int h = blockIdx.x;
+    if (h >= q_heads) {
+        return;
+    }
+    const unsigned int group = q_heads / kv_heads;
+    const unsigned int kv_h = h / (group == 0u ? 1u : group);
+    const unsigned int kv_stride = kv_heads * head_dim;
+    const unsigned int n = pos + 1;
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    const float* qh = q + (size_t)h * head_dim;
+
+    for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
+        const unsigned short* krow = k_cache + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+        float dot = 0.0f;
+        for (unsigned int d = 0; d < head_dim; ++d) {
+            dot += qh[d] * __half2float(__ushort_as_half(krow[d]));
+        }
+        scores[t] = dot * scale;
+    }
+    __syncthreads();
+
+    float mx = -CUDART_INF_F;
+    for (unsigned int t = 0; t < n; ++t) {
+        mx = fmaxf(mx, scores[t]);
+    }
+    for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
+        scores[t] = expf(scores[t] - mx);
+    }
+    __syncthreads();
+
+    float sum = 0.0f;
+    for (unsigned int t = 0; t < n; ++t) {
+        sum += scores[t];
+    }
+    const float inv = 1.0f / sum;
+
+    for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (unsigned int t = 0; t < n; ++t) {
+            const unsigned short* vrow = v_cache + (size_t)t * kv_stride + (size_t)kv_h * head_dim;
+            acc += scores[t] * __half2float(__ushort_as_half(vrow[d]));
+        }
+        out[(size_t)h * head_dim + d] = acc * inv;
+    }
+}
+
+// ------------------------------------------------------------------ softmax
+
+extern "C" __global__ void softmax_inplace(float* __restrict__ x, unsigned int len) {
+    extern __shared__ float sdata[];
+    const unsigned int tid = threadIdx.x;
+
+    float mx = -CUDART_INF_F;
+    for (unsigned int i = tid; i < len; i += blockDim.x) {
+        mx = fmaxf(mx, x[i]);
+    }
+    sdata[tid] = mx;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
+        }
+        __syncthreads();
+    }
+    const float m = sdata[0];
+    __syncthreads();
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < len; i += blockDim.x) {
+        const float e = expf(x[i] - m);
+        x[i] = e;
+        sum += e;
+    }
+    sdata[tid] = sum;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / sdata[0];
+
+    for (unsigned int i = tid; i < len; i += blockDim.x) {
+        x[i] = x[i] * inv;
+    }
+}
+
+// -------------------------------------------------------------- elementwise
+
+extern "C" __global__ void silu_mul(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    const float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+extern "C" __global__ void add(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    out[i] = a[i] + b[i];
+}
+
+// ----------------------------------------------------------------- kv_write
+
+extern "C" __global__ void kv_write_f16(
+    unsigned short* __restrict__ k_cache,
+    unsigned short* __restrict__ v_cache,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    unsigned int kv_heads,
+    unsigned int key_length,
+    unsigned int value_length,
+    unsigned int pos)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int kdim = kv_heads * key_length;
+    const unsigned int vdim = kv_heads * value_length;
+    if (i < kdim) {
+        k_cache[(size_t)pos * kdim + i] = __half_as_ushort(__float2half(k[i]));
+    }
+    if (i < vdim) {
+        v_cache[(size_t)pos * vdim + i] = __half_as_ushort(__float2half(v[i]));
+    }
+}
