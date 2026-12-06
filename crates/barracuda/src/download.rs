@@ -256,16 +256,46 @@ fn file_name(name: &str) -> Result<String, DownloadError> {
 }
 
 /// The directory the models are kept in.
+///
+/// `BARRACUDA_MODELS_DIR` wins, so an operator or the installer can point the
+/// product at a directory of its own. Without it the product keeps the
+/// runner's default — `G:\models` on this machine, overridable with
+/// `QWEN_SM89_MODELS` — so a model that is already on the machine is found and
+/// never downloaded a second time.
 fn default_models_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("BARRACUDA_MODELS_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("Barracuda").join("models");
-        }
+    model_ref::default_models_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_models_dir;
+    use qwen_sm89_runner::model_ref::DEFAULT_MODELS_DIR;
+    use std::path::PathBuf;
+
+    /// The two environment variables are process-wide, so this test owns them
+    /// and no other test in this binary may read them.
+    #[test]
+    fn the_product_keeps_the_runner_default_unless_it_is_told_otherwise() {
+        std::env::remove_var("BARRACUDA_MODELS_DIR");
+        std::env::remove_var("QWEN_SM89_MODELS");
+        let expected = if cfg!(windows) {
+            PathBuf::from(DEFAULT_MODELS_DIR)
+        } else {
+            PathBuf::from("models")
+        };
+        assert_eq!(
+            default_models_dir(),
+            expected,
+            "an existing model must be found where the runner keeps it"
+        );
+
+        std::env::set_var("BARRACUDA_MODELS_DIR", r"D:\barracuda\models");
+        assert_eq!(default_models_dir(), PathBuf::from(r"D:\barracuda\models"));
+        std::env::remove_var("BARRACUDA_MODELS_DIR");
     }
-    PathBuf::from("models")
 }
