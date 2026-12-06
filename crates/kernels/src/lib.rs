@@ -24,6 +24,14 @@ pub enum KvDType {
     F32,
 }
 
+/// Largest absolute difference allowed between a CPU-reference logit and a
+/// CUDA logit during verify. f32 accumulation over 4096 terms plus FMA
+/// contraction moves logits by a few thousandths; 0.1 leaves room for that
+/// without hiding a real bug. Argmax equality is required regardless of this
+/// number, and Task 15 records the measured value so the threshold can be
+/// tightened once it is known.
+pub const VERIFY_MAX_ABS_LOGIT_DIFF: f32 = 0.1;
+
 pub trait Backend {
     type Buf;
 
