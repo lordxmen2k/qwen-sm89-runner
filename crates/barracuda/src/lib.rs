@@ -6,3 +6,4 @@
 
 pub mod error;
 pub mod hardware;
+pub mod tuning;

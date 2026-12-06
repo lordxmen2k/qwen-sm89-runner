@@ -1,0 +1,197 @@
+//! The tuning policy.
+//!
+//! The policy is a pure function: the candidate list is built in a fixed
+//! order, every candidate carries the measurement the calibration took, and the
+//! selection reads only those numbers. Nothing here touches a GPU, so the
+//! whole policy is unit tested with synthetic measurements.
+
+use model::MemoryPlan;
+use thiserror::Error;
+
+use crate::hardware::Hardware;
+
+/// The ceiling of the CUDA attention path, as recorded in the slice-1 plan
+/// notes. A candidate above it is never offered.
+pub const ATTENTION_POSITION_CAP: usize = 12_288;
+
+/// The context lengths the candidate list is built from.
+const CONTEXT_LADDER: [usize; 6] = [512, 1024, 2048, 4096, 8192, 12_288];
+
+/// The smallest reserve the planner keeps, in bytes.
+const MIN_RESERVE: u64 = 256 * 1024 * 1024;
+
+/// Where a configuration runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendChoice {
+    /// The CUDA backend, on the local NVIDIA card.
+    Cuda,
+    /// The CPU reference backend. It is the oracle and it is always there.
+    CpuRef,
+}
+
+impl BackendChoice {
+    /// The name the trace and the interface use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendChoice::Cuda => "cuda",
+            BackendChoice::CpuRef => "cpu reference",
+        }
+    }
+}
+
+impl std::fmt::Display for BackendChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One configuration the tuner considered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// The name of the candidate, as the trace and the interface show it.
+    pub name: String,
+    /// Where it runs.
+    pub backend: BackendChoice,
+    /// The context length it runs at.
+    pub ctx: usize,
+    /// The memory it may use, in bytes.
+    pub vram_budget_bytes: u64,
+    /// Whether the plan says it fits.
+    pub fits: bool,
+    /// The measured decode rate, in tokens per second, when one was taken.
+    pub measured_tps: Option<f64>,
+}
+
+/// The configuration the tuner chose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Configuration {
+    pub name: String,
+    pub backend: BackendChoice,
+    pub ctx: usize,
+    pub vram_budget_bytes: u64,
+    /// Which rule produced the choice.
+    pub reason: String,
+}
+
+/// Why no configuration could be chosen.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum TuningError {
+    /// Nothing fits. Every candidate and its budget is carried, so the
+    /// message can be printed.
+    #[error("no candidate configuration fits: {}", .candidates.join(", "))]
+    NothingFits { candidates: Vec<String> },
+    /// There was no candidate at all.
+    #[error("there is no candidate configuration to choose from")]
+    NoCandidate,
+}
+
+/// The ordered candidate list.
+///
+/// The CUDA backend comes first, at every context length of the ladder, and
+/// the CPU reference backend follows at the same context lengths. A context
+/// above [`ATTENTION_POSITION_CAP`] is never produced. The `fits` of a
+/// candidate is the answer of the planner for that context; the budget is the
+/// free memory of the device the candidate runs on, minus the reserve the
+/// planner keeps.
+pub fn candidates(hw: &Hardware, plan_for: &dyn Fn(usize) -> Option<MemoryPlan>) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    let backends: &[BackendChoice] = if hw.gpus.is_empty() {
+        &[BackendChoice::CpuRef]
+    } else {
+        &[BackendChoice::Cuda, BackendChoice::CpuRef]
+    };
+
+    for backend in backends {
+        let free = match backend {
+            BackendChoice::Cuda => hw.gpus.first().and_then(|gpu| gpu.free_vram_bytes),
+            BackendChoice::CpuRef => hw.host.free_ram_bytes,
+        };
+        let budget = match free {
+            Some(free) => free.saturating_sub(reserve(free)),
+            None => 0,
+        };
+        for ctx in CONTEXT_LADDER {
+            if ctx > ATTENTION_POSITION_CAP {
+                continue;
+            }
+            let ctx = ctx.min(ATTENTION_POSITION_CAP);
+            let fits = plan_for(ctx).map(|plan| plan.fits).unwrap_or(false);
+            out.push(Candidate {
+                name: format!("{} ctx {ctx}", backend.as_str()),
+                backend: *backend,
+                ctx,
+                vram_budget_bytes: budget,
+                fits,
+                measured_tps: None,
+            });
+        }
+    }
+    out
+}
+
+/// The reserve the planner keeps, in bytes: the greater of 256 MiB and a
+/// twentieth of the memory that is free.
+fn reserve(free: u64) -> u64 {
+    (free / 20).max(MIN_RESERVE)
+}
+
+/// The pure selection function.
+///
+/// The candidate with the highest measured rate wins, among the candidates
+/// that fit and that carry a measurement. Ties are broken by the order of the
+/// candidate list. When no candidate carries a measurement, the first
+/// candidate that fits is chosen.
+pub fn choose(candidates: &[Candidate]) -> Result<Configuration, TuningError> {
+    if candidates.is_empty() {
+        return Err(TuningError::NoCandidate);
+    }
+
+    let fitting: Vec<&Candidate> = candidates.iter().filter(|c| c.fits).collect();
+    if fitting.is_empty() {
+        return Err(TuningError::NothingFits {
+            candidates: candidates
+                .iter()
+                .map(|c| format!("{} (budget {} bytes)", c.name, c.vram_budget_bytes))
+                .collect(),
+        });
+    }
+
+    let mut best: Option<&Candidate> = None;
+    for candidate in &fitting {
+        let Some(rate) = candidate.measured_tps else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            // A strictly greater rate wins, so the first of two equal rates
+            // keeps the place.
+            Some(current) => rate > current.measured_tps.unwrap_or(f64::NEG_INFINITY),
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+
+    match best {
+        Some(candidate) => {
+            let rate = candidate.measured_tps.unwrap_or(0.0);
+            Ok(Configuration {
+                name: candidate.name.clone(),
+                backend: candidate.backend,
+                ctx: candidate.ctx,
+                vram_budget_bytes: candidate.vram_budget_bytes,
+                reason: format!("fastest measured: {rate:.2} tok/s"),
+            })
+        }
+        None => {
+            let candidate = fitting[0];
+            Ok(Configuration {
+                name: candidate.name.clone(),
+                backend: candidate.backend,
+                ctx: candidate.ctx,
+                vram_budget_bytes: candidate.vram_budget_bytes,
+                reason: "no measurement was taken".to_string(),
+            })
+        }
+    }
+}
