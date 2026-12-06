@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 thiserror.workspace = true
 half.workspace = true
+
+[dev-dependencies]
+half.workspace = true
