@@ -5,3 +5,4 @@
 //! model; the eframe application comes later.
 
 pub mod theme;
+pub mod view_model;
