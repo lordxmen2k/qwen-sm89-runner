@@ -10,3 +10,4 @@ quant = { path = "../quant" }
 
 [dev-dependencies]
 tempfile.workspace = true
+testutil = { path = "../testutil" }

@@ -1,10 +1,9 @@
-mod fixture;
-
 use gguf::{parse, Value};
+use testutil::gguf_bytes;
 
 #[test]
 fn parses_header_metadata_and_tensor_infos() {
-    let bytes = fixture::gguf_bytes(
+    let bytes = gguf_bytes(
         &[
             ("general.architecture", Value::String("qwen3".into())),
             ("general.alignment", Value::U32(32)),
@@ -38,13 +37,13 @@ fn parses_header_metadata_and_tensor_infos() {
 
 #[test]
 fn rejects_bad_magic() {
-    let mut bytes = fixture::gguf_bytes(&[], &[]);
+    let mut bytes = gguf_bytes(&[], &[]);
     bytes[0] = b'X';
     assert!(parse(&bytes).is_err());
 }
 
 #[test]
 fn rejects_truncated_input() {
-    let bytes = fixture::gguf_bytes(&[("general.architecture", Value::String("qwen3".into()))], &[]);
+    let bytes = gguf_bytes(&[("general.architecture", Value::String("qwen3".into()))], &[]);
     assert!(parse(&bytes[..bytes.len() - 3]).is_err());
 }

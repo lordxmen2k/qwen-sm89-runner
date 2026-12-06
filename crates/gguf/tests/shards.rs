@@ -1,9 +1,8 @@
-mod fixture;
-
 use std::fs;
 
 use gguf::{GgufModel, Value};
 use tempfile::tempdir;
+use testutil::{gguf_bytes_with_data, TensorSpec};
 
 fn shard_kv(split_no: u16) -> Vec<(String, Value)> {
     vec![
@@ -24,9 +23,9 @@ fn opens_two_shards_as_one_model() {
 
     let kv1 = shard_kv(0);
     let kv1_ref: Vec<(&str, Value)> = kv1.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let bytes1 = fixture::gguf_bytes_with_data(
+    let bytes1 = gguf_bytes_with_data(
         &kv1_ref,
-        &[fixture::TensorSpec {
+        &[TensorSpec {
             name: "token_embd.weight".into(),
             dims: vec![4, 8],
             ty: 0,
@@ -38,9 +37,9 @@ fn opens_two_shards_as_one_model() {
 
     let kv2 = shard_kv(1);
     let kv2_ref: Vec<(&str, Value)> = kv2.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let bytes2 = fixture::gguf_bytes_with_data(
+    let bytes2 = gguf_bytes_with_data(
         &kv2_ref,
-        &[fixture::TensorSpec {
+        &[TensorSpec {
             name: "blk.0.attn_q.weight".into(),
             dims: vec![2, 8],
             ty: 0,
@@ -70,9 +69,9 @@ fn single_file_model_has_no_shards() {
     let dir = tempdir().unwrap();
     let kv = vec![("general.architecture".to_string(), Value::String("qwen3".into()))];
     let kv_ref: Vec<(&str, Value)> = kv.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let bytes = fixture::gguf_bytes_with_data(
+    let bytes = gguf_bytes_with_data(
         &kv_ref,
-        &[fixture::TensorSpec {
+        &[TensorSpec {
             name: "token_embd.weight".into(),
             dims: vec![2, 2],
             ty: 0,

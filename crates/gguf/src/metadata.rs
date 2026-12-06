@@ -80,6 +80,18 @@ impl Metadata {
         }
     }
 
+    pub fn f32(&self, key: &str) -> Result<f32, GgufError> {
+        match self.get(key) {
+            Some(Value::F32(v)) => Ok(*v),
+            Some(_) => Err(GgufError::WrongType(key.to_owned())),
+            None => Err(GgufError::MissingKey(key.to_owned())),
+        }
+    }
+
+    pub fn u32_or(&self, key: &str, default: u32) -> u32 {
+        self.u32(key).unwrap_or(default)
+    }
+
     pub fn str(&self, key: &str) -> Result<&str, GgufError> {
         match self.get(key) {
             Some(Value::String(v)) => Ok(v.as_str()),

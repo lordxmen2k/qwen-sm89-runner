@@ -1,0 +1,13 @@
+[package]
+name = "model"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+
+[dev-dependencies]
+tempfile.workspace = true
+testutil = { path = "../testutil" }
