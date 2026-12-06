@@ -2357,7 +2357,10 @@ wording in the places listed here; the code is the authority.
 
 | Task | Defect | Resolution |
 |---|---|---|
-| | | |
+| 1 | The plan's `crates/trace/tests/ordering.rs` (Task 1, Step 1) expects event counts that omit the `TraceStarted` event, even though the contract in the same task says `start_trace` "emits `EventKind::TraceStarted { model_ref }` as the first event" and that "sequence numbers start at 1 for each trace and are dense". Four expectations are off by exactly one event. | The contract was kept and the tests were corrected: the started event is event 1 of the trace and is counted by `events()`, by the drop counter and by the capacity. Corrected numbers: `events().len()` 50 -> 51, `events_since(2)`/`events_since(1)` -> 3 and 2, `dropped()` 25 -> 26, first retained `seq` 26 -> 27, retained events 5_000 -> 5_001. |
+| 1 | The plan says the per-trace log is a `Vec<Event>` from which the oldest event is removed when the log is full. Removing the front of a `Vec` is O(n) on every event past the capacity. | The log is a `VecDeque<Event>`. The observable behaviour — bounded length, oldest first, the oldest dropped, the counter incremented — is the same, and the removal is constant time. |
+| 1 | The plan's `TraceUpdate::Dirty { from_seq }` does not say whether `from_seq` is inclusive or exclusive, while `events_since` is exclusive ("only newer events"). | `from_seq` is exclusive: it is the sequence number of the last event the subscriber already has, so `events_since(from_seq)` yields exactly the new events. The first event of a trace is announced with `from_seq = 0`. |
+| 1 | The plan's registry contract has no way to observe the dropped-notification counter that its own implementation rules require ("a full channel drops the notification and increments a dropped-notification counter"). | `TraceRegistry::dropped_notifications()` exposes the counter. Every method of the planned contract is present and unchanged. |
 
 ## Notes
 

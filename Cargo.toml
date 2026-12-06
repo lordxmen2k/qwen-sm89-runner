@@ -30,6 +30,7 @@ members = [
   "crates/model",
   "crates/kernels",
   "crates/engine",
+  "crates/trace",
   "xtask",
 ]
 
