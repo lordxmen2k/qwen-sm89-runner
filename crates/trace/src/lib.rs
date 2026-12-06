@@ -5,9 +5,11 @@
 //! standard library: it must never learn what a widget is.
 
 pub mod event;
+pub mod export;
 pub mod registry;
 
 pub use event::{Event, EventKind, Level, SourceKind, TraceId, TuneCandidate};
+pub use export::{to_jsonl, to_jsonl_line};
 pub use registry::{TraceHandle, TraceRegistry, TraceUpdate};
 
 /// The largest number of events a single trace keeps.
