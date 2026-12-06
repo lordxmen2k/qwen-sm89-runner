@@ -137,6 +137,27 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn gather_row(
+        &self,
+        ty: GgmlType,
+        table: &CpuBuf,
+        rows: usize,
+        cols: usize,
+        row: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        table.need("gather table", rows * row_bytes)?;
+        out.need("gather out", cols * 4)?;
+        let at = row * row_bytes;
+        let mut vals = vec![0.0f32; cols];
+        dequantize(ty, &table.as_bytes()[at..at + row_bytes], &mut vals)?;
+        for i in 0..cols {
+            out.set_f32(i, vals[i]);
+        }
+        Ok(())
+    }
+
     fn rmsnorm(
         &self,
         x: &CpuBuf,
@@ -157,6 +178,31 @@ impl Backend for CpuRefBackend {
         let inv = 1.0 / (sum_sq / len as f32 + eps).sqrt();
         for i in 0..len {
             out.set_f32(i, x.f32_at(i) * inv * weight.f32_at(i));
+        }
+        Ok(())
+    }
+
+    fn rmsnorm_heads(
+        &self,
+        x: &mut CpuBuf,
+        weight: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<(), KernelError> {
+        x.need("qk norm x", heads * head_dim * 4)?;
+        weight.need("qk norm weight", head_dim * 4)?;
+        for h in 0..heads {
+            let off = h * head_dim;
+            let mut sum_sq = 0.0f32;
+            for d in 0..head_dim {
+                let v = x.f32_at(off + d);
+                sum_sq += v * v;
+            }
+            let inv = 1.0 / (sum_sq / head_dim as f32 + eps).sqrt();
+            for d in 0..head_dim {
+                x.set_f32(off + d, x.f32_at(off + d) * inv * weight.f32_at(d));
+            }
         }
         Ok(())
     }
@@ -228,6 +274,37 @@ impl Backend for CpuRefBackend {
                 }
                 out.set_f32(h * head_dim + d, acc);
             }
+        }
+        Ok(())
+    }
+
+    fn kv_write(
+        &self,
+        k_cache: &mut CpuBuf,
+        v_cache: &mut CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        kv_heads: usize,
+        key_length: usize,
+        value_length: usize,
+        pos: usize,
+    ) -> Result<(), KernelError> {
+        k.need("kv_write k", kv_heads * key_length * 4)?;
+        v.need("kv_write v", kv_heads * value_length * 4)?;
+        let k_at = pos * kv_heads * key_length * 2;
+        let v_at = pos * kv_heads * value_length * 2;
+        k_cache.need("kv_write k_cache", k_at + kv_heads * key_length * 2)?;
+        v_cache.need("kv_write v_cache", v_at + kv_heads * value_length * 2)?;
+
+        for i in 0..kv_heads * key_length {
+            let bytes = f16::from_f32(k.f32_at(i)).to_le_bytes();
+            let at = k_at + i * 2;
+            k_cache.bytes[at..at + 2].copy_from_slice(&bytes);
+        }
+        for i in 0..kv_heads * value_length {
+            let bytes = f16::from_f32(v.f32_at(i)).to_le_bytes();
+            let at = v_at + i * 2;
+            v_cache.bytes[at..at + 2].copy_from_slice(&bytes);
         }
         Ok(())
     }

@@ -133,7 +133,8 @@ pub fn gguf_bytes_with_data(kv: &[(&str, Value)], tensors: &[TensorSpec], alignm
 
 /// A tiny but structurally complete qwen3 model: 2 layers, hidden 64, 4 q heads,
 /// 2 kv heads, head dim 16, ffn 128, vocab 32. All tensors are F32.
-pub fn qwen3_fixture() -> Vec<u8> {
+/// fill receives the element count of each tensor and returns its raw bytes.
+pub fn qwen3_fixture_with(mut fill: impl FnMut(u64) -> Vec<u8>) -> Vec<u8> {
     let hidden = 64u64;
     let ffn = 128u64;
     let vocab = 32u64;
@@ -158,7 +159,8 @@ pub fn qwen3_fixture() -> Vec<u8> {
     let mut specs: Vec<TensorSpec> = Vec::new();
     let mut push = |name: String, dims: Vec<u64>| {
         let count: u64 = dims.iter().product();
-        specs.push(TensorSpec { name, dims, ty: 0, data: vec![0u8; (count * 4) as usize] });
+        let data = fill(count);
+        specs.push(TensorSpec { name, dims, ty: 0, data });
     };
 
     push("token_embd.weight".into(), vec![hidden, vocab]);
@@ -180,4 +182,23 @@ pub fn qwen3_fixture() -> Vec<u8> {
 
     let kv_ref: Vec<(&str, Value)> = kv.into_iter().collect();
     gguf_bytes_with_data(&kv_ref, &specs, 32)
+}
+
+pub fn qwen3_fixture() -> Vec<u8> {
+    qwen3_fixture_with(|count| vec![0u8; (count * 4) as usize])
+}
+
+pub fn qwen3_fixture_seeded(seed: u32) -> Vec<u8> {
+    let mut state = (seed as u64) | 1;
+    qwen3_fixture_with(move |count| {
+        let mut out = Vec::with_capacity((count * 4) as usize);
+        for _ in 0..count {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+            out.extend_from_slice(&((unit - 0.5) * 0.1).to_le_bytes());
+        }
+        out
+    })
 }

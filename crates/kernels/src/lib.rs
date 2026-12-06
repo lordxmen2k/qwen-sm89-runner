@@ -39,6 +39,16 @@ pub trait Backend {
         y: &mut Self::Buf,
     ) -> Result<(), KernelError>;
 
+    fn gather_row(
+        &self,
+        ty: GgmlType,
+        table: &Self::Buf,
+        rows: usize,
+        cols: usize,
+        row: usize,
+        out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
     fn rmsnorm(
         &self,
         x: &Self::Buf,
@@ -46,6 +56,15 @@ pub trait Backend {
         len: usize,
         eps: f32,
         out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    fn rmsnorm_heads(
+        &self,
+        x: &mut Self::Buf,
+        weight: &Self::Buf,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
     ) -> Result<(), KernelError>;
 
     fn rope_neox(
@@ -69,6 +88,18 @@ pub trait Backend {
         head_dim: usize,
         pos: usize,
         out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    fn kv_write(
+        &self,
+        k_cache: &mut Self::Buf,
+        v_cache: &mut Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        kv_heads: usize,
+        key_length: usize,
+        value_length: usize,
+        pos: usize,
     ) -> Result<(), KernelError>;
 
     fn softmax_inplace(&self, x: &mut Self::Buf, len: usize) -> Result<(), KernelError>;
