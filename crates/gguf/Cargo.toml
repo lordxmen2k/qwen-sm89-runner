@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+memmap2.workspace = true
+quant = { path = "../quant" }
 
 [dev-dependencies]
 tempfile.workspace = true

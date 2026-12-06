@@ -1,11 +1,19 @@
 pub mod error;
 mod metadata;
+mod model;
 mod reader;
+mod shard;
 mod tensor;
 
 pub use error::GgufError;
 pub use metadata::{Metadata, Value};
+pub use model::{GgufModel, TensorRef};
+pub use shard::{align_up, Shard};
 pub use tensor::TensorInfo;
+
+mod lib_parse {
+    pub(crate) use crate::parse;
+}
 
 use reader::Reader;
 

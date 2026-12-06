@@ -74,3 +74,57 @@ pub fn write_payload(out: &mut Vec<u8>, v: &Value) {
         Value::F64(x) => out.extend_from_slice(&x.to_le_bytes()),
     }
 }
+
+
+pub struct TensorSpec {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ty: u32,
+    pub data: Vec<u8>,
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    (value + alignment - 1) / alignment * alignment
+}
+
+pub fn gguf_bytes_with_data(kv: &[(&str, Value)], tensors: &[TensorSpec], alignment: u64) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.extend_from_slice(b"GGUF");
+    header.extend_from_slice(&3u32.to_le_bytes());
+    header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+    for (key, value) in kv {
+        write_str(&mut header, key);
+        write_value(&mut header, value);
+    }
+
+    let mut offsets = Vec::new();
+    let mut cursor = 0u64;
+    for t in tensors {
+        cursor = align_up(cursor, alignment);
+        offsets.push(cursor);
+        cursor += t.data.len() as u64;
+    }
+
+    for (t, off) in tensors.iter().zip(offsets.iter()) {
+        write_str(&mut header, &t.name);
+        header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+        for d in &t.dims {
+            header.extend_from_slice(&d.to_le_bytes());
+        }
+        header.extend_from_slice(&t.ty.to_le_bytes());
+        header.extend_from_slice(&off.to_le_bytes());
+    }
+
+    let data_start = align_up(header.len() as u64, alignment) as usize;
+    let mut out = header;
+    out.resize(data_start, 0);
+    for (t, off) in tensors.iter().zip(offsets.iter()) {
+        let at = data_start + *off as usize;
+        if out.len() < at + t.data.len() {
+            out.resize(at + t.data.len(), 0);
+        }
+        out[at..at + t.data.len()].copy_from_slice(&t.data);
+    }
+    out
+}
