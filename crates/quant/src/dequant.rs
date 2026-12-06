@@ -116,6 +116,34 @@ fn dequant_q6k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     Ok(())
 }
 
-fn dequant_iq4xs(_src: &[u8], _dst: &mut [f32]) -> Result<(), QuantError> {
-    Err(QuantError::UnknownType(23))
+// Verbatim from ggml/src/ggml-common.h.
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+// Mirrors dequantize_row_iq4_xs in ggml/src/ggml-quants.c.
+fn dequant_iq4xs(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    let blocks = dst.len() / 256;
+    for b in 0..blocks {
+        let blk = &src[b * 136..(b + 1) * 136];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        let out = &mut dst[b * 256..(b + 1) * 256];
+
+        for ib in 0..8 {
+            let low = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as u32;
+            let high = (((scales_h >> (2 * ib)) & 3) as u32) << 4;
+            let ls = low | high;
+            let dl = d * (ls as i32 - 32) as f32;
+            let base = ib * 32;
+            for j in 0..16 {
+                let byte = qs[ib * 16 + j];
+                out[base + j] = dl * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+                out[base + 16 + j] = dl * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+            }
+        }
+    }
+    Ok(())
 }
