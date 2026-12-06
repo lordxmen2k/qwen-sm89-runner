@@ -361,7 +361,20 @@ impl Worker {
             plan(&model, &cfg, ctx, available).ok()
         });
         list.retain(|candidate| self.policy.allows(candidate.backend));
+        self.handle.emit(EventKind::Note {
+            text: format!("calibrating {} candidates", list.len()),
+        });
         for candidate in list.iter_mut() {
+            // Every candidate is announced before it is measured, so the trace
+            // shows the progress of a calibration that takes minutes instead of
+            // going silent.
+            self.handle.emit(EventKind::Note {
+                text: format!(
+                    "measuring {} (context {})",
+                    candidate.name, candidate.ctx
+                ),
+            });
+            let started = Instant::now();
             candidate.measured_tps = measure(
                 candidate.backend,
                 &model,
@@ -370,6 +383,20 @@ impl Worker {
                 &tok,
                 candidate.ctx,
             );
+            let took = started.elapsed().as_secs_f64();
+            self.handle.emit(EventKind::Note {
+                text: match candidate.measured_tps {
+                    Some(tps) => format!(
+                        "measured {}: {tps:.2} tok/s over {} calibration tokens in {took:.1} s",
+                        candidate.name,
+                        tuning::CALIBRATION_TOKENS
+                    ),
+                    None => format!(
+                        "{} could not be built or measured ({took:.1} s)",
+                        candidate.name
+                    ),
+                },
+            });
             if candidate.measured_tps.is_none() {
                 // A configuration that cannot be built cannot be chosen.
                 candidate.fits = false;

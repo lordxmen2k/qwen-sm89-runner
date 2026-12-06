@@ -88,18 +88,27 @@ fn a_model_that_is_on_the_machine_is_reported_as_in_place() {
     assert_eq!(acquired.source, SourceKind::LocalPath);
 
     let events = handle.events();
-    let finished = events
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::DownloadFinished { .. })),
+        "no transfer happened, so the trace must not claim one: {events:?}"
+    );
+    let note = events
         .iter()
         .find_map(|event| match &event.kind {
-            EventKind::DownloadFinished {
-                bytes,
-                digest_checked,
-                ..
-            } => Some((*bytes, *digest_checked)),
+            EventKind::Note { text } => Some(text.clone()),
             _ => None,
         })
-        .expect("the trace records that the file is in place");
-    assert_eq!(finished, (content.len() as u64, false));
+        .expect("the trace records that the file was already on this machine");
+    assert!(
+        note.contains("already on this machine"),
+        "the note says what happened: {note}"
+    );
+    assert!(
+        note.contains(&content.len().to_string()),
+        "the note carries the size that was found: {note}"
+    );
 }
 
 #[test]

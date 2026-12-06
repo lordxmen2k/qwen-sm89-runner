@@ -156,6 +156,7 @@ pub fn acquire(
         trace,
         failed: false,
         finished: None,
+        started: false,
     };
     let path = match model_ref::resolve_with(spec, &policy.models_dir, None, &mut reporting) {
         Ok(path) => path,
@@ -194,11 +195,16 @@ struct Reporting<'a> {
     failed: bool,
     /// The size of the file and whether its digest was checked.
     finished: Option<(PathBuf, u64, bool)>,
+    /// Whether a transfer was started. The runner reports a file that is
+    /// already on the machine with `on_finished` alone, and the trace must not
+    /// call that a download.
+    started: bool,
 }
 
 impl ProgressSink for Reporting<'_> {
     fn on_start(&mut self, url: &str, dest: &std::path::Path) {
         self.sink.on_start(url, dest);
+        self.started = true;
         self.trace.emit(EventKind::DownloadStarted {
             url: url.to_string(),
             total_bytes: None,
@@ -216,11 +222,24 @@ impl ProgressSink for Reporting<'_> {
     fn on_finished(&mut self, path: &std::path::Path, bytes: u64, digest_checked: bool) {
         self.sink.on_finished(path, bytes, digest_checked);
         self.finished = Some((path.to_path_buf(), bytes, digest_checked));
-        self.trace.emit(EventKind::DownloadFinished {
-            path: path.to_string_lossy().into_owned(),
-            bytes,
-            digest_checked,
-        });
+        if self.started {
+            self.trace.emit(EventKind::DownloadFinished {
+                path: path.to_string_lossy().into_owned(),
+                bytes,
+                digest_checked,
+            });
+        } else {
+            // No transfer happened: the file was already on this machine. The
+            // trace says exactly that, so it never claims a download it did
+            // not make.
+            self.trace.emit(EventKind::Note {
+                text: format!(
+                    "the model was already on this machine: {} ({bytes} bytes, digest checked: {})",
+                    path.display(),
+                    if digest_checked { "yes" } else { "no" }
+                ),
+            });
+        }
     }
 
     fn on_failed(&mut self, reason: &str) {

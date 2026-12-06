@@ -80,8 +80,14 @@ pub fn paint(
     if !detail.timeline.is_empty() {
         ui.separator();
         ui.heading("Timeline");
+        // The timeline follows the newest events: a load takes minutes, and a
+        // tab that stays on its first rows looks frozen while the work is
+        // running. The height takes what is left of the tab, so more rows are
+        // visible than the old fixed height allowed.
+        let height = ui.available_height().max(TIMELINE_HEIGHT);
         egui::ScrollArea::vertical()
-            .max_height(TIMELINE_HEIGHT)
+            .max_height(height)
+            .stick_to_bottom(true)
             .show(ui, |ui| {
                 for row in &detail.timeline {
                     ui.horizontal(|ui| {
