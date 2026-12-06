@@ -8,5 +8,6 @@ pub mod branding;
 pub mod download;
 pub mod error;
 pub mod hardware;
+pub mod persist;
 pub mod runtime;
 pub mod tuning;

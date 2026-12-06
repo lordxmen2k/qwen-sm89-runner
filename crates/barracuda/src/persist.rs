@@ -1,0 +1,682 @@
+//! The settings file and the trace files.
+//!
+//! The settings are small, plain and hand-editable: one JSON object with one
+//! key per line. A missing file gives the defaults; a malformed file is an
+//! error, because a file that is silently discarded is a file that is
+//! silently overwritten on the next run.
+//!
+//! The trace files are the JSON Lines of the trace crate, read back into
+//! events. Nothing secret is stored here: there is no credential field and
+//! no token support.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use qwen_sm89_runner::json::{self, JsonValue};
+use thiserror::Error;
+use trace::{Event, EventKind, Level, SourceKind, TuneCandidate};
+
+/// The settings of the product.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// The name of the theme: `Dark`, `Light` or `System`.
+    pub theme: String,
+    /// The model references the user opened last, newest last.
+    pub last_models: Vec<String>,
+    /// Where the models are kept, when the user chose a directory.
+    pub models_dir: Option<PathBuf>,
+    /// The size of the window, when the product remembers it.
+    pub window: Option<WindowGeometry>,
+    /// The last calibration, when the product measured one.
+    pub calibration: Option<CalibrationRecord>,
+}
+
+impl Default for Settings {
+    /// The dark theme, no model, no window and no calibration.
+    fn default() -> Settings {
+        Settings {
+            theme: "Dark".to_string(),
+            last_models: Vec::new(),
+            models_dir: None,
+            window: None,
+            calibration: None,
+        }
+    }
+}
+
+/// The size of the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowGeometry {
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One calibration run and what it measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationRecord {
+    /// When it was measured, in seconds since the Unix epoch.
+    pub at_unix: u64,
+    /// The candidates that were measured.
+    pub candidates: Vec<CalibrationEntry>,
+}
+
+/// One measured candidate of a calibration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationEntry {
+    /// The name of the configuration.
+    pub name: String,
+    /// The measured rate, in tokens per second.
+    pub tokens_per_second: f64,
+    /// Whether it was the one that was chosen.
+    pub chosen: bool,
+}
+
+/// Why a file could not be read or written.
+#[derive(Debug, Clone, PartialEq, Error)]
+#[error("{message}")]
+pub struct PersistError {
+    /// What went wrong, in plain words.
+    pub message: String,
+}
+
+impl PersistError {
+    /// A refusal with a message.
+    fn new(message: impl Into<String>) -> PersistError {
+        PersistError {
+            message: message.into(),
+        }
+    }
+}
+
+impl Settings {
+    /// Read the settings from a file.
+    ///
+    /// A file that is not there gives the defaults. A file that cannot be
+    /// read, or that cannot be parsed, is an error: it is never discarded
+    /// and never overwritten without a word.
+    pub fn load(path: &Path) -> Result<Settings, PersistError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(e) => return Err(PersistError::new(format!("{}: {e}", path.display()))),
+        };
+        let value = json::parse(&text)
+            .map_err(|e| PersistError::new(format!("{}: {e}", path.display())))?;
+        Settings::from_json(&value, path)
+    }
+
+    /// Write the settings to a file.
+    ///
+    /// The write is atomic: the file is written beside the target and then
+    /// renamed over it, so a reader never sees half a file.
+    pub fn save(&self, path: &Path) -> Result<(), PersistError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| PersistError::new(format!("{}: {e}", parent.display())))?;
+            }
+        }
+        let text = self.to_json().write_pretty();
+        let temporary = temporary_path(path);
+        std::fs::write(&temporary, text.as_bytes())
+            .map_err(|e| PersistError::new(format!("{}: {e}", temporary.display())))?;
+        if let Err(e) = std::fs::rename(&temporary, path) {
+            // The temporary file is left behind only when the rename failed;
+            // it is removed so that a later run does not find a stale copy.
+            let _ = std::fs::remove_file(&temporary);
+            return Err(PersistError::new(format!("{}: {e}", path.display())));
+        }
+        Ok(())
+    }
+
+    /// The settings as a JSON object.
+    fn to_json(&self) -> JsonValue {
+        let window = match &self.window {
+            Some(window) => JsonValue::Object(vec![
+                ("width".to_string(), JsonValue::Number(f64::from(window.width))),
+                ("height".to_string(), JsonValue::Number(f64::from(window.height))),
+            ]),
+            None => JsonValue::Null,
+        };
+        let calibration = match &self.calibration {
+            Some(record) => JsonValue::Object(vec![
+                ("at_unix".to_string(), JsonValue::Number(record.at_unix as f64)),
+                (
+                    "candidates".to_string(),
+                    JsonValue::Array(
+                        record
+                            .candidates
+                            .iter()
+                            .map(|entry| {
+                                JsonValue::Object(vec![
+                                    ("name".to_string(), JsonValue::String(entry.name.clone())),
+                                    (
+                                        "tokens_per_second".to_string(),
+                                        JsonValue::Number(entry.tokens_per_second),
+                                    ),
+                                    ("chosen".to_string(), JsonValue::Bool(entry.chosen)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
+            None => JsonValue::Null,
+        };
+        JsonValue::Object(vec![
+            ("theme".to_string(), JsonValue::String(self.theme.clone())),
+            (
+                "last_models".to_string(),
+                JsonValue::Array(
+                    self.last_models
+                        .iter()
+                        .map(|model| JsonValue::String(model.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "models_dir".to_string(),
+                match &self.models_dir {
+                    Some(dir) => JsonValue::String(dir.to_string_lossy().into_owned()),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("window".to_string(), window),
+            ("calibration".to_string(), calibration),
+        ])
+    }
+
+    /// The settings as they are read from a JSON object.
+    fn from_json(value: &JsonValue, path: &Path) -> Result<Settings, PersistError> {
+        let theme = optional_string(value, "theme")?.unwrap_or_else(|| "Dark".to_string());
+        let last_models = match optional_member(value, "last_models")? {
+            Some(JsonValue::Array(items)) => {
+                let mut models = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.as_str() {
+                        Some(text) => models.push(text.to_string()),
+                        None => {
+                            return Err(PersistError::new(format!(
+                                "{}: the setting \"last_models\" holds something that is not a string",
+                                path.display()
+                            )))
+                        }
+                    }
+                }
+                models
+            }
+            Some(_) => {
+                return Err(PersistError::new(format!(
+                    "{}: the setting \"last_models\" is not a list",
+                    path.display()
+                )))
+            }
+            None => Vec::new(),
+        };
+        let models_dir = match optional_string(value, "models_dir")? {
+            Some(text) => Some(PathBuf::from(text)),
+            None => None,
+        };
+        let window = match optional_member(value, "window")? {
+            Some(JsonValue::Object(_)) => {
+                let members = value.get("window").unwrap_or(&JsonValue::Null);
+                let width = optional_number(members, "width")?.unwrap_or(0.0) as f32;
+                let height = optional_number(members, "height")?.unwrap_or(0.0) as f32;
+                Some(WindowGeometry { width, height })
+            }
+            Some(_) => {
+                return Err(PersistError::new(format!(
+                    "{}: the setting \"window\" is not an object",
+                    path.display()
+                )))
+            }
+            None => None,
+        };
+        let calibration = match optional_member(value, "calibration")? {
+            Some(JsonValue::Object(_)) => {
+                let members = value.get("calibration").unwrap_or(&JsonValue::Null);
+                let at_unix = optional_number(members, "at_unix")?.unwrap_or(0.0) as u64;
+                let candidates = match optional_member(members, "candidates")? {
+                    Some(JsonValue::Array(items)) => {
+                        let mut entries = Vec::with_capacity(items.len());
+                        for item in items {
+                            let name = optional_string(item, "name")?.unwrap_or_default();
+                            let tokens_per_second =
+                                optional_number(item, "tokens_per_second")?.unwrap_or(0.0);
+                            let chosen = optional_bool(item, "chosen")?.unwrap_or(false);
+                            entries.push(CalibrationEntry {
+                                name,
+                                tokens_per_second,
+                                chosen,
+                            });
+                        }
+                        entries
+                    }
+                    Some(_) => {
+                        return Err(PersistError::new(format!(
+                            "{}: the calibration holds a list that is not a list",
+                            path.display()
+                        )))
+                    }
+                    None => Vec::new(),
+                };
+                Some(CalibrationRecord {
+                    at_unix,
+                    candidates,
+                })
+            }
+            Some(_) => {
+                return Err(PersistError::new(format!(
+                    "{}: the setting \"calibration\" is not an object",
+                    path.display()
+                )))
+            }
+            None => None,
+        };
+
+        Ok(Settings {
+            theme,
+            last_models,
+            models_dir,
+            window,
+            calibration,
+        })
+    }
+}
+
+/// The path of the settings file: `%APPDATA%\Barracuda\settings.json`.
+pub fn default_settings_path() -> PathBuf {
+    base_directory("APPDATA")
+        .join("Barracuda")
+        .join("settings.json")
+}
+
+/// The directory the trace files are kept in: `%LOCALAPPDATA%\Barracuda\traces`.
+pub fn default_traces_dir() -> PathBuf {
+    base_directory("LOCALAPPDATA")
+        .join("Barracuda")
+        .join("traces")
+}
+
+/// A directory of the environment, or the working directory when the
+/// environment does not name one.
+fn base_directory(variable: &str) -> PathBuf {
+    match std::env::var(variable) {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The path the settings are written to before they are renamed over the
+/// target.
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".to_string());
+    name.push_str(".tmp");
+    path.with_file_name(name)
+}
+
+/// Write a trace as JSON Lines and return the path of the file.
+///
+/// The directory is created when it does not exist. The file is named after
+/// the trace, so one trace is one file.
+pub fn write_trace_jsonl(
+    dir: &Path,
+    id: u64,
+    events: &[Event],
+) -> Result<PathBuf, PersistError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| PersistError::new(format!("{}: {e}", dir.display())))?;
+    let path = dir.join(format!("trace-{id}.jsonl"));
+    let text = trace::to_jsonl(events);
+    std::fs::write(&path, text.as_bytes())
+        .map_err(|e| PersistError::new(format!("{}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// Read a trace file back into events.
+///
+/// A line that cannot be read is an error, with the line it failed on: a
+/// trace that is half read is worse than one that is refused.
+pub fn read_trace_jsonl(path: &Path) -> Result<Vec<Event>, PersistError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| PersistError::new(format!("{}: {e}", path.display())))?;
+    let mut events = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value = json::parse(line).map_err(|e| {
+            PersistError::new(format!("{}:{}: {e}", path.display(), index + 1))
+        })?;
+        let event = event_from_json(&value)
+            .map_err(|e| PersistError::new(format!("{}:{}: {}", path.display(), index + 1, e.message)))?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// One event as it is read from a JSON Lines object.
+fn event_from_json(value: &JsonValue) -> Result<Event, PersistError> {
+    let seq = required_number(value, "seq")? as u64;
+    let at = required_string(value, "at")?;
+    let at = parse_rfc3339(&at)?;
+    let level = match required_string(value, "level")?.as_str() {
+        "debug" => Level::Debug,
+        "info" => Level::Info,
+        "warn" => Level::Warn,
+        "error" => Level::Error,
+        other => {
+            return Err(PersistError::new(format!(
+                "the level {other:?} is not known"
+            )))
+        }
+    };
+    let kind = kind_from_json(value)?;
+    Ok(Event {
+        seq,
+        at,
+        level,
+        kind,
+    })
+}
+
+/// The kind of an event, as it is read from a JSON Lines object.
+fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
+    let tag = required_string(value, "kind")?;
+    let kind = match tag.as_str() {
+        "trace_started" => EventKind::TraceStarted {
+            model_ref: required_string(value, "model_ref")?,
+        },
+        "resolve_started" => EventKind::ResolveStarted {
+            model_ref: required_string(value, "model_ref")?,
+        },
+        "resolve_chosen" => EventKind::ResolveChosen {
+            source: source_from_json(&required_string(value, "source")?)?,
+            file: required_string(value, "file")?,
+            how: required_string(value, "how")?,
+        },
+        "resolve_refused" => EventKind::ResolveRefused {
+            reason: required_string(value, "reason")?,
+        },
+        "download_started" => EventKind::DownloadStarted {
+            url: required_string(value, "url")?,
+            total_bytes: optional_number(value, "total_bytes")?.map(|v| v as u64),
+        },
+        "download_progress" => EventKind::DownloadProgress {
+            received_bytes: required_number(value, "received_bytes")? as u64,
+            total_bytes: optional_number(value, "total_bytes")?.map(|v| v as u64),
+        },
+        "download_finished" => EventKind::DownloadFinished {
+            path: required_string(value, "path")?,
+            bytes: required_number(value, "bytes")? as u64,
+            digest_checked: required_bool(value, "digest_checked")?,
+        },
+        "open_started" => EventKind::OpenStarted {
+            path: required_string(value, "path")?,
+        },
+        "open_finished" => EventKind::OpenFinished {
+            arch: required_string(value, "arch")?,
+            layers: required_number(value, "layers")? as u32,
+            quantisation: required_string(value, "quantisation")?,
+            bytes: required_number(value, "bytes")? as u64,
+        },
+        "plan_computed" => EventKind::PlanComputed {
+            total_bytes: required_number(value, "total_bytes")? as u64,
+            fits: required_bool(value, "fits")?,
+            max_ctx: optional_number(value, "max_ctx")?.map(|v| v as usize),
+        },
+        "probe_finished" => EventKind::ProbeFinished {
+            summary: required_string(value, "summary")?,
+        },
+        "tune_selected" => EventKind::TuneSelected {
+            candidates: candidates_from_json(value)?,
+            chosen: required_string(value, "chosen")?,
+            reason: required_string(value, "reason")?,
+        },
+        "backend_chosen" => EventKind::BackendChosen {
+            backend: required_string(value, "backend")?,
+        },
+        "engine_ready" => EventKind::EngineReady {
+            ctx: required_number(value, "ctx")? as usize,
+            device_bytes: required_number(value, "device_bytes")? as u64,
+        },
+        "call_started" => EventKind::CallStarted {
+            call_id: required_number(value, "call_id")? as u64,
+            prompt: required_string(value, "prompt")?,
+            params: required_string(value, "params")?,
+        },
+        "token" => EventKind::Token {
+            call_id: required_number(value, "call_id")? as u64,
+            index: required_number(value, "index")? as u32,
+            token_id: required_number(value, "token_id")? as u32,
+            text: required_string(value, "text")?,
+        },
+        "call_finished" => EventKind::CallFinished {
+            call_id: required_number(value, "call_id")? as u64,
+            tokens: required_number(value, "tokens")? as u32,
+            elapsed_ms: required_number(value, "elapsed_ms")? as u64,
+            tokens_per_second: required_number(value, "tokens_per_second")?,
+        },
+        "call_failed" => EventKind::CallFailed {
+            call_id: required_number(value, "call_id")? as u64,
+            reason: required_string(value, "reason")?,
+        },
+        "note" => EventKind::Note {
+            text: required_string(value, "text")?,
+        },
+        other => {
+            return Err(PersistError::new(format!(
+                "the kind {other:?} is not known"
+            )))
+        }
+    };
+    Ok(kind)
+}
+
+/// The source of a resolution, as it is read from a JSON Lines object.
+fn source_from_json(tag: &str) -> Result<SourceKind, PersistError> {
+    match tag {
+        "local_path" => Ok(SourceKind::LocalPath),
+        "hugging_face_file" => Ok(SourceKind::HuggingFaceFile),
+        "hugging_face_repository_listing" => Ok(SourceKind::HuggingFaceRepositoryListing),
+        "url" => Ok(SourceKind::Url),
+        other => Err(PersistError::new(format!(
+            "the source {other:?} is not known"
+        ))),
+    }
+}
+
+/// The candidates of a tuning decision, as they are read from a JSON Lines
+/// object.
+fn candidates_from_json(value: &JsonValue) -> Result<Vec<TuneCandidate>, PersistError> {
+    let Some(JsonValue::Array(items)) = value.get("candidates") else {
+        return Err(PersistError::new(
+            "the tuning decision holds no list of candidates".to_string(),
+        ));
+    };
+    let mut candidates = Vec::with_capacity(items.len());
+    for item in items {
+        candidates.push(TuneCandidate {
+            name: required_string(item, "name")?,
+            tokens_per_second: optional_number(item, "tokens_per_second")?,
+            fits: required_bool(item, "fits")?,
+            chosen: required_bool(item, "chosen")?,
+        });
+    }
+    Ok(candidates)
+}
+
+/// A member of an object, when it is there and is not null.
+fn optional_member<'a>(value: &'a JsonValue, key: &str) -> Result<Option<&'a JsonValue>, PersistError> {
+    match value.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(member) => Ok(Some(member)),
+    }
+}
+
+/// A string member of an object.
+fn optional_string(value: &JsonValue, key: &str) -> Result<Option<String>, PersistError> {
+    match optional_member(value, key)? {
+        Some(JsonValue::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(PersistError::new(format!(
+            "the setting {key:?} is not a string"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// A number member of an object.
+fn optional_number(value: &JsonValue, key: &str) -> Result<Option<f64>, PersistError> {
+    match optional_member(value, key)? {
+        Some(JsonValue::Number(number)) => Ok(Some(*number)),
+        Some(_) => Err(PersistError::new(format!(
+            "the setting {key:?} is not a number"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// A boolean member of an object.
+fn optional_bool(value: &JsonValue, key: &str) -> Result<Option<bool>, PersistError> {
+    match optional_member(value, key)? {
+        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(PersistError::new(format!(
+            "the setting {key:?} is not a boolean"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// A string member of an object that has to be there.
+fn required_string(value: &JsonValue, key: &str) -> Result<String, PersistError> {
+    optional_string(value, key)?
+        .ok_or_else(|| PersistError::new(format!("the member {key:?} is missing")))
+}
+
+/// A number member of an object that has to be there.
+fn required_number(value: &JsonValue, key: &str) -> Result<f64, PersistError> {
+    optional_number(value, key)?
+        .ok_or_else(|| PersistError::new(format!("the member {key:?} is missing")))
+}
+
+/// A boolean member of an object that has to be there.
+fn required_bool(value: &JsonValue, key: &str) -> Result<bool, PersistError> {
+    optional_bool(value, key)?
+        .ok_or_else(|| PersistError::new(format!("the member {key:?} is missing")))
+}
+
+/// A timestamp as RFC 3339 in UTC, as the trace crate writes it.
+fn parse_rfc3339(text: &str) -> Result<SystemTime, PersistError> {
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'Z';
+    if !shaped {
+        return Err(PersistError::new(format!(
+            "the timestamp {text:?} is not RFC 3339 in UTC"
+        )));
+    }
+    let year = number_at(text, 0, 4)? as i64;
+    let month = number_at(text, 5, 7)? as u32;
+    let day = number_at(text, 8, 10)? as u32;
+    let hour = number_at(text, 11, 13)? as u64;
+    let minute = number_at(text, 14, 16)? as u64;
+    let second = number_at(text, 17, 19)? as u64;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(PersistError::new(format!(
+            "the timestamp {text:?} is not a date"
+        )));
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(PersistError::new(format!(
+            "the timestamp {text:?} is not a time"
+        )));
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + (hour * 3600 + minute * 60 + second) as i64;
+    let seconds = if seconds < 0 { 0 } else { seconds as u64 };
+    Ok(UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// The number between two places of a string.
+fn number_at(text: &str, from: usize, to: usize) -> Result<i64, PersistError> {
+    text.get(from..to)
+        .ok_or_else(|| PersistError::new(format!("the timestamp {text:?} is too short")))?
+        .parse::<i64>()
+        .map_err(|_| PersistError::new(format!("the timestamp {text:?} is not a number")))
+}
+
+/// The count of days since 1970-01-01 of a civil date.
+///
+/// This is the standard days-to-civil conversion, the other way round.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_are_the_dark_theme_and_nothing_else() {
+        let settings = Settings::default();
+        assert_eq!(settings.theme, "Dark");
+        assert!(settings.last_models.is_empty());
+        assert!(settings.models_dir.is_none());
+        assert!(settings.window.is_none());
+        assert!(settings.calibration.is_none());
+    }
+
+    #[test]
+    fn the_epoch_is_read_back() {
+        let at = parse_rfc3339("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!(at, UNIX_EPOCH);
+    }
+
+    #[test]
+    fn a_timestamp_is_read_back_to_the_second() {
+        let text = "2026-12-06T22:35:07Z";
+        let at = parse_rfc3339(text).unwrap();
+        let back = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(days_from_civil(2026, 12, 6) * 86_400 + 22 * 3600 + 35 * 60 + 7, back as i64);
+    }
+
+    #[test]
+    fn a_malformed_timestamp_is_refused() {
+        for bad in ["not a time", "2026-12-06", "2026-13-06T00:00:00Z", "2026-12-06T99:00:00Z"] {
+            assert!(parse_rfc3339(bad).is_err(), "must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_paths_are_the_per_user_directories() {
+        let settings = default_settings_path();
+        assert!(settings.ends_with("settings.json"));
+        assert_eq!(
+            settings.parent().and_then(|parent| parent.file_name()),
+            Some(std::ffi::OsStr::new("Barracuda")),
+            "the settings live in the per-user directory of the product"
+        );
+        let traces = default_traces_dir();
+        assert!(traces.ends_with("traces"));
+        assert_eq!(
+            traces.parent().and_then(|parent| parent.file_name()),
+            Some(std::ffi::OsStr::new("Barracuda")),
+            "the traces live in the per-user directory of the product"
+        );
+    }
+}
