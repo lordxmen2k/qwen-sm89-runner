@@ -315,9 +315,12 @@ name = "qwen-sm89-runner"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "engine",
  "gguf",
+ "kernels",
  "model",
  "quant",
+ "tokenizer",
 ]
 
 [[package]]

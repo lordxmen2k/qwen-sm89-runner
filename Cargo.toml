@@ -8,6 +8,9 @@ clap.workspace = true
 gguf = { path = "crates/gguf" }
 quant = { path = "crates/quant" }
 model = { path = "crates/model" }
+engine = { path = "crates/engine" }
+kernels = { path = "crates/kernels" }
+tokenizer = { path = "crates/tokenizer" }
 
 [workspace]
 resolver = "2"

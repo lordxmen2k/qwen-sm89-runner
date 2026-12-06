@@ -1,11 +1,15 @@
+mod generate;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use generate::GenerateArgs;
 use gguf::GgufModel;
 use model::{plan, ArchConfig};
 use quant::GgmlType;
+use tokenizer::Tokenizer;
 
 #[derive(Parser)]
 #[command(name = "qwen-sm89-runner", about = "Qwen GGUF inference on sm_89")]
@@ -25,6 +29,38 @@ enum Command {
         ctx: usize,
         #[arg(long, default_value_t = 12282)]
         vram_mb: usize,
+    },
+    /// Print the token ids for a piece of text and the detokenized round trip
+    Tokenize {
+        model: PathBuf,
+        text: String,
+        /// Wrap the text in the Qwen ChatML template before encoding
+        #[arg(long)]
+        chat: bool,
+    },
+    /// Run the model on the CPU reference backend and print the continuation
+    Generate {
+        model: PathBuf,
+        /// The prompt text
+        #[arg(long, default_value = "The capital of France is")]
+        prompt: String,
+        /// Wrap the prompt in the Qwen ChatML template
+        #[arg(long)]
+        chat: bool,
+        /// Maximum number of tokens to generate
+        #[arg(long, default_value_t = 32)]
+        n_predict: usize,
+        #[arg(long, default_value_t = 512)]
+        ctx: usize,
+        /// Sampling temperature; 0 selects greedy decoding
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 40)]
+        top_k: usize,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
     },
 }
 
@@ -107,6 +143,37 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Tokenize { model, text, chat } => {
+            let m = GgufModel::open(&model).map_err(|e| e.to_string())?;
+            let tok = Tokenizer::from_metadata(m.metadata()).map_err(|e| e.to_string())?;
+            let rendered = generate::build_prompt(&tok, &text, chat);
+            let ids = tok.encode(&rendered).map_err(|e| e.to_string())?;
+            println!("tokens   : {}", ids.len());
+            println!("ids      : {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+            println!("roundtrip: {}", tok.decode(&ids).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        Command::Generate {
+            model,
+            prompt,
+            chat,
+            n_predict,
+            ctx,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+        } => generate::run(&GenerateArgs {
+            model,
+            prompt,
+            chat,
+            n_predict,
+            ctx,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+        }),
     }
 }
 
