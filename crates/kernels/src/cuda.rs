@@ -400,6 +400,10 @@ impl Backend for CudaBackend {
         self.sync_stream()
     }
 
+    fn device_bytes(&self) -> usize {
+        self.device_bytes_allocated()
+    }
+
     fn gather_row(
         &self,
         ty: GgmlType,

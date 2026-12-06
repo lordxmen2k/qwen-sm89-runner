@@ -108,6 +108,12 @@ impl<B: Backend> Engine<B> {
     /// every position is written before it is read, so a new sequence simply starts at 0.
     pub fn reset(&mut self) {}
 
+    /// The backend this engine runs on. It lets a caller ask the backend how
+    /// much device memory it holds, which is what the bench reports.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngineError> {
         if pos >= self.ctx {
             return Err(EngineError::ContextExceeded { pos, ctx: self.ctx });

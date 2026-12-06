@@ -153,6 +153,21 @@ enum Command {
         #[arg(long, default_value_t = 12282)]
         vram_mb: usize,
     },
+    /// Measure prefill and decode throughput
+    Bench {
+        #[command(flatten)]
+        model: ModelArgs,
+        #[arg(long, default_value = "Hello")]
+        prompt: String,
+        #[arg(long, default_value_t = 2048)]
+        ctx: usize,
+        #[arg(long, default_value_t = 64)]
+        decode_tokens: usize,
+        #[arg(long, default_value = "cuda")]
+        backend: String,
+        #[arg(long, default_value_t = 12282)]
+        vram_mb: usize,
+    },
     /// Download the model if it is missing, then print the path it resolved to
     Fetch {
         #[command(flatten)]
@@ -674,6 +689,46 @@ fn run(cli: Cli) -> Result<(), CliError> {
             println!("{}", path.display());
             Ok(())
         }
+
+        Command::Bench {
+            model,
+            prompt,
+            ctx,
+            decode_tokens,
+            backend,
+            vram_mb,
+        } => {
+            // The backend name is checked before the model is opened so a typo
+            // is reported immediately.
+            let choice = BackendChoice::parse(&backend)?;
+            let path = resolve_model(&model)?;
+            with_layer_map(&path, |m, cfg, map| {
+                let tk = Tokenizer::from_metadata(m.metadata())
+                    .map_err(|e| CliError::Model(e.to_string()))?;
+                let prompt_ids = tk
+                    .encode(&prompt)
+                    .map_err(|e| CliError::Model(e.to_string()))?;
+                println!("backend       : {backend}");
+                match choice {
+                    BackendChoice::Cuda => {
+                        require_fit(m, cfg, ctx, vram_mb)?;
+                        let b = CudaBackend::new().map_err(|e| CliError::Gpu(e.to_string()))?;
+                        bench_with(b, m, cfg, map, &prompt_ids, ctx, decode_tokens)
+                            .map_err(CliError::Gpu)
+                    }
+                    BackendChoice::Cpu => bench_with(
+                        CpuRefBackend::new(),
+                        m,
+                        cfg,
+                        map,
+                        &prompt_ids,
+                        ctx,
+                        decode_tokens,
+                    )
+                    .map_err(CliError::Model),
+                }
+            })
+        }
     }
 }
 
@@ -686,6 +741,108 @@ fn main() -> ExitCode {
             ExitCode::from(e.code())
         }
     }
+}
+
+/// What a bench run measured. Every field is a measurement, not an estimate.
+struct BenchReport {
+    load_s: f64,
+    prefill_tokens: usize,
+    prefill_s: f64,
+    decode_tokens: usize,
+    decode_s: f64,
+    device_bytes: usize,
+}
+
+impl BenchReport {
+    fn prefill_line(&self) -> String {
+        let rate = self.prefill_tokens as f64 / self.prefill_s.max(1e-9);
+        format!(
+            "prefill       : {:>6} tokens in {:>7.3} s ({:>7.2} tok/s)",
+            self.prefill_tokens, self.prefill_s, rate
+        )
+    }
+
+    fn decode_line(&self) -> String {
+        let rate = self.decode_tokens as f64 / self.decode_s.max(1e-9);
+        let ms = self.decode_s * 1000.0 / self.decode_tokens.max(1) as f64;
+        format!(
+            "decode        : {:>6} tokens in {:>7.3} s ({:>7.2} tok/s, {:>7.2} ms/token)",
+            self.decode_tokens, self.decode_s, rate, ms
+        )
+    }
+}
+
+/// Runs a prompt through the engine and measures what it costs.
+///
+/// The measurement covers the whole decode path: every token is a full forward
+/// pass, and the logits are downloaded to the host on every step, so the
+/// numbers include the transfer.
+fn bench_with<B: Backend>(
+    backend: B,
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    map: &LayerMap,
+    prompt_ids: &[u32],
+    ctx: usize,
+    decode_tokens: usize,
+) -> Result<(), String> {
+    if prompt_ids.is_empty() {
+        return Err("the prompt produced no tokens".to_owned());
+    }
+    if decode_tokens == 0 {
+        return Err("nothing to decode; --decode-tokens must be at least 1".to_owned());
+    }
+    if prompt_ids.len() + decode_tokens > ctx {
+        return Err(format!(
+            "prompt {} + decode {decode_tokens} does not fit in context {ctx}",
+            prompt_ids.len()
+        ));
+    }
+
+    let t_load = std::time::Instant::now();
+    let mut engine = Engine::new(backend, model, cfg, map, ctx).map_err(|e| e.to_string())?;
+    let load_s = t_load.elapsed().as_secs_f64();
+
+    let t_pre = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for (i, id) in prompt_ids.iter().enumerate() {
+        logits = engine.forward(*id, i).map_err(|e| e.to_string())?;
+    }
+    let prefill_s = t_pre.elapsed().as_secs_f64();
+
+    let mut pos = prompt_ids.len();
+    let t_dec = std::time::Instant::now();
+    for _ in 0..decode_tokens {
+        let next = sample_greedy(&logits);
+        logits = engine.forward(next, pos).map_err(|e| e.to_string())?;
+        pos += 1;
+    }
+    let decode_s = t_dec.elapsed().as_secs_f64();
+
+    let report = BenchReport {
+        load_s,
+        prefill_tokens: prompt_ids.len(),
+        prefill_s,
+        decode_tokens,
+        decode_s,
+        device_bytes: engine.backend().device_bytes(),
+    };
+
+    println!("load          : {:>7.3} s", report.load_s);
+    println!("{}", report.prefill_line());
+    println!("{}", report.decode_line());
+    if report.device_bytes == 0 {
+        println!(
+            "device bytes  : {:>7.1} MiB (the cpu reference backend holds its buffers in host memory)",
+            0.0
+        );
+    } else {
+        println!("device bytes  : {:>7.1} MiB", mib(report.device_bytes));
+    }
+    println!();
+    println!("note: decode time includes the per-step logits download to the host,");
+    println!("      and prefill runs one token at a time through the decode path.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -701,8 +858,8 @@ mod tests {
     use tokenizer::Tokenizer;
 
     use super::{
-        compare_logits, quant_histogram, resolve_model, run_with, verify_pair, BackendChoice, Cli,
-        CliError, Command, ModelArgs, RunOpts,
+        bench_with, compare_logits, quant_histogram, resolve_model, run_with, verify_pair,
+        BackendChoice, BenchReport, Cli, CliError, Command, ModelArgs, RunOpts,
     };
     use crate::sha256;
 
@@ -742,6 +899,66 @@ mod tests {
     fn compare_logits_rejects_empty_logits() {
         let err = compare_logits(&[], &[]).unwrap_err();
         assert!(err.contains("logits"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bench_report_formats_rates() {
+        use super::BenchReport;
+        let r = BenchReport {
+            load_s: 1.0,
+            prefill_tokens: 10,
+            prefill_s: 0.5,
+            decode_tokens: 20,
+            decode_s: 2.0,
+            device_bytes: 512 * 1024 * 1024,
+        };
+        let line = r.decode_line();
+        assert!(line.contains("10.00 tok/s"), "unexpected line: {line}");
+        assert!(line.contains("100.00 ms/token"), "unexpected line: {line}");
+    }
+
+    #[test]
+    fn bench_report_formats_the_prefill_rate() {
+        let r = BenchReport {
+            load_s: 1.0,
+            prefill_tokens: 10,
+            prefill_s: 0.5,
+            decode_tokens: 20,
+            decode_s: 2.0,
+            device_bytes: 512 * 1024 * 1024,
+        };
+        let line = r.prefill_line();
+        assert!(line.contains("20.00 tok/s"), "unexpected line: {line}");
+    }
+
+    #[test]
+    fn bench_with_measures_the_cpu_backend() {
+        let (_dir, model, cfg, map) = tiny_model();
+        bench_with(CpuRefBackend::new(), &model, &cfg, &map, &[3u32], 64, 3)
+            .expect("the bench run should succeed");
+    }
+
+    #[test]
+    fn bench_with_refuses_an_empty_prompt() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let err = bench_with(CpuRefBackend::new(), &model, &cfg, &map, &[], 64, 3).unwrap_err();
+        assert!(err.contains("no tokens"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bench_with_refuses_a_run_that_does_not_fit_the_context() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let err = bench_with(CpuRefBackend::new(), &model, &cfg, &map, &[1u32], 4, 8).unwrap_err();
+        assert!(err.contains("context"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bench_with_accepts_a_run_that_fills_the_context_exactly() {
+        let (_dir, model, cfg, map) = tiny_model();
+        // One prompt token and four decode tokens fill a context of five: the
+        // last forward sits at position 4, which is still inside the context.
+        bench_with(CpuRefBackend::new(), &model, &cfg, &map, &[3u32], 5, 4)
+            .expect("a run that fills the context exactly should succeed");
     }
 
     #[test]
@@ -1026,6 +1243,38 @@ mod tests {
             }
             _ => panic!("expected the verify subcommand"),
         }
+
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "bench",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--ctx",
+            "2048",
+            "--decode-tokens",
+            "64",
+            "--backend",
+            "cpu",
+            "--vram-mb",
+            "12282",
+        ])
+        .expect("bench should parse");
+        match cli.command {
+            Command::Bench {
+                ctx,
+                decode_tokens,
+                backend,
+                vram_mb,
+                ..
+            } => {
+                assert_eq!(ctx, 2048);
+                assert_eq!(decode_tokens, 64);
+                assert_eq!(backend, "cpu");
+                assert_eq!(vram_mb, 12282);
+            }
+            _ => panic!("expected the bench subcommand"),
+        }
     }
 
     #[test]
@@ -1038,6 +1287,7 @@ mod tests {
             vec!["qwen-sm89-runner", "generate"],
             vec!["qwen-sm89-runner", "run"],
             vec!["qwen-sm89-runner", "verify"],
+            vec!["qwen-sm89-runner", "bench"],
             vec!["qwen-sm89-runner", "fetch"],
             vec!["qwen-sm89-runner", "tokenize", "--text", "hello"],
         ] {
@@ -1051,6 +1301,7 @@ mod tests {
                 | Command::Generate { model, .. }
                 | Command::Run { model, .. }
                 | Command::Verify { model, .. }
+                | Command::Bench { model, .. }
                 | Command::Fetch { model }
                 | Command::Tokenize { model, .. } => model,
             };

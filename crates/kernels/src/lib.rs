@@ -124,4 +124,10 @@ pub trait Backend {
         -> Result<(), KernelError>;
     fn argmax(&self, x: &Self::Buf, len: usize) -> Result<u32, KernelError>;
     fn sync(&self) -> Result<(), KernelError>;
+
+    /// Device bytes this backend has allocated. Backends that do not live on a
+    /// device return 0.
+    fn device_bytes(&self) -> usize {
+        0
+    }
 }
