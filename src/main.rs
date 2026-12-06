@@ -1,2 +1,127 @@
-// Scaffolded by the orchestrator. Task 11 fills this in.
-fn main() {}
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use gguf::GgufModel;
+use model::{plan, ArchConfig};
+use quant::GgmlType;
+
+#[derive(Parser)]
+#[command(name = "qwen-sm89-runner", about = "Qwen GGUF inference on sm_89")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print architecture, dimensions, tensor and quant summary
+    Info { model: PathBuf },
+    /// Print the VRAM budget for a context length without allocating anything
+    Plan {
+        model: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long, default_value_t = 12282)]
+        vram_mb: usize,
+    },
+}
+
+fn quant_histogram(types: &[u32]) -> BTreeMap<String, usize> {
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    for t in types {
+        let name = match GgmlType::from_id(*t) {
+            Ok(ty) => format!("{ty:?}"),
+            Err(_) => format!("unsupported({t})"),
+        };
+        *out.entry(name).or_insert(0) += 1;
+    }
+    out
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Command::Info { model } => {
+            let m = GgufModel::open(&model).map_err(|e| e.to_string())?;
+            let cfg = ArchConfig::from_metadata(m.metadata(), &m).map_err(|e| e.to_string())?;
+            let tensors = m.tensors().map_err(|e| e.to_string())?;
+
+            println!("file            : {}", model.display());
+            println!("architecture    : {}", cfg.arch);
+            println!("layers          : {}", cfg.block_count);
+            println!("embedding       : {}", cfg.embedding_length);
+            println!("ffn             : {}", cfg.feed_forward_length);
+            println!("heads q/kv      : {} / {}", cfg.head_count, cfg.head_count_kv);
+            println!("head dim k/v    : {} / {}", cfg.key_length, cfg.value_length);
+            println!("rope dims       : {}", cfg.rope_dimension_count);
+            println!("rms eps         : {:e}", cfg.rms_norm_eps);
+            println!("vocab           : {}", cfg.vocab_size);
+            println!("qk norm         : {}", cfg.has_qk_norm);
+            println!("tied output     : {}", cfg.tied_output);
+            println!("tensors         : {}", tensors.len());
+
+            let types: Vec<u32> = tensors.iter().map(|t| t.info.ggml_type).collect();
+            let total: usize = tensors.iter().map(|t| t.data.len()).sum();
+            println!("weights on disk : {:.2} GiB", mib(total) / 1024.0);
+            println!("quant histogram :");
+            for (name, count) in quant_histogram(&types) {
+                println!("  {name:<18} {count}");
+            }
+            Ok(())
+        }
+        Command::Plan { model, ctx, vram_mb } => {
+            let m = GgufModel::open(&model).map_err(|e| e.to_string())?;
+            let cfg = ArchConfig::from_metadata(m.metadata(), &m).map_err(|e| e.to_string())?;
+            let available = vram_mb * 1024 * 1024;
+            let p = plan(&m, &cfg, ctx, available).map_err(|e| e.to_string())?;
+
+            println!("context         : {ctx}");
+            println!("available VRAM  : {:.2} MiB", mib(available));
+            println!("weights         : {:.2} MiB", mib(p.weights_bytes));
+            println!("kv cache        : {:.2} MiB", mib(p.kv_bytes));
+            println!("activations     : {:.2} MiB", mib(p.activation_bytes));
+            println!("cuda context    : {:.2} MiB", mib(p.context_allowance_bytes));
+            println!("reserve         : {:.2} MiB", mib(p.reserve_bytes));
+            println!("total           : {:.2} MiB", mib(p.total_bytes));
+            println!("fits            : {}", p.fits);
+            match p.max_ctx_that_fits {
+                Some(max) => println!("max ctx at this VRAM : {max}"),
+                None => println!("max ctx at this VRAM : none, weights alone exceed the budget"),
+            }
+            if !p.fits {
+                return Err(format!("model does not fit at context {ctx}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quant_histogram;
+
+    #[test]
+    fn histogram_counts_by_type_name() {
+        let h = quant_histogram(&[12, 12, 14, 0, 99]);
+        assert_eq!(h.get("Q4K"), Some(&2));
+        assert_eq!(h.get("Q6K"), Some(&1));
+        assert_eq!(h.get("F32"), Some(&1));
+        assert_eq!(h.get("unsupported(99)"), Some(&1));
+    }
+}
