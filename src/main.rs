@@ -91,7 +91,15 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("fits            : {}", p.fits);
             match p.max_ctx_that_fits {
                 Some(max) => println!("max ctx at this VRAM : {max}"),
-                None => println!("max ctx at this VRAM : none, weights alone exceed the budget"),
+                None if p.weights_bytes >= available => {
+                    println!("max ctx at this VRAM : none, the weights alone exceed the budget")
+                }
+                None => println!(
+                    "max ctx at this VRAM : none, the fixed overhead does not fit \
+                     ({:.0} MiB cuda context + {:.0} MiB reserve)",
+                    mib(p.context_allowance_bytes),
+                    mib(p.reserve_bytes)
+                ),
             }
             if !p.fits {
                 return Err(format!("model does not fit at context {ctx}"));
