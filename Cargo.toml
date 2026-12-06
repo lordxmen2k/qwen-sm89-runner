@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/gguf", "crates/quant"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "1"
+memmap2 = "0.9"
+half = "2"
+rayon = "1"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
