@@ -1,0 +1,12 @@
+[package]
+name = "kernels"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+half.workspace = true
+quant = { path = "../quant" }
+
+[dev-dependencies]
+half.workspace = true

@@ -1,0 +1,86 @@
+pub mod cpu_ref;
+
+pub use cpu_ref::{CpuBuf, CpuRefBackend};
+
+use thiserror::Error;
+
+use quant::GgmlType;
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("buffer {name} has {got} bytes, expected {want}")]
+    BadSize { name: &'static str, got: usize, want: usize },
+    #[error("quant error: {0}")]
+    Quant(#[from] quant::QuantError),
+    #[error("backend error: {0}")]
+    Backend(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvDType {
+    F16,
+    F32,
+}
+
+pub trait Backend {
+    type Buf;
+
+    fn alloc(&self, bytes: usize) -> Result<Self::Buf, KernelError>;
+    fn upload(&self, dst: &mut Self::Buf, src: &[u8]) -> Result<(), KernelError>;
+    fn download(&self, src: &Self::Buf, dst: &mut [u8]) -> Result<(), KernelError>;
+
+    fn gemv(
+        &self,
+        ty: GgmlType,
+        w: &Self::Buf,
+        rows: usize,
+        cols: usize,
+        x: &Self::Buf,
+        y: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    fn rmsnorm(
+        &self,
+        x: &Self::Buf,
+        weight: &Self::Buf,
+        len: usize,
+        eps: f32,
+        out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    fn rope_neox(
+        &self,
+        x: &mut Self::Buf,
+        heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        base: f32,
+    ) -> Result<(), KernelError>;
+
+    fn attention_decode(
+        &self,
+        q: &Self::Buf,
+        k: &Self::Buf,
+        v: &Self::Buf,
+        kv_dtype: KvDType,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    fn softmax_inplace(&self, x: &mut Self::Buf, len: usize) -> Result<(), KernelError>;
+    fn silu_mul(
+        &self,
+        gate: &Self::Buf,
+        up: &Self::Buf,
+        len: usize,
+        out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+    fn add(&self, a: &Self::Buf, b: &Self::Buf, len: usize, out: &mut Self::Buf)
+        -> Result<(), KernelError>;
+    fn argmax(&self, x: &Self::Buf, len: usize) -> Result<u32, KernelError>;
+    fn sync(&self) -> Result<(), KernelError>;
+}

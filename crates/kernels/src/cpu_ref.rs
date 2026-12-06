@@ -1,0 +1,301 @@
+use half::f16;
+
+use quant::{dequantize, GgmlType};
+
+use crate::{Backend, KernelError, KvDType};
+
+/// A plain byte buffer. Every backend buffer is byte-addressed: f32 arrays are
+/// len * 4 bytes in little-endian order, quantized weights are raw block bytes,
+/// and the KV cache is f16 bytes. This keeps the CPU reference free of unsafe
+/// casts and makes upload and download symmetric.
+#[derive(Clone)]
+pub struct CpuBuf {
+    bytes: Vec<u8>,
+}
+
+impl CpuBuf {
+    pub fn new(bytes: usize) -> Self {
+        CpuBuf { bytes: vec![0u8; bytes] }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn f32_at(&self, i: usize) -> f32 {
+        let at = i * 4;
+        f32::from_le_bytes([
+            self.bytes[at],
+            self.bytes[at + 1],
+            self.bytes[at + 2],
+            self.bytes[at + 3],
+        ])
+    }
+
+    pub fn set_f32(&mut self, i: usize, v: f32) {
+        let at = i * 4;
+        self.bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn need(&self, name: &'static str, want: usize) -> Result<(), KernelError> {
+        if self.bytes.len() < want {
+            Err(KernelError::BadSize { name, got: self.bytes.len(), want })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn kv_at(buf: &CpuBuf, index: usize, dtype: KvDType) -> f32 {
+    match dtype {
+        KvDType::F32 => buf.f32_at(index),
+        KvDType::F16 => {
+            let at = index * 2;
+            f16::from_le_bytes([buf.as_bytes()[at], buf.as_bytes()[at + 1]]).to_f32()
+        }
+    }
+}
+
+pub struct CpuRefBackend;
+
+impl CpuRefBackend {
+    pub fn new() -> Self {
+        CpuRefBackend
+    }
+}
+
+impl Default for CpuRefBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Backend for CpuRefBackend {
+    type Buf = CpuBuf;
+
+    fn alloc(&self, bytes: usize) -> Result<CpuBuf, KernelError> {
+        Ok(CpuBuf::new(bytes))
+    }
+
+    fn upload(&self, dst: &mut CpuBuf, src: &[u8]) -> Result<(), KernelError> {
+        if dst.bytes.len() != src.len() {
+            return Err(KernelError::BadSize {
+                name: "upload",
+                got: src.len(),
+                want: dst.bytes.len(),
+            });
+        }
+        dst.bytes.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn download(&self, src: &CpuBuf, dst: &mut [u8]) -> Result<(), KernelError> {
+        if dst.len() != src.len() {
+            return Err(KernelError::BadSize {
+                name: "download",
+                got: dst.len(),
+                want: src.len(),
+            });
+        }
+        dst.copy_from_slice(src.as_bytes());
+        Ok(())
+    }
+
+    fn gemv(
+        &self,
+        ty: GgmlType,
+        w: &CpuBuf,
+        rows: usize,
+        cols: usize,
+        x: &CpuBuf,
+        y: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        w.need("gemv weight", rows * row_bytes)?;
+        x.need("gemv x", cols * 4)?;
+        y.need("gemv y", rows * 4)?;
+
+        let src = w.as_bytes();
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            let at = r * row_bytes;
+            dequantize(ty, &src[at..at + row_bytes], &mut row)?;
+            let mut acc = 0.0f32;
+            for c in 0..cols {
+                acc += row[c] * x.f32_at(c);
+            }
+            y.set_f32(r, acc);
+        }
+        Ok(())
+    }
+
+    fn rmsnorm(
+        &self,
+        x: &CpuBuf,
+        weight: &CpuBuf,
+        len: usize,
+        eps: f32,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        x.need("rmsnorm x", len * 4)?;
+        weight.need("rmsnorm weight", len * 4)?;
+        out.need("rmsnorm out", len * 4)?;
+
+        let mut sum_sq = 0.0f32;
+        for i in 0..len {
+            let v = x.f32_at(i);
+            sum_sq += v * v;
+        }
+        let inv = 1.0 / (sum_sq / len as f32 + eps).sqrt();
+        for i in 0..len {
+            out.set_f32(i, x.f32_at(i) * inv * weight.f32_at(i));
+        }
+        Ok(())
+    }
+
+    fn rope_neox(
+        &self,
+        x: &mut CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        base: f32,
+    ) -> Result<(), KernelError> {
+        x.need("rope x", heads * head_dim * 4)?;
+        let half = rope_dim / 2;
+        for h in 0..heads {
+            let off = h * head_dim;
+            for i in 0..half {
+                let freq = 1.0 / base.powf((2 * i) as f32 / rope_dim as f32);
+                let angle = pos as f32 * freq;
+                let (s, c) = angle.sin_cos();
+                let a = x.f32_at(off + i);
+                let b = x.f32_at(off + i + half);
+                x.set_f32(off + i, a * c - b * s);
+                x.set_f32(off + i + half, a * s + b * c);
+            }
+        }
+        Ok(())
+    }
+
+    fn attention_decode(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        kv_dtype: KvDType,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        q.need("attention q", q_heads * head_dim * 4)?;
+        out.need("attention out", q_heads * head_dim * 4)?;
+
+        let group = (q_heads / kv_heads.max(1)).max(1);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let kv_stride = kv_heads * head_dim;
+
+        for h in 0..q_heads {
+            let kv_h = h / group;
+            let mut scores = Vec::with_capacity(pos + 1);
+            for t in 0..=pos {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    let kval = kv_at(k, t * kv_stride + kv_h * head_dim + d, kv_dtype);
+                    dot += q.f32_at(h * head_dim + d) * kval;
+                }
+                scores.push(dot * scale);
+            }
+            let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for t in 0..=pos {
+                    let vval = kv_at(v, t * kv_stride + kv_h * head_dim + d, kv_dtype);
+                    acc += exps[t] / sum * vval;
+                }
+                out.set_f32(h * head_dim + d, acc);
+            }
+        }
+        Ok(())
+    }
+
+    fn softmax_inplace(&self, x: &mut CpuBuf, len: usize) -> Result<(), KernelError> {
+        x.need("softmax x", len * 4)?;
+        let mut max = f32::NEG_INFINITY;
+        for i in 0..len {
+            max = max.max(x.f32_at(i));
+        }
+        let mut sum = 0.0f32;
+        for i in 0..len {
+            let e = (x.f32_at(i) - max).exp();
+            x.set_f32(i, e);
+            sum += e;
+        }
+        for i in 0..len {
+            x.set_f32(i, x.f32_at(i) / sum);
+        }
+        Ok(())
+    }
+
+    fn silu_mul(
+        &self,
+        gate: &CpuBuf,
+        up: &CpuBuf,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        gate.need("silu gate", len * 4)?;
+        up.need("silu up", len * 4)?;
+        out.need("silu out", len * 4)?;
+        for i in 0..len {
+            let g = gate.f32_at(i);
+            let silu = g / (1.0 + (-g).exp());
+            out.set_f32(i, silu * up.f32_at(i));
+        }
+        Ok(())
+    }
+
+    fn add(
+        &self,
+        a: &CpuBuf,
+        b: &CpuBuf,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        a.need("add a", len * 4)?;
+        b.need("add b", len * 4)?;
+        out.need("add out", len * 4)?;
+        for i in 0..len {
+            out.set_f32(i, a.f32_at(i) + b.f32_at(i));
+        }
+        Ok(())
+    }
+
+    fn argmax(&self, x: &CpuBuf, len: usize) -> Result<u32, KernelError> {
+        x.need("argmax x", len * 4)?;
+        let mut best = 0usize;
+        for i in 1..len {
+            if x.f32_at(i) > x.f32_at(best) {
+                best = i;
+            }
+        }
+        Ok(best as u32)
+    }
+
+    fn sync(&self) -> Result<(), KernelError> {
+        Ok(())
+    }
+}
