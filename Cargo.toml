@@ -12,6 +12,14 @@ engine = { path = "crates/engine" }
 kernels = { path = "crates/kernels" }
 tokenizer = { path = "crates/tokenizer" }
 
+# The run and verify subcommands are unit tested against the tiny synthetic
+# fixture, so the binary needs the same test-only helpers the other crates use.
+# Neither adds a new crate: tempfile is already an allowed workspace
+# dependency and testutil is a workspace member.
+[dev-dependencies]
+tempfile.workspace = true
+testutil = { path = "crates/testutil" }
+
 [workspace]
 resolver = "2"
 members = [

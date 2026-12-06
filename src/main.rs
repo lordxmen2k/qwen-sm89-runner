@@ -1,15 +1,19 @@
 mod generate;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use generate::GenerateArgs;
+use engine::{sample_greedy, sample_top_k_top_p, Engine, Rng};
 use gguf::GgufModel;
-use model::{plan, ArchConfig};
+use kernels::{Backend, CpuRefBackend, CudaBackend, VERIFY_MAX_ABS_LOGIT_DIFF};
+use model::{plan, validate, ArchConfig, LayerMap};
 use quant::GgmlType;
 use tokenizer::Tokenizer;
+
+use generate::GenerateArgs;
 
 #[derive(Parser)]
 #[command(name = "qwen-sm89-runner", about = "Qwen GGUF inference on sm_89")]
@@ -75,6 +79,91 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         seed: u64,
     },
+    /// Generate text and stream it to stdout
+    Run {
+        model: PathBuf,
+        #[arg(long, default_value = "Hello")]
+        prompt: String,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long, default_value_t = 64)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Wrap the prompt in the ChatML template
+        #[arg(long)]
+        chat: bool,
+        #[arg(long, default_value = "cuda")]
+        backend: String,
+        #[arg(long, default_value_t = 12282)]
+        vram_mb: usize,
+        /// Print the generated token ids to stderr
+        #[arg(long)]
+        print_tokens: bool,
+    },
+    /// Compare the CPU reference against CUDA on the same prompt
+    Verify {
+        model: PathBuf,
+        #[arg(long, default_value = "Hello")]
+        prompt: String,
+        #[arg(long, default_value_t = 512)]
+        ctx: usize,
+        #[arg(long, default_value_t = 4)]
+        steps: usize,
+        #[arg(long, default_value_t = 12282)]
+        vram_mb: usize,
+    },
+}
+
+/// Exit codes: 3 model or format, 4 GPU, 5 verification mismatch.
+#[derive(Debug)]
+enum CliError {
+    Model(String),
+    Gpu(String),
+    Verify(String),
+}
+
+impl CliError {
+    fn code(&self) -> u8 {
+        match self {
+            CliError::Model(_) => 3,
+            CliError::Gpu(_) => 4,
+            CliError::Verify(_) => 5,
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Model(m) | CliError::Gpu(m) | CliError::Verify(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+/// Which backend a subcommand should run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendChoice {
+    Cuda,
+    Cpu,
+}
+
+impl BackendChoice {
+    fn parse(name: &str) -> Result<BackendChoice, CliError> {
+        match name {
+            "cuda" => Ok(BackendChoice::Cuda),
+            "cpu" => Ok(BackendChoice::Cpu),
+            other => Err(CliError::Model(format!(
+                "unknown backend {other}; expected cuda or cpu"
+            ))),
+        }
+    }
 }
 
 fn quant_histogram(types: &[u32]) -> BTreeMap<String, usize> {
@@ -93,13 +182,229 @@ fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    match cli.command {
-        Command::Info { model } => {
-            let m = GgufModel::open(&model).map_err(|e| e.to_string())?;
-            let cfg = ArchConfig::from_metadata(m.metadata(), &m).map_err(|e| e.to_string())?;
-            let tensors = m.tensors().map_err(|e| e.to_string())?;
+/// Returns (argmax, max absolute difference) when both backends agree on the
+/// argmax, and an error describing the mismatch when they do not.
+fn compare_logits(cpu: &[f32], gpu: &[f32]) -> Result<(u32, f32), String> {
+    if cpu.len() != gpu.len() {
+        return Err(format!(
+            "cpu produced {} logits, cuda produced {}",
+            cpu.len(),
+            gpu.len()
+        ));
+    }
+    if cpu.is_empty() {
+        return Err("both backends produced no logits to compare".to_owned());
+    }
+    let mut worst = 0.0f32;
+    for (a, b) in cpu.iter().zip(gpu.iter()) {
+        worst = worst.max((a - b).abs());
+    }
+    let c = sample_greedy(cpu);
+    let g = sample_greedy(gpu);
+    if c != g {
+        return Err(format!(
+            "argmax mismatch: cpu {c}, cuda {g}, max abs diff {worst}"
+        ));
+    }
+    Ok((c, worst))
+}
 
+/// Opens the model and reads its architecture. This does not validate the
+/// tensor roles, so `info` and `plan` still work on a model the engine could
+/// not run.
+fn with_model<T>(
+    path: &Path,
+    f: impl FnOnce(&GgufModel, &ArchConfig) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let model = GgufModel::open(path).map_err(|e| CliError::Model(e.to_string()))?;
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model)
+        .map_err(|e| CliError::Model(e.to_string()))?;
+    f(&model, &cfg)
+}
+
+/// Opens the model and maps its tensor roles, which the engine needs.
+fn with_layer_map<T>(
+    path: &Path,
+    f: impl FnOnce(&GgufModel, &ArchConfig, &LayerMap) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    with_model(path, |m, cfg| {
+        let map = validate(m, cfg).map_err(|e| CliError::Model(e.to_string()))?;
+        f(m, cfg, &map)
+    })
+}
+
+fn require_fit(
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    ctx: usize,
+    vram_mb: usize,
+) -> Result<(), CliError> {
+    let available = vram_mb.saturating_mul(1024 * 1024);
+    let p = plan(model, cfg, ctx, available).map_err(|e| CliError::Model(e.to_string()))?;
+    if !p.fits {
+        return Err(CliError::Model(format!(
+            "the model does not fit in {vram_mb} MiB at context {ctx}; \
+             weights {:.0} MiB, kv {:.0} MiB, total {:.0} MiB",
+            mib(p.weights_bytes),
+            mib(p.kv_bytes),
+            mib(p.total_bytes)
+        )));
+    }
+    Ok(())
+}
+
+struct RunOpts {
+    prompt_ids: Vec<u32>,
+    ctx: usize,
+    max_tokens: usize,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    print_tokens: bool,
+}
+
+fn run_with<B: Backend>(
+    backend: B,
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    map: &LayerMap,
+    tk: &Tokenizer,
+    opts: &RunOpts,
+) -> Result<(), String> {
+    if opts.prompt_ids.is_empty() {
+        return Err("the prompt produced no tokens".to_owned());
+    }
+    if opts.prompt_ids.len() >= opts.ctx {
+        return Err(format!(
+            "the prompt is {} tokens and the context is {}",
+            opts.prompt_ids.len(),
+            opts.ctx
+        ));
+    }
+    let mut engine =
+        Engine::new(backend, model, cfg, map, opts.ctx).map_err(|e| e.to_string())?;
+
+    let mut pos = 0usize;
+    let mut logits = Vec::new();
+    for id in &opts.prompt_ids {
+        logits = engine.forward(*id, pos).map_err(|e| e.to_string())?;
+        pos += 1;
+    }
+
+    let mut rng = Rng::new(opts.seed);
+    let mut generated: Vec<u32> = Vec::new();
+    let mut printed = 0usize;
+    let mut stdout = std::io::stdout();
+
+    for _ in 0..opts.max_tokens {
+        if pos >= opts.ctx {
+            break;
+        }
+        let next = if opts.temp <= 0.0 {
+            sample_greedy(&logits)
+        } else {
+            sample_top_k_top_p(&logits, opts.top_k, opts.top_p, opts.temp, &mut rng)
+        };
+        if Some(next) == tk.eos() {
+            break;
+        }
+        generated.push(next);
+
+        // Decode the whole sequence and print only the new suffix. A token that
+        // ends mid UTF-8 sequence makes decode fail, so nothing is printed until
+        // the sequence is complete.
+        if let Ok(full) = tk.decode(&generated) {
+            if full.len() > printed && full.is_char_boundary(printed) {
+                let _ = stdout.write_all(full[printed..].as_bytes());
+                let _ = stdout.flush();
+                printed = full.len();
+            }
+        }
+
+        logits = engine.forward(next, pos).map_err(|e| e.to_string())?;
+        pos += 1;
+    }
+    let _ = writeln!(stdout);
+
+    if opts.print_tokens {
+        eprintln!("tokens: {generated:?}");
+    }
+    Ok(())
+}
+
+fn verify_with(
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    map: &LayerMap,
+    prompt_ids: &[u32],
+    ctx: usize,
+    steps: usize,
+) -> Result<(), CliError> {
+    if prompt_ids.len() + steps >= ctx {
+        return Err(CliError::Model(format!(
+            "prompt {} + steps {steps} does not fit in context {ctx}",
+            prompt_ids.len()
+        )));
+    }
+    let mut cpu = Engine::new(CpuRefBackend::new(), model, cfg, map, ctx)
+        .map_err(|e| CliError::Model(e.to_string()))?;
+    let gpu_backend = CudaBackend::new().map_err(|e| CliError::Gpu(e.to_string()))?;
+    let mut gpu = Engine::new(gpu_backend, model, cfg, map, ctx)
+        .map_err(|e| CliError::Gpu(e.to_string()))?;
+    verify_pair(&mut cpu, &mut gpu, prompt_ids, steps)
+}
+
+/// Runs the same prompt through two engines and compares them step by step.
+/// The two backends are generic so the comparison logic can be exercised
+/// without a card.
+fn verify_pair<A: Backend, B: Backend>(
+    cpu: &mut Engine<A>,
+    gpu: &mut Engine<B>,
+    prompt_ids: &[u32],
+    steps: usize,
+) -> Result<(), CliError> {
+    let mut max_diff = 0.0f32;
+    let mut token = 0u32;
+
+    for (i, id) in prompt_ids.iter().enumerate() {
+        let lc = cpu.forward(*id, i).map_err(|e| CliError::Model(e.to_string()))?;
+        let lg = gpu.forward(*id, i).map_err(|e| CliError::Gpu(e.to_string()))?;
+        let (next, diff) = compare_logits(&lc, &lg)
+            .map_err(|e| CliError::Verify(format!("prefill step {i} (token {id}): {e}")))?;
+        println!("prefill {i:<4} token {id:<7} argmax {next:<7} max|diff| {diff:.6}");
+        max_diff = max_diff.max(diff);
+        token = next;
+    }
+
+    let mut pos = prompt_ids.len();
+    for s in 0..steps {
+        let lc = cpu.forward(token, pos).map_err(|e| CliError::Model(e.to_string()))?;
+        let lg = gpu.forward(token, pos).map_err(|e| CliError::Gpu(e.to_string()))?;
+        let (next, diff) = compare_logits(&lc, &lg)
+            .map_err(|e| CliError::Verify(format!("decode step {s} (token {token}): {e}")))?;
+        println!("decode  {s:<4} token {token:<7} argmax {next:<7} max|diff| {diff:.6}");
+        max_diff = max_diff.max(diff);
+        token = next;
+        pos += 1;
+    }
+
+    println!("max abs logit diff : {max_diff:.6} (threshold {VERIFY_MAX_ABS_LOGIT_DIFF})");
+    if max_diff > VERIFY_MAX_ABS_LOGIT_DIFF {
+        return Err(CliError::Verify(format!(
+            "max abs logit diff {max_diff} exceeds the threshold {VERIFY_MAX_ABS_LOGIT_DIFF}. \
+             Do not raise the threshold: run the per-op tests in crates/kernels/tests/cuda_ops.rs \
+             to find which kernel drifts."
+        )));
+    }
+    println!("PASS: argmax identical at every step");
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<(), CliError> {
+    match cli.command {
+        Command::Info { model } => with_model(&model, |m, cfg| {
+            let tensors = m.tensors().map_err(|e| CliError::Model(e.to_string()))?;
             println!("file            : {}", model.display());
             println!("architecture    : {}", cfg.arch);
             println!("layers          : {}", cfg.block_count);
@@ -123,13 +428,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("  {name:<18} {count}");
             }
             Ok(())
-        }
-        Command::Plan { model, ctx, vram_mb } => {
-            let m = GgufModel::open(&model).map_err(|e| e.to_string())?;
-            let cfg = ArchConfig::from_metadata(m.metadata(), &m).map_err(|e| e.to_string())?;
-            let available = vram_mb * 1024 * 1024;
-            let p = plan(&m, &cfg, ctx, available).map_err(|e| e.to_string())?;
+        }),
 
+        Command::Plan { model, ctx, vram_mb } => with_model(&model, |m, cfg| {
+            let available = vram_mb.saturating_mul(1024 * 1024);
+            let p = plan(m, cfg, ctx, available).map_err(|e| CliError::Model(e.to_string()))?;
             println!("context         : {ctx}");
             println!("available VRAM  : {:.2} MiB", mib(available));
             println!("weights         : {:.2} MiB", mib(p.weights_bytes));
@@ -152,34 +455,42 @@ fn run(cli: Cli) -> Result<(), String> {
                 ),
             }
             if !p.fits {
-                return Err(format!("model does not fit at context {ctx}"));
+                return Err(CliError::Model(format!(
+                    "model does not fit at context {ctx}"
+                )));
             }
             Ok(())
-        }
-        Command::Tokenize { model, text, chat } => {
-            let m = GgufModel::open(&model).map_err(|e| e.to_string())?;
-            let tok = Tokenizer::from_metadata(m.metadata()).map_err(|e| e.to_string())?;
+        }),
+
+        Command::Tokenize { model, text, chat } => with_model(&model, |m, _| {
+            let tok = Tokenizer::from_metadata(m.metadata())
+                .map_err(|e| CliError::Model(e.to_string()))?;
             let rendered = generate::build_prompt(&tok, &text, chat);
-            let ids = tok.encode(&rendered).map_err(|e| e.to_string())?;
+            let ids = tok.encode(&rendered).map_err(|e| CliError::Model(e.to_string()))?;
             println!("tokens   : {}", ids.len());
             println!("ids      : {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
-            println!("roundtrip: {}", tok.decode(&ids).map_err(|e| e.to_string())?);
+            println!("roundtrip: {}", tok.decode(&ids).map_err(|e| CliError::Model(e.to_string()))?);
             Ok(())
+        }),
+
+        Command::Logits { model, prompt, chat, ctx, out } => {
+            generate::dump_logits(
+                &GenerateArgs {
+                    model,
+                    prompt,
+                    chat,
+                    n_predict: 0,
+                    ctx,
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 0.0,
+                    seed: 0,
+                },
+                &out,
+            )
+            .map_err(CliError::Model)
         }
-        Command::Logits { model, prompt, chat, ctx, out } => generate::dump_logits(
-            &GenerateArgs {
-                model,
-                prompt,
-                chat,
-                n_predict: 0,
-                ctx,
-                temperature: 0.0,
-                top_k: 0,
-                top_p: 0.0,
-                seed: 0,
-            },
-            &out,
-        ),
+
         Command::Generate {
             model,
             prompt,
@@ -200,6 +511,67 @@ fn run(cli: Cli) -> Result<(), String> {
             top_k,
             top_p,
             seed,
+        })
+        .map_err(CliError::Model),
+
+        Command::Run {
+            model,
+            prompt,
+            ctx,
+            max_tokens,
+            temp,
+            top_k,
+            top_p,
+            seed,
+            chat,
+            backend,
+            vram_mb,
+            print_tokens,
+        } => {
+            // The backend name is checked before the model is opened so a typo
+            // is reported immediately.
+            let choice = BackendChoice::parse(&backend)?;
+            with_layer_map(&model, |m, cfg, map| {
+                let tk = Tokenizer::from_metadata(m.metadata())
+                    .map_err(|e| CliError::Model(e.to_string()))?;
+                let text = generate::build_prompt(&tk, &prompt, chat);
+                let prompt_ids = tk.encode(&text).map_err(|e| CliError::Model(e.to_string()))?;
+                let opts = RunOpts {
+                    prompt_ids,
+                    ctx,
+                    max_tokens,
+                    temp,
+                    top_k,
+                    top_p,
+                    seed,
+                    print_tokens,
+                };
+                match choice {
+                    BackendChoice::Cuda => {
+                        require_fit(m, cfg, ctx, vram_mb)?;
+                        let b = CudaBackend::new().map_err(|e| CliError::Gpu(e.to_string()))?;
+                        run_with(b, m, cfg, map, &tk, &opts).map_err(CliError::Gpu)
+                    }
+                    BackendChoice::Cpu => {
+                        run_with(CpuRefBackend::new(), m, cfg, map, &tk, &opts)
+                            .map_err(CliError::Model)
+                    }
+                }
+            })
+        }
+
+        Command::Verify {
+            model,
+            prompt,
+            ctx,
+            steps,
+            vram_mb,
+        } => with_layer_map(&model, |m, cfg, map| {
+            require_fit(m, cfg, ctx, vram_mb)?;
+            let tk = Tokenizer::from_metadata(m.metadata())
+                .map_err(|e| CliError::Model(e.to_string()))?;
+            let prompt_ids = tk.encode(&prompt).map_err(|e| CliError::Model(e.to_string()))?;
+            verify_with(m, cfg, map, &prompt_ids, ctx, steps)
         }),
     }
 }
@@ -208,16 +580,29 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::from(3)
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(e.code())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::quant_histogram;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use clap::Parser;
+    use engine::Engine;
+    use gguf::GgufModel;
+    use kernels::CpuRefBackend;
+    use model::{validate, ArchConfig, LayerMap};
+    use tokenizer::Tokenizer;
+
+    use super::{
+        compare_logits, quant_histogram, run_with, verify_pair, BackendChoice, Cli, CliError,
+        Command, RunOpts,
+    };
 
     #[test]
     fn histogram_counts_by_type_name() {
@@ -226,5 +611,318 @@ mod tests {
         assert_eq!(h.get("Q6K"), Some(&1));
         assert_eq!(h.get("F32"), Some(&1));
         assert_eq!(h.get("unsupported(99)"), Some(&1));
+    }
+
+    #[test]
+    fn compare_logits_accepts_a_matching_argmax() {
+        let cpu = vec![0.1f32, 5.0, 2.0];
+        let gpu = vec![0.2f32, 4.9, 2.1];
+        let (argmax, diff) = compare_logits(&cpu, &gpu).unwrap();
+        assert_eq!(argmax, 1);
+        assert!((diff - 0.1).abs() < 1e-6, "diff was {diff}");
+    }
+
+    #[test]
+    fn compare_logits_rejects_a_different_argmax() {
+        let cpu = vec![0.1f32, 5.0, 2.0];
+        let gpu = vec![0.1f32, 4.0, 4.5];
+        let err = compare_logits(&cpu, &gpu).unwrap_err();
+        assert!(err.contains("argmax"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn compare_logits_rejects_a_length_mismatch() {
+        let err = compare_logits(&[1.0, 2.0], &[1.0]).unwrap_err();
+        assert!(err.contains("logits"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn compare_logits_rejects_empty_logits() {
+        let err = compare_logits(&[], &[]).unwrap_err();
+        assert!(err.contains("logits"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cli_error_exit_codes_are_the_documented_ones() {
+        assert_eq!(CliError::Model("x".to_owned()).code(), 3);
+        assert_eq!(CliError::Gpu("x".to_owned()).code(), 4);
+        assert_eq!(CliError::Verify("x".to_owned()).code(), 5);
+    }
+
+    #[test]
+    fn an_unknown_backend_is_refused_before_the_model_is_opened() {
+        let err = BackendChoice::parse("opencl").unwrap_err();
+        assert_eq!(err.code(), 3);
+        assert!(err.to_string().contains("unknown backend"), "{err}");
+        assert_eq!(BackendChoice::parse("cuda").unwrap(), BackendChoice::Cuda);
+        assert_eq!(BackendChoice::parse("cpu").unwrap(), BackendChoice::Cpu);
+    }
+
+    /// Writes the tiny synthetic model to a temporary file and loads it. The
+    /// directory is returned so the mapping stays alive for the test.
+    fn tiny_model() -> (tempfile::TempDir, GgufModel, ArchConfig, LayerMap) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.gguf");
+        fs::write(&path, testutil::qwen3_fixture_seeded(7)).unwrap();
+        let model = GgufModel::open(&path).unwrap();
+        let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+        let map = validate(&model, &cfg).unwrap();
+        (dir, model, cfg, map)
+    }
+
+    /// A tokenizer with one entry per vocabulary slot. The fixture carries no
+    /// tokenizer metadata, so the tests build one directly.
+    fn dummy_tokenizer(vocab: usize) -> Tokenizer {
+        let tokens: Vec<String> = (0..vocab).map(|_| "a".to_owned()).collect();
+        let types = vec![1i32; vocab];
+        Tokenizer::new(tokens, Vec::new(), types, None, None).unwrap()
+    }
+
+    #[test]
+    fn run_with_generates_on_the_cpu_backend() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let tk = dummy_tokenizer(cfg.vocab_size);
+        let opts = RunOpts {
+            prompt_ids: vec![3],
+            ctx: 64,
+            max_tokens: 3,
+            temp: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+            print_tokens: false,
+        };
+        run_with(CpuRefBackend::new(), &model, &cfg, &map, &tk, &opts)
+            .expect("the greedy run should succeed");
+    }
+
+    #[test]
+    fn run_with_samples_when_the_temperature_is_above_zero() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let tk = dummy_tokenizer(cfg.vocab_size);
+        let opts = RunOpts {
+            prompt_ids: vec![3],
+            ctx: 64,
+            max_tokens: 4,
+            temp: 0.7,
+            top_k: 8,
+            top_p: 0.9,
+            seed: 11,
+            print_tokens: false,
+        };
+        run_with(CpuRefBackend::new(), &model, &cfg, &map, &tk, &opts)
+            .expect("the sampled run should succeed");
+    }
+
+    #[test]
+    fn run_with_refuses_a_prompt_that_does_not_fit_the_context() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let tk = dummy_tokenizer(cfg.vocab_size);
+        let opts = RunOpts {
+            prompt_ids: vec![1, 2, 3],
+            ctx: 2,
+            max_tokens: 1,
+            temp: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+            print_tokens: false,
+        };
+        let err = run_with(CpuRefBackend::new(), &model, &cfg, &map, &tk, &opts).unwrap_err();
+        assert!(err.contains("context"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn run_with_refuses_an_empty_prompt() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let tk = dummy_tokenizer(cfg.vocab_size);
+        let opts = RunOpts {
+            prompt_ids: Vec::new(),
+            ctx: 64,
+            max_tokens: 1,
+            temp: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+            print_tokens: false,
+        };
+        let err = run_with(CpuRefBackend::new(), &model, &cfg, &map, &tk, &opts).unwrap_err();
+        assert!(err.contains("no tokens"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn verify_pair_accepts_two_identical_backends() {
+        let (_dir, model, cfg, map) = tiny_model();
+        let mut a = Engine::new(CpuRefBackend::new(), &model, &cfg, &map, 64).unwrap();
+        let mut b = Engine::new(CpuRefBackend::new(), &model, &cfg, &map, 64).unwrap();
+        verify_pair(&mut a, &mut b, &[3u32], 3).expect("two identical backends must agree");
+    }
+
+    #[test]
+    fn every_subcommand_parses_with_its_documented_flags() {
+        let cli = Cli::try_parse_from(["qwen-sm89-runner", "info", "m.gguf"])
+            .expect("info should parse");
+        assert!(matches!(cli.command, Command::Info { .. }));
+
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "plan",
+            "m.gguf",
+            "--ctx",
+            "128",
+            "--vram-mb",
+            "4096",
+        ])
+        .expect("plan should parse");
+        match cli.command {
+            Command::Plan { ctx, vram_mb, .. } => {
+                assert_eq!(ctx, 128);
+                assert_eq!(vram_mb, 4096);
+            }
+            _ => panic!("expected the plan subcommand"),
+        }
+
+        let cli = Cli::try_parse_from(["qwen-sm89-runner", "tokenize", "m.gguf", "hello", "--chat"])
+            .expect("tokenize should parse");
+        match cli.command {
+            Command::Tokenize { text, chat, .. } => {
+                assert_eq!(text, "hello");
+                assert!(chat);
+            }
+            _ => panic!("expected the tokenize subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "logits",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--ctx",
+            "64",
+            "--out",
+            "l.bin",
+        ])
+        .expect("logits should parse");
+        match cli.command {
+            Command::Logits { ctx, out, .. } => {
+                assert_eq!(ctx, 64);
+                assert_eq!(out, PathBuf::from("l.bin"));
+            }
+            _ => panic!("expected the logits subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "generate",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--n-predict",
+            "8",
+            "--ctx",
+            "64",
+            "--temperature",
+            "0.5",
+            "--top-k",
+            "20",
+            "--top-p",
+            "0.9",
+            "--seed",
+            "7",
+        ])
+        .expect("generate should parse");
+        match cli.command {
+            Command::Generate {
+                n_predict,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                ..
+            } => {
+                assert_eq!(n_predict, 8);
+                assert!((temperature - 0.5).abs() < 1e-6);
+                assert_eq!(top_k, 20);
+                assert!((top_p - 0.9).abs() < 1e-6);
+                assert_eq!(seed, 7);
+            }
+            _ => panic!("expected the generate subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "run",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--ctx",
+            "128",
+            "--max-tokens",
+            "8",
+            "--temp",
+            "0.7",
+            "--top-k",
+            "20",
+            "--top-p",
+            "0.9",
+            "--seed",
+            "3",
+            "--chat",
+            "--backend",
+            "cpu",
+            "--vram-mb",
+            "4096",
+            "--print-tokens",
+        ])
+        .expect("run should parse");
+        match cli.command {
+            Command::Run {
+                max_tokens,
+                temp,
+                top_k,
+                top_p,
+                seed,
+                chat,
+                backend,
+                vram_mb,
+                print_tokens,
+                ..
+            } => {
+                assert_eq!(max_tokens, 8);
+                assert!((temp - 0.7).abs() < 1e-6);
+                assert_eq!(top_k, 20);
+                assert!((top_p - 0.9).abs() < 1e-6);
+                assert_eq!(seed, 3);
+                assert!(chat);
+                assert_eq!(backend, "cpu");
+                assert_eq!(vram_mb, 4096);
+                assert!(print_tokens);
+            }
+            _ => panic!("expected the run subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "verify",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--ctx",
+            "512",
+            "--steps",
+            "4",
+            "--vram-mb",
+            "7906",
+        ])
+        .expect("verify should parse");
+        match cli.command {
+            Command::Verify { ctx, steps, vram_mb, .. } => {
+                assert_eq!(ctx, 512);
+                assert_eq!(steps, 4);
+                assert_eq!(vram_mb, 7906);
+            }
+            _ => panic!("expected the verify subcommand"),
+        }
     }
 }
