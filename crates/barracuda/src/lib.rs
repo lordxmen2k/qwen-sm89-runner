@@ -11,3 +11,4 @@ pub mod hardware;
 pub mod persist;
 pub mod runtime;
 pub mod tuning;
+pub mod ui;

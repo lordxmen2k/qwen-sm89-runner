@@ -28,6 +28,10 @@ engine = { path = "../engine" }
 # through the CUDA driver API. The workspace already pins cudarc, so this adds
 # no new dependency to the workspace.
 cudarc.workspace = true
+# The interface is a native eframe window with the glow renderer. The pair is
+# matched on the minor version, and no other renderer is carried.
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.29"
 
 [dev-dependencies]
 testutil = { path = "../testutil" }
