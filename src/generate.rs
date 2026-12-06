@@ -149,6 +149,49 @@ pub fn run(args: &GenerateArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs the prompt through the engine and writes the logits of the final
+/// position to the given path as little-endian f32. Used to compare this
+/// engine against an independent implementation.
+pub fn dump_logits(args: &GenerateArgs, out: &std::path::Path) -> Result<(), String> {
+    let m = GgufModel::open(&args.model).map_err(|e| e.to_string())?;
+    let cfg = ArchConfig::from_metadata(m.metadata(), &m).map_err(|e| e.to_string())?;
+    let map = validate(&m, &cfg).map_err(|e| e.to_string())?;
+    let tok = Tokenizer::from_metadata(m.metadata()).map_err(|e| e.to_string())?;
+
+    let text = build_prompt(&tok, &args.prompt, args.chat);
+    let prompt_ids = tok.encode(&text).map_err(|e| e.to_string())?;
+    if prompt_ids.is_empty() {
+        return Err("the prompt produced no tokens".to_owned());
+    }
+    if prompt_ids.len() > args.ctx {
+        return Err(format!(
+            "the prompt is {} tokens but the context is {}; raise --ctx",
+            prompt_ids.len(),
+            args.ctx
+        ));
+    }
+
+    let mut engine = Engine::new(CpuRefBackend::new(), &m, &cfg, &map, args.ctx)
+        .map_err(|e| e.to_string())?;
+    let mut logits = Vec::new();
+    for (pos, id) in prompt_ids.iter().enumerate() {
+        logits = engine.forward(*id, pos).map_err(|e| e.to_string())?;
+    }
+
+    let mut bytes = Vec::with_capacity(logits.len() * 4);
+    for v in &logits {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(out, &bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    eprintln!(
+        "wrote {} logits for {} prompt tokens to {}",
+        logits.len(),
+        prompt_ids.len(),
+        out.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

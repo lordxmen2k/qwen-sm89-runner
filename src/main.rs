@@ -38,6 +38,19 @@ enum Command {
         #[arg(long)]
         chat: bool,
     },
+    /// Run the prompt and write the final-position logits as little-endian f32
+    Logits {
+        model: PathBuf,
+        #[arg(long, default_value = "The capital of France is")]
+        prompt: String,
+        #[arg(long)]
+        chat: bool,
+        #[arg(long, default_value_t = 512)]
+        ctx: usize,
+        /// Destination file for the raw f32 logits
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Run the model on the CPU reference backend and print the continuation
     Generate {
         model: PathBuf,
@@ -153,6 +166,20 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("roundtrip: {}", tok.decode(&ids).map_err(|e| e.to_string())?);
             Ok(())
         }
+        Command::Logits { model, prompt, chat, ctx, out } => generate::dump_logits(
+            &GenerateArgs {
+                model,
+                prompt,
+                chat,
+                n_predict: 0,
+                ctx,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 0.0,
+                seed: 0,
+            },
+            &out,
+        ),
         Command::Generate {
             model,
             prompt,
