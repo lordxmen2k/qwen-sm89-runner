@@ -1,2 +1,6 @@
 [toolchain]
-channel = "stable"
+# This project is Windows-only (RTX 40-series, sm_89). A bare "stable" resolves
+# to the host triple, which on this machine is x86_64-pc-windows-gnu, and that
+# MinGW toolchain's linker is broken here. Pinning the MSVC toolchain makes a
+# plain `cargo build` work in any shell.
+channel = "stable-x86_64-pc-windows-msvc"
