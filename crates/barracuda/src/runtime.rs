@@ -5,7 +5,6 @@
 //! worker does the work and reports every step of it as an event.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,10 +16,12 @@ use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend};
 use model::{plan, validate, ArchConfig, LayerMap};
 use quant::GgmlType;
+use qwen_sm89_runner::model_ref::NullSink;
 use thiserror::Error;
 use tokenizer::Tokenizer;
-use trace::{EventKind, SourceKind, TraceHandle, TraceId, TraceRegistry, TuneCandidate};
+use trace::{EventKind, TraceHandle, TraceId, TraceRegistry, TuneCandidate};
 
+use crate::download::{self, DestinationPolicy};
 use crate::hardware::Hardware;
 use crate::tuning::{self, BackendChoice};
 
@@ -255,6 +256,14 @@ struct Loaded {
     ctx: usize,
 }
 
+/// Why a load failed, and whether the trace already carries the reason.
+enum LoadFailure {
+    /// The reason is not in the trace yet.
+    Unreported(String),
+    /// The trace already carries the reason.
+    Reported,
+}
+
 /// The result of one call.
 struct CallResult {
     tokens: u32,
@@ -267,10 +276,11 @@ impl Worker {
     fn run(mut self) {
         let mut loaded = match self.load() {
             Ok(loaded) => loaded,
-            Err(reason) => {
+            Err(LoadFailure::Unreported(reason)) => {
                 self.handle.emit(EventKind::ResolveRefused { reason });
                 return;
             }
+            Err(LoadFailure::Reported) => return,
         };
 
         let mut call_id = 0u64;
@@ -288,27 +298,41 @@ impl Worker {
     }
 
     /// The whole load, one event per step.
-    fn load(&mut self) -> Result<Loaded, String> {
+    fn load(&mut self) -> Result<Loaded, LoadFailure> {
         let spec = self.spec.clone();
         self.handle
             .emit(EventKind::ResolveStarted { model_ref: spec.clone() });
 
-        let path = resolve_local(&spec)?;
+        let resolution =
+            download::describe(&spec).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         self.handle.emit(EventKind::ResolveChosen {
-            source: SourceKind::LocalPath,
-            file: path.to_string_lossy().into_owned(),
-            how: "the model file is already on this machine".to_string(),
+            source: resolution.source,
+            file: resolution.file,
+            how: resolution.how,
         });
+
+        // The model is acquired here: a file that is on the machine is used as
+        // it is, and anything else is downloaded, with its progress in the
+        // trace.
+        let policy = DestinationPolicy::default();
+        let acquired = match download::acquire(&spec, &policy, &mut NullSink, &self.handle) {
+            Ok(acquired) => acquired,
+            // The acquisition already reported the reason in the trace.
+            Err(_) => return Err(LoadFailure::Reported),
+        };
+        let path = acquired.path;
 
         self.handle.emit(EventKind::OpenStarted {
             path: path.to_string_lossy().into_owned(),
         });
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let model = GgufModel::open(&path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let cfg = ArchConfig::from_metadata(model.metadata(), &model).map_err(|e| e.to_string())?;
-        let map = validate(&model, &cfg).map_err(|e| e.to_string())?;
-        let tok = Tokenizer::from_metadata(model.metadata()).map_err(|e| e.to_string())?;
+            .map_err(|e| LoadFailure::Unreported(format!("cannot open {}: {e}", path.display())))?;
+        let cfg = ArchConfig::from_metadata(model.metadata(), &model)
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let map = validate(&model, &cfg).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let tok = Tokenizer::from_metadata(model.metadata())
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         let quantisation = dominant_quantisation(&model);
         self.handle.emit(EventKind::OpenFinished {
             arch: cfg.arch.clone(),
@@ -322,7 +346,7 @@ impl Worker {
         let hardware = Hardware::probe();
         let available = available_memory(&hardware);
         let memory = plan(&model, &cfg, tuning::ATTENTION_POSITION_CAP, available)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         self.handle.emit(EventKind::PlanComputed {
             total_bytes: memory.total_bytes as u64,
             fits: memory.fits,
@@ -351,7 +375,7 @@ impl Worker {
                 candidate.fits = false;
             }
         }
-        let configuration = tuning::choose(&list).map_err(|e| e.to_string())?;
+        let configuration = tuning::choose(&list).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         self.handle.emit(EventKind::TuneSelected {
             candidates: list
                 .iter()
@@ -375,7 +399,8 @@ impl Worker {
             &cfg,
             &map,
             configuration.ctx,
-        )?;
+        )
+        .map_err(LoadFailure::Unreported)?;
         let device_bytes = engine.device_bytes();
         self.handle.emit(EventKind::EngineReady {
             ctx: configuration.ctx,
@@ -574,22 +599,6 @@ fn measure(
         return None;
     }
     Some(produced as f64 / seconds)
-}
-
-/// The local file a reference names, when it names one.
-fn resolve_local(spec: &str) -> Result<PathBuf, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("the model reference is empty".to_string());
-    }
-    let path = PathBuf::from(trimmed);
-    if path.is_file() {
-        return Ok(path);
-    }
-    Err(format!(
-        "no model file at {}; pass the path of a model that is on this machine",
-        path.display()
-    ))
 }
 
 /// The memory the planner is given.
