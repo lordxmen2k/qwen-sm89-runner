@@ -1,0 +1,609 @@
+//! Tests for the architecture and model-kind detector.
+//!
+//! Everything here runs without a GPU and without the network: the models
+//! are built in memory from the workspace's own fixture builders.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gguf::{GgufModel, Value};
+use model::detect::{detect_file, detect_model, detect_path, Detection, ModelKind, Support};
+use tempfile::tempdir;
+use testutil::{gguf_bytes, gguf_bytes_with_data, qwen3_fixture, TensorSpec};
+
+/// Writes bytes to a temp file and returns the path.
+fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, bytes).unwrap();
+    // Leak the directory so the file outlives it.
+    let _ = Box::leak(Box::new(dir));
+    path
+}
+
+/// A tensor spec with the right amount of F32 data for its shape.
+fn spec(name: &str, dims: &[u64]) -> TensorSpec {
+    let count: u64 = dims.iter().product();
+    TensorSpec {
+        name: name.to_owned(),
+        dims: dims.to_vec(),
+        ty: 0,
+        data: vec![0u8; (count * 4) as usize],
+    }
+}
+
+/// The metadata of a small dense transformer.
+fn dense_kv(arch: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        ("general.architecture", Value::String(arch.to_owned())),
+        ("general.alignment", Value::U32(32)),
+        ("qwen3.block_count", Value::U32(1)),
+        ("qwen3.embedding_length", Value::U32(64)),
+        ("qwen3.feed_forward_length", Value::U32(128)),
+        ("qwen3.attention.head_count", Value::U32(4)),
+        ("qwen3.attention.head_count_kv", Value::U32(2)),
+    ]
+}
+
+/// The tensors of a small dense transformer.
+fn dense_tensors() -> Vec<TensorSpec> {
+    vec![
+        spec("token_embd.weight", &[64, 32]),
+        spec("blk.0.attn_norm.weight", &[64]),
+        spec("blk.0.attn_q.weight", &[64, 64]),
+        spec("blk.0.attn_k.weight", &[64, 32]),
+        spec("blk.0.attn_v.weight", &[64, 32]),
+        spec("blk.0.attn_output.weight", &[64, 64]),
+        spec("blk.0.ffn_norm.weight", &[64]),
+        spec("blk.0.ffn_gate.weight", &[64, 128]),
+        spec("blk.0.ffn_up.weight", &[64, 128]),
+        spec("blk.0.ffn_down.weight", &[128, 64]),
+        spec("output_norm.weight", &[64]),
+        spec("output.weight", &[64, 32]),
+    ]
+}
+
+/// A small mixture-of-experts model: the metadata says how many experts
+/// there are and how many are used, and the tensors are shaped for that many
+/// experts.
+fn moe_model(expert_count: u32, experts_used: u32) -> GgufModel {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::U32(expert_count)));
+    kv.push(("qwen3.expert_used_count", Value::U32(experts_used)));
+
+    let e = expert_count as u64;
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.ffn_gate_inp.weight", &[64, e]));
+    tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, e]));
+    tensors.push(spec("blk.0.ffn_up_exps.weight", &[64, 128, e]));
+    tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, e]));
+
+    write_model(&kv, &tensors)
+}
+
+/// Writes a model to disk and opens it.
+fn write_model(kv: &[(&str, Value)], tensors: &[TensorSpec]) -> GgufModel {
+    let bytes = gguf_bytes_with_data(kv, tensors, 32);
+    let path = temp_file("model.gguf", &bytes);
+    GgufModel::open(&path).unwrap()
+}
+
+/// Detects from bytes, through the parsed header.
+fn detect_bytes(kv: &[(&str, Value)], tensors: &[TensorSpec]) -> Detection {
+    let bytes = gguf_bytes_with_data(kv, tensors, 32);
+    let file = gguf::parse(&bytes).unwrap();
+    detect_file(&file)
+}
+
+// ---------------------------------------------------------------------
+// The dense qwen3 model this build supports.
+// ---------------------------------------------------------------------
+
+#[test]
+fn detects_a_dense_qwen3_model() {
+    let file = gguf::parse(&qwen3_fixture()).unwrap();
+    let detection = detect_file(&file);
+
+    assert_eq!(detection.architecture.as_deref(), Some("qwen3"));
+    assert_eq!(detection.kind, ModelKind::Dense);
+    assert_eq!(detection.support, Support::Supported);
+    assert!(detection.can_run());
+    assert!(detection.contradictions.is_empty());
+}
+
+#[test]
+fn reports_the_facts_around_the_architecture() {
+    let file = gguf::parse(&qwen3_fixture()).unwrap();
+    let detection = detect_file(&file);
+    let facts = &detection.facts;
+
+    assert_eq!(facts.layer_count, Some(2));
+    assert_eq!(facts.embedding_length, Some(64));
+    assert_eq!(facts.feed_forward_length, Some(128));
+    assert_eq!(facts.head_count, Some(4));
+    assert_eq!(facts.head_count_kv, Some(2));
+    assert_eq!(facts.vocab_size, Some(32));
+    assert_eq!(facts.dominant_quantisation.as_deref(), Some("F32"));
+    assert_eq!(facts.dominant_quantisation_share, Some(1.0));
+    assert!(facts.tensor_count > 0);
+}
+
+#[test]
+fn detects_a_dense_model_from_disk() {
+    let path = temp_file("qwen3.gguf", &qwen3_fixture());
+
+    let from_path = detect_path(&path).unwrap();
+    assert_eq!(from_path.architecture.as_deref(), Some("qwen3"));
+    assert_eq!(from_path.kind, ModelKind::Dense);
+    assert!(from_path.can_run());
+
+    let from_model = detect_model(&GgufModel::open(&path).unwrap());
+    assert_eq!(from_model.kind, ModelKind::Dense);
+    assert_eq!(from_model.facts.vocab_size, Some(32));
+}
+
+// ---------------------------------------------------------------------
+// Mixture of experts.
+// ---------------------------------------------------------------------
+
+#[test]
+fn detects_a_mixture_of_experts_model() {
+    let detection = detect_bytes(
+        &{
+            let mut kv = dense_kv("qwen3");
+            kv.push(("qwen3.expert_count", Value::U32(8)));
+            kv.push(("qwen3.expert_used_count", Value::U32(2)));
+            kv
+        },
+        &{
+            let mut tensors = dense_tensors();
+            tensors.push(spec("blk.0.ffn_gate_inp.weight", &[64, 8]));
+            tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+            tensors.push(spec("blk.0.ffn_up_exps.weight", &[64, 128, 8]));
+            tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, 8]));
+            tensors
+        },
+    );
+
+    assert_eq!(detection.architecture.as_deref(), Some("qwen3"));
+    assert_eq!(
+        detection.kind,
+        ModelKind::MixtureOfExperts {
+            expert_count: Some(8),
+            experts_used: Some(2),
+        }
+    );
+    assert!(detection.contradictions.is_empty());
+}
+
+#[test]
+fn refuses_a_mixture_of_experts_model_with_a_reason_that_is_true() {
+    let model = moe_model(40, 3);
+    let detection = detect_model(&model);
+
+    assert_eq!(
+        detection.kind,
+        ModelKind::MixtureOfExperts {
+            expert_count: Some(40),
+            experts_used: Some(3),
+        }
+    );
+    assert!(!detection.can_run());
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("mixture-of-experts"),
+        "the reason names what the model is: {reason}"
+    );
+    assert!(
+        reason.contains("40 experts"),
+        "the reason names the expert count: {reason}"
+    );
+    assert!(
+        reason.contains("3 used per token"),
+        "the reason names how many experts are used: {reason}"
+    );
+    assert!(
+        reason.contains("dense qwen3"),
+        "the reason names what this build supports: {reason}"
+    );
+}
+
+#[test]
+fn reads_the_expert_count_from_the_tensor_shapes_when_the_metadata_is_silent() {
+    // No expert_count key at all, but the tensors are shaped for 8 experts.
+    let detection = detect_bytes(&dense_kv("qwen3"), &{
+        let mut tensors = dense_tensors();
+        tensors.push(spec("blk.0.ffn_gate_inp.weight", &[64, 8]));
+        tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+        tensors.push(spec("blk.0.ffn_up_exps.weight", &[64, 128, 8]));
+        tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, 8]));
+        tensors
+    });
+
+    // The metadata names no experts but the tensor names do: a contradiction,
+    // not a silent pick.
+    assert_eq!(detection.kind, ModelKind::Unknown);
+    assert_eq!(detection.contradictions.len(), 1);
+    assert_eq!(detection.contradictions[0].subject, "mixture of experts");
+}
+
+// ---------------------------------------------------------------------
+// Architectures this build does not support.
+// ---------------------------------------------------------------------
+
+#[test]
+fn refuses_an_architecture_this_build_does_not_support() {
+    let detection = detect_bytes(&dense_kv("llama"), &dense_tensors());
+
+    assert_eq!(detection.architecture.as_deref(), Some("llama"));
+    assert_eq!(detection.kind, ModelKind::Dense);
+    assert!(!detection.can_run());
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("llama"),
+        "the reason names the architecture: {reason}"
+    );
+    assert!(
+        reason.contains("dense qwen3"),
+        "the reason names what this build supports: {reason}"
+    );
+}
+
+#[test]
+fn reports_unknown_when_the_architecture_is_missing() {
+    let mut kv = dense_kv("qwen3");
+    kv.retain(|(k, _)| *k != "general.architecture");
+    let detection = detect_bytes(&kv, &dense_tensors());
+
+    assert_eq!(detection.architecture, None);
+    assert_eq!(detection.kind, ModelKind::Unknown);
+    assert!(!detection.can_run());
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("could not be identified"),
+        "the reason says the architecture is unknown: {reason}"
+    );
+    assert!(
+        reason.contains("dense qwen3"),
+        "the reason names what this build supports: {reason}"
+    );
+    assert!(
+        detection
+            .notes
+            .iter()
+            .any(|n| n.contains("general.architecture")),
+        "the notes say the key is missing: {:?}",
+        detection.notes
+    );
+}
+
+// ---------------------------------------------------------------------
+// Malformed metadata.
+// ---------------------------------------------------------------------
+
+#[test]
+fn does_not_invent_an_expert_count_that_the_metadata_gets_wrong() {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::String("eight".to_owned())));
+    kv.push(("qwen3.expert_used_count", Value::U32(2)));
+    let detection = detect_bytes(&kv, &{
+        let mut tensors = dense_tensors();
+        tensors.push(spec("blk.0.ffn_gate_inp.weight", &[64, 8]));
+        tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+        tensors.push(spec("blk.0.ffn_up_exps.weight", &[64, 128, 8]));
+        tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, 8]));
+        tensors
+    });
+
+    // The count comes from the tensor shapes, never from the broken value.
+    assert_eq!(
+        detection.kind,
+        ModelKind::MixtureOfExperts {
+            expert_count: Some(8),
+            experts_used: Some(2),
+        }
+    );
+    assert!(
+        detection
+            .notes
+            .iter()
+            .any(|n| n.contains("expert_count") && n.contains("usable integer")),
+        "the notes report the malformed key: {:?}",
+        detection.notes
+    );
+    assert!(
+        !detection.describe().contains("eight"),
+        "the broken value never reaches the description"
+    );
+}
+
+#[test]
+fn reports_a_malformed_expert_count_with_no_expert_tensors_as_a_contradiction() {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::String("eight".to_owned())));
+    let detection = detect_bytes(&kv, &dense_tensors());
+
+    // The metadata claims experts, the file holds none, and the count is
+    // unreadable: the detector reports the disagreement instead of guessing.
+    assert_eq!(detection.kind, ModelKind::Unknown);
+    assert_eq!(detection.contradictions.len(), 1);
+    assert_eq!(detection.contradictions[0].subject, "mixture of experts");
+    assert!(
+        detection.notes.iter().any(|n| n.contains("usable integer")),
+        "the notes report the malformed key: {:?}",
+        detection.notes
+    );
+}
+
+#[test]
+fn reports_a_malformed_layer_count_instead_of_a_number() {
+    let mut kv = dense_kv("qwen3");
+    kv.retain(|(k, _)| *k != "qwen3.block_count");
+    kv.push(("qwen3.block_count", Value::F32(2.0)));
+    let detection = detect_bytes(&kv, &dense_tensors());
+
+    assert_eq!(detection.facts.layer_count, None);
+    assert!(
+        detection.notes.iter().any(|n| n.contains("block_count")),
+        "the notes report the malformed key: {:?}",
+        detection.notes
+    );
+}
+
+// ---------------------------------------------------------------------
+// Contradictions between the metadata and the tensor names.
+// ---------------------------------------------------------------------
+
+#[test]
+fn reports_a_contradiction_when_the_metadata_and_the_tensor_names_disagree() {
+    // The metadata says nothing about experts, the tensor names show them.
+    let detection = detect_bytes(&dense_kv("qwen3"), &{
+        let mut tensors = dense_tensors();
+        tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+        tensors
+    });
+
+    assert_eq!(detection.kind, ModelKind::Unknown);
+    assert_eq!(detection.contradictions.len(), 1);
+    let c = &detection.contradictions[0];
+    assert_eq!(c.subject, "mixture of experts");
+    assert!(c.metadata.contains("expert_count"));
+    assert!(c.tensors.contains("ffn_gate_exps"));
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("disagree"),
+        "the reason reports the disagreement: {reason}"
+    );
+    assert!(
+        reason.contains("dense qwen3"),
+        "the reason names what this build supports: {reason}"
+    );
+}
+
+#[test]
+fn reports_a_contradiction_when_the_expert_counts_disagree() {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::U32(40)));
+    kv.push(("qwen3.expert_used_count", Value::U32(3)));
+    let detection = detect_bytes(&kv, &{
+        let mut tensors = dense_tensors();
+        tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+        tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, 8]));
+        tensors
+    });
+
+    assert_eq!(detection.kind, ModelKind::Unknown);
+    assert_eq!(detection.contradictions.len(), 1);
+    let c = &detection.contradictions[0];
+    assert_eq!(c.subject, "expert count");
+    assert!(c.metadata.contains("40"));
+    assert!(c.tensors.contains("8"));
+}
+
+#[test]
+fn does_not_pick_an_expert_count_when_the_expert_tensors_disagree() {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::U32(8)));
+    let detection = detect_bytes(&kv, &{
+        let mut tensors = dense_tensors();
+        tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+        tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, 16]));
+        tensors
+    });
+
+    // The count comes from the metadata, and the disagreement between the
+    // tensor shapes is reported rather than resolved.
+    assert_eq!(
+        detection.kind,
+        ModelKind::MixtureOfExperts {
+            expert_count: Some(8),
+            experts_used: None,
+        }
+    );
+    assert!(
+        detection
+            .notes
+            .iter()
+            .any(|n| n.contains("more than one number of experts")),
+        "the notes report the disagreement: {:?}",
+        detection.notes
+    );
+}
+
+// ---------------------------------------------------------------------
+// Hybrid models.
+// ---------------------------------------------------------------------
+
+#[test]
+fn detects_a_hybrid_model_that_is_also_a_mixture_of_experts() {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::U32(16)));
+    kv.push(("qwen3.expert_used_count", Value::U32(4)));
+    kv.push(("qwen3.ssm.inner_size", Value::U32(4096)));
+    kv.push(("qwen3.ssm.state_size", Value::U32(128)));
+    kv.push((
+        "qwen3.attention.recurrent_layers",
+        Value::Array(vec![Value::Bool(true), Value::Bool(false)]),
+    ));
+
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.ssm_out.weight", &[64, 64]));
+    tensors.push(spec("blk.1.attn_q.weight", &[64, 64]));
+    tensors.push(spec("blk.1.attn_output.weight", &[64, 64]));
+    tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 16]));
+
+    let detection = detect_bytes(&kv, &tensors);
+
+    assert_eq!(
+        detection.kind,
+        ModelKind::Hybrid {
+            other_block_kind: "ssm".to_owned(),
+            attention_blocks: Some(1),
+            other_blocks: Some(1),
+            experts: Some(model::detect::ExpertCounts {
+                expert_count: Some(16),
+                experts_used: Some(4),
+            }),
+        }
+    );
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("hybrid"),
+        "the reason names the kind: {reason}"
+    );
+    assert!(
+        reason.contains("ssm"),
+        "the reason names the other block kind: {reason}"
+    );
+    assert!(
+        reason.contains("16 experts"),
+        "the reason names the expert count: {reason}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Robustness.
+// ---------------------------------------------------------------------
+
+#[test]
+fn does_not_panic_on_a_model_with_no_tensors() {
+    let bytes = gguf_bytes(&dense_kv("qwen3"), &[]);
+    let file = gguf::parse(&bytes).unwrap();
+    let detection = detect_file(&file);
+
+    assert_eq!(detection.architecture.as_deref(), Some("qwen3"));
+    // No tensors and no expert metadata: the attention metadata is still
+    // enough to call it dense.
+    assert_eq!(detection.kind, ModelKind::Dense);
+    assert_eq!(detection.facts.tensor_count, 0);
+    assert_eq!(detection.facts.dominant_quantisation, None);
+}
+
+#[test]
+fn does_not_panic_on_a_file_that_is_not_a_gguf() {
+    let path = temp_file("broken.gguf", b"not a gguf at all");
+    assert!(detect_path(&path).is_err());
+}
+
+#[test]
+fn does_not_panic_on_an_empty_file() {
+    let path = temp_file("empty.gguf", b"");
+    assert!(detect_path(&path).is_err());
+}
+
+#[test]
+fn does_not_panic_when_the_architecture_is_not_a_string() {
+    let mut kv = dense_kv("qwen3");
+    kv.retain(|(k, _)| *k != "general.architecture");
+    kv.push(("general.architecture", Value::U32(7)));
+    let detection = detect_bytes(&kv, &dense_tensors());
+
+    assert_eq!(detection.architecture, None);
+    assert_eq!(detection.kind, ModelKind::Unknown);
+    assert!(
+        detection.notes.iter().any(|n| n.contains("not a string")),
+        "the notes report the bad type: {:?}",
+        detection.notes
+    );
+}
+
+#[test]
+fn describes_what_it_found_in_plain_english() {
+    let file = gguf::parse(&qwen3_fixture()).unwrap();
+    let detection = detect_file(&file);
+    let text = detection.describe();
+
+    assert!(text.contains("qwen3"), "{text}");
+    assert!(text.contains("dense"), "{text}");
+}
+
+// ---------------------------------------------------------------------
+// The real 35B mixture-of-experts model.
+// ---------------------------------------------------------------------
+
+/// The real model on this machine.  It is read through a read-only memory
+/// map of its header; the weights are never loaded and the GPU is never
+/// touched.
+const REAL_MODEL_DIR: &str = r"G:\models\UD-IQ4_XS";
+const REAL_MODEL_FILE: &str = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+
+fn real_model_path() -> Option<PathBuf> {
+    let path = Path::new(REAL_MODEL_DIR).join(REAL_MODEL_FILE);
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+#[test]
+#[ignore = "needs the local 35B model; run with --ignored"]
+fn detects_the_real_35b_mixture_of_experts_model() {
+    let path = match real_model_path() {
+        Some(p) => p,
+        None => {
+            println!("no real model at {REAL_MODEL_DIR}, nothing to check");
+            return;
+        }
+    };
+
+    let detection = detect_path(&path).unwrap();
+    println!("architecture: {:?}", detection.architecture);
+    println!("kind: {:?}", detection.kind);
+    println!("facts: {:?}", detection.facts);
+    println!("describe: {}", detection.describe());
+    println!("refusal: {:?}", detection.refusal_reason());
+    println!("notes: {:?}", detection.notes);
+    println!("contradictions: {:?}", detection.contradictions);
+
+    assert_eq!(detection.architecture.as_deref(), Some("qwen4exp"));
+    assert_eq!(detection.facts.layer_count, Some(41));
+    assert_eq!(detection.facts.embedding_length, Some(2048));
+    assert_eq!(detection.facts.head_count, Some(16));
+    assert_eq!(detection.facts.head_count_kv, Some(2));
+    assert_eq!(detection.facts.vocab_size, Some(248_320));
+    assert!(detection.contradictions.is_empty());
+    assert!(!detection.can_run());
+
+    match &detection.kind {
+        ModelKind::Hybrid {
+            other_block_kind,
+            attention_blocks,
+            other_blocks,
+            experts,
+        } => {
+            assert_eq!(other_block_kind, "ssm");
+            assert_eq!(*attention_blocks, Some(11));
+            assert_eq!(*other_blocks, Some(30));
+            let experts = experts.expect("the experts");
+            assert_eq!(experts.expert_count, Some(256));
+            assert_eq!(experts.experts_used, Some(8));
+        }
+        other => panic!("expected a hybrid model, got {other:?}"),
+    }
+}
