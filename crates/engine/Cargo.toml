@@ -1,0 +1,15 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+model = { path = "../model" }
+kernels = { path = "../kernels" }
+
+[dev-dependencies]
+tempfile.workspace = true
+testutil = { path = "../testutil" }
