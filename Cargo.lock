@@ -62,6 +62,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "barracuda"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "engine",
+ "gguf",
+ "kernels",
+ "model",
+ "quant",
+ "qwen-sm89-runner",
+ "tempfile",
+ "testutil",
+ "thiserror",
+ "tokenizer",
+ "trace",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

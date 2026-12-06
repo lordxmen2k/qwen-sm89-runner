@@ -36,6 +36,7 @@ members = [
   "crates/kernels",
   "crates/engine",
   "crates/trace",
+  "crates/barracuda",
   "xtask",
 ]
 
