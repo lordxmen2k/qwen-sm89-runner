@@ -59,6 +59,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("heads q/kv      : {} / {}", cfg.head_count, cfg.head_count_kv);
             println!("head dim k/v    : {} / {}", cfg.key_length, cfg.value_length);
             println!("rope dims       : {}", cfg.rope_dimension_count);
+            println!("rope theta      : {}", cfg.rope_theta);
             println!("rms eps         : {:e}", cfg.rms_norm_eps);
             println!("vocab           : {}", cfg.vocab_size);
             println!("qk norm         : {}", cfg.has_qk_norm);

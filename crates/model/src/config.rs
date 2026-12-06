@@ -13,6 +13,9 @@ pub struct ArchConfig {
     pub key_length: usize,
     pub value_length: usize,
     pub rope_dimension_count: usize,
+    /// RoPE frequency base. Qwen3 GGUFs set qwen3.rope.freq_base to 1e6;
+    /// the 1e4 default only applies to models that omit the key.
+    pub rope_theta: f32,
     pub rms_norm_eps: f32,
     pub vocab_size: usize,
     pub has_qk_norm: bool,
@@ -39,6 +42,7 @@ impl ArchConfig {
         let rope_dimension_count =
             md.u32_or(&p("rope.dimension_count"), key_length as u32) as usize;
         let rms_norm_eps = md.f32(&p("attention.layer_norm_rms_epsilon"))?;
+        let rope_theta = md.f32_or(&p("rope.freq_base"), 10_000.0);
 
         let vocab_size = model
             .tensor("token_embd.weight")?
@@ -58,6 +62,7 @@ impl ArchConfig {
             key_length,
             value_length,
             rope_dimension_count,
+            rope_theta,
             rms_norm_eps,
             vocab_size,
             has_qk_norm,

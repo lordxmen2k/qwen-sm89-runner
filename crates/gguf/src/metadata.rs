@@ -88,6 +88,16 @@ impl Metadata {
         }
     }
 
+    /// Returns the f32 at `key`, accepting either an F32 or an F64 metadata
+    /// value, or `default` when the key is absent or has another type.
+    pub fn f32_or(&self, key: &str, default: f32) -> f32 {
+        match self.get(key) {
+            Some(Value::F32(v)) => *v,
+            Some(Value::F64(v)) => *v as f32,
+            _ => default,
+        }
+    }
+
     pub fn u32_or(&self, key: &str, default: u32) -> u32 {
         self.u32(key).unwrap_or(default)
     }

@@ -1,9 +1,9 @@
 use std::fs;
 
-use gguf::GgufModel;
+use gguf::{GgufModel, Value};
 use model::{validate, ArchConfig};
 use tempfile::tempdir;
-use testutil::qwen3_fixture;
+use testutil::{gguf_bytes_with_data, qwen3_fixture, TensorSpec};
 
 fn fixture_model() -> GgufModel {
     let dir = tempdir().unwrap();
@@ -28,6 +28,7 @@ fn reads_qwen3_config_from_metadata() {
     assert_eq!(cfg.key_length, 16);
     assert_eq!(cfg.value_length, 16);
     assert_eq!(cfg.rope_dimension_count, 16);
+    assert_eq!(cfg.rope_theta, 10_000.0);
     assert_eq!(cfg.vocab_size, 32);
     assert!(cfg.has_qk_norm);
     assert!(!cfg.tied_output);
@@ -62,4 +63,47 @@ fn rejects_a_model_missing_a_required_tensor() {
     let model = GgufModel::open(&path).unwrap();
     let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
     assert!(validate(&model, &cfg).is_err());
+}
+
+fn model_with_rope_theta(theta: Option<f32>) -> GgufModel {
+    let mut kv: Vec<(&str, Value)> = vec![
+        ("general.architecture", Value::String("qwen3".into())),
+        ("general.alignment", Value::U32(32)),
+        ("qwen3.block_count", Value::U32(1)),
+        ("qwen3.embedding_length", Value::U32(8)),
+        ("qwen3.feed_forward_length", Value::U32(16)),
+        ("qwen3.attention.head_count", Value::U32(2)),
+        ("qwen3.attention.head_count_kv", Value::U32(1)),
+        ("qwen3.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+    ];
+    if let Some(t) = theta {
+        kv.push(("qwen3.rope.freq_base", Value::F32(t)));
+    }
+    let specs = vec![TensorSpec {
+        name: "token_embd.weight".into(),
+        dims: vec![8, 16],
+        ty: 0,
+        data: vec![0u8; 8 * 16 * 4],
+    }];
+    let bytes = gguf_bytes_with_data(&kv, &specs, 32);
+    let dir = Box::leak(Box::new(tempdir().unwrap()));
+    let path = dir.path().join("theta.gguf");
+    fs::write(&path, bytes).unwrap();
+    GgufModel::open(&path).unwrap()
+}
+
+/// Real Qwen3 GGUFs carry qwen3.rope.freq_base = 1e6. Reading it is not
+/// optional: with the 1e4 default every position past the first few is wrong.
+#[test]
+fn reads_rope_theta_from_metadata() {
+    let model = model_with_rope_theta(Some(1_000_000.0));
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    assert_eq!(cfg.rope_theta, 1_000_000.0);
+}
+
+#[test]
+fn rope_theta_defaults_to_ten_thousand_when_absent() {
+    let model = model_with_rope_theta(None);
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    assert_eq!(cfg.rope_theta, 10_000.0);
 }

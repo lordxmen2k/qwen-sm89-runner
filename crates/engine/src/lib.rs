@@ -213,7 +213,7 @@ impl<B: Backend> Engine<B> {
                 cfg.key_length,
                 cfg.rope_dimension_count,
                 pos,
-                10000.0,
+                cfg.rope_theta,
             )?;
             self.backend.rope_neox(
                 &mut self.scratch.k,
@@ -221,7 +221,7 @@ impl<B: Backend> Engine<B> {
                 cfg.key_length,
                 cfg.rope_dimension_count,
                 pos,
-                10000.0,
+                cfg.rope_theta,
             )?;
 
             self.backend.kv_write(
