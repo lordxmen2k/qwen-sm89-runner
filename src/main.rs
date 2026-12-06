@@ -30,7 +30,7 @@ struct Cli {
 /// again, so the first run fetches and every later run reuses.
 #[derive(clap::Args, Clone, Debug)]
 struct ModelArgs {
-    /// A local path, owner/name:file.gguf on Hugging Face, or an https URL.
+    /// A local path, owner/name:file.gguf or owner/name on Hugging Face, or an https URL.
     /// Defaults to unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf
     model: Option<String>,
     /// Directory a downloaded model is written to (default: G:\models)
