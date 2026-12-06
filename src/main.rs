@@ -1,6 +1,4 @@
 mod generate;
-mod model_ref;
-mod sha256;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -12,6 +10,7 @@ use engine::{sample_greedy, sample_top_k_top_p, Engine, Rng};
 use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend, VERIFY_MAX_ABS_LOGIT_DIFF};
 use model::{plan, validate, ArchConfig, LayerMap};
+use qwen_sm89_runner::model_ref;
 use quant::GgmlType;
 use tokenizer::Tokenizer;
 
@@ -861,7 +860,7 @@ mod tests {
         bench_with, compare_logits, quant_histogram, resolve_model, run_with, verify_pair,
         BackendChoice, BenchReport, Cli, CliError, Command, ModelArgs, RunOpts,
     };
-    use crate::sha256;
+    use qwen_sm89_runner::sha256;
 
     #[test]
     fn histogram_counts_by_type_name() {
@@ -1406,7 +1405,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.gguf");
         fs::write(&path, b"weights").unwrap();
-        let good = sha256::to_hex(&sha256::sha256_bytes(b"weights"));
+        // The digest helper of the library is test-only, so the streaming
+        // state is used here instead.
+        let mut hasher = sha256::Sha256::new();
+        hasher.update(b"weights");
+        let good = sha256::to_hex(&hasher.finish());
 
         let args = ModelArgs {
             model: Some(path.to_string_lossy().into_owned()),

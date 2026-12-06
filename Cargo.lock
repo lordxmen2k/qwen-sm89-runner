@@ -343,6 +343,7 @@ dependencies = [
  "tempfile",
  "testutil",
  "tokenizer",
+ "trace",
 ]
 
 [[package]]
