@@ -1,4 +1,6 @@
 mod generate;
+mod model_ref;
+mod sha256;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -22,13 +24,35 @@ struct Cli {
     command: Command,
 }
 
+/// How a subcommand names the model it should use.
+///
+/// The positional argument is optional: with no model given, the built-in test
+/// model is used. A reference that is already on disk is never downloaded
+/// again, so the first run fetches and every later run reuses.
+#[derive(clap::Args, Clone, Debug)]
+struct ModelArgs {
+    /// A local path, owner/name:file.gguf on Hugging Face, or an https URL.
+    /// Defaults to unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf
+    model: Option<String>,
+    /// Directory a downloaded model is written to (default: G:\models)
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
+    /// Expected sha256 of the model file; verified whenever it is given
+    #[arg(long)]
+    sha256: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Print architecture, dimensions, tensor and quant summary
-    Info { model: PathBuf },
+    Info {
+        #[command(flatten)]
+        model: ModelArgs,
+    },
     /// Print the VRAM budget for a context length without allocating anything
     Plan {
-        model: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
         #[arg(long, default_value_t = 12282)]
@@ -36,15 +60,22 @@ enum Command {
     },
     /// Print the token ids for a piece of text and the detokenized round trip
     Tokenize {
-        model: PathBuf,
-        text: String,
+        #[command(flatten)]
+        model: ModelArgs,
+        /// The text to tokenize; give it positionally after the model, or with
+        /// --text when the model is left to its default
+        text: Option<String>,
+        /// The text to tokenize, as a flag
+        #[arg(long = "text")]
+        text_flag: Option<String>,
         /// Wrap the text in the Qwen ChatML template before encoding
         #[arg(long)]
         chat: bool,
     },
     /// Run the prompt and write the final-position logits as little-endian f32
     Logits {
-        model: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
         #[arg(long)]
@@ -57,7 +88,8 @@ enum Command {
     },
     /// Run the model on the CPU reference backend and print the continuation
     Generate {
-        model: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
         /// The prompt text
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
@@ -81,7 +113,8 @@ enum Command {
     },
     /// Generate text and stream it to stdout
     Run {
-        model: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
         #[arg(long, default_value = "Hello")]
         prompt: String,
         #[arg(long, default_value_t = 4096)]
@@ -109,7 +142,8 @@ enum Command {
     },
     /// Compare the CPU reference against CUDA on the same prompt
     Verify {
-        model: PathBuf,
+        #[command(flatten)]
+        model: ModelArgs,
         #[arg(long, default_value = "Hello")]
         prompt: String,
         #[arg(long, default_value_t = 512)]
@@ -118,6 +152,11 @@ enum Command {
         steps: usize,
         #[arg(long, default_value_t = 12282)]
         vram_mb: usize,
+    },
+    /// Download the model if it is missing, then print the path it resolved to
+    Fetch {
+        #[command(flatten)]
+        model: ModelArgs,
     },
 }
 
@@ -180,6 +219,17 @@ fn quant_histogram(types: &[u32]) -> BTreeMap<String, usize> {
 
 fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Turn a model reference into a path on disk, downloading it only when it is
+/// not already there. With no reference given, the built-in test model is used.
+fn resolve_model(args: &ModelArgs) -> Result<PathBuf, CliError> {
+    let spec = args.model.as_deref().unwrap_or(model_ref::DEFAULT_MODEL);
+    let dir = args
+        .models_dir
+        .clone()
+        .unwrap_or_else(model_ref::default_models_dir);
+    model_ref::resolve(spec, &dir, args.sha256.as_deref()).map_err(CliError::Model)
 }
 
 /// Returns (argmax, max absolute difference) when both backends agree on the
@@ -403,80 +453,118 @@ fn verify_pair<A: Backend, B: Backend>(
 
 fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
-        Command::Info { model } => with_model(&model, |m, cfg| {
-            let tensors = m.tensors().map_err(|e| CliError::Model(e.to_string()))?;
-            println!("file            : {}", model.display());
-            println!("architecture    : {}", cfg.arch);
-            println!("layers          : {}", cfg.block_count);
-            println!("embedding       : {}", cfg.embedding_length);
-            println!("ffn             : {}", cfg.feed_forward_length);
-            println!("heads q/kv      : {} / {}", cfg.head_count, cfg.head_count_kv);
-            println!("head dim k/v    : {} / {}", cfg.key_length, cfg.value_length);
-            println!("rope dims       : {}", cfg.rope_dimension_count);
-            println!("rope theta      : {}", cfg.rope_theta);
-            println!("rms eps         : {:e}", cfg.rms_norm_eps);
-            println!("vocab           : {}", cfg.vocab_size);
-            println!("qk norm         : {}", cfg.has_qk_norm);
-            println!("tied output     : {}", cfg.tied_output);
-            println!("tensors         : {}", tensors.len());
+        Command::Info { model } => {
+            let path = resolve_model(&model)?;
+            with_model(&path, |m, cfg| {
+                let tensors = m.tensors().map_err(|e| CliError::Model(e.to_string()))?;
+                println!("file            : {}", path.display());
+                println!("architecture    : {}", cfg.arch);
+                println!("layers          : {}", cfg.block_count);
+                println!("embedding       : {}", cfg.embedding_length);
+                println!("ffn             : {}", cfg.feed_forward_length);
+                println!("heads q/kv      : {} / {}", cfg.head_count, cfg.head_count_kv);
+                println!("head dim k/v    : {} / {}", cfg.key_length, cfg.value_length);
+                println!("rope dims       : {}", cfg.rope_dimension_count);
+                println!("rope theta      : {}", cfg.rope_theta);
+                println!("rms eps         : {:e}", cfg.rms_norm_eps);
+                println!("vocab           : {}", cfg.vocab_size);
+                println!("qk norm         : {}", cfg.has_qk_norm);
+                println!("tied output     : {}", cfg.tied_output);
+                println!("tensors         : {}", tensors.len());
 
-            let types: Vec<u32> = tensors.iter().map(|t| t.info.ggml_type).collect();
-            let total: usize = tensors.iter().map(|t| t.data.len()).sum();
-            println!("weights on disk : {:.2} GiB", mib(total) / 1024.0);
-            println!("quant histogram :");
-            for (name, count) in quant_histogram(&types) {
-                println!("  {name:<18} {count}");
-            }
-            Ok(())
-        }),
-
-        Command::Plan { model, ctx, vram_mb } => with_model(&model, |m, cfg| {
-            let available = vram_mb.saturating_mul(1024 * 1024);
-            let p = plan(m, cfg, ctx, available).map_err(|e| CliError::Model(e.to_string()))?;
-            println!("context         : {ctx}");
-            println!("available VRAM  : {:.2} MiB", mib(available));
-            println!("weights         : {:.2} MiB", mib(p.weights_bytes));
-            println!("kv cache        : {:.2} MiB", mib(p.kv_bytes));
-            println!("activations     : {:.2} MiB", mib(p.activation_bytes));
-            println!("cuda context    : {:.2} MiB", mib(p.context_allowance_bytes));
-            println!("reserve         : {:.2} MiB", mib(p.reserve_bytes));
-            println!("total           : {:.2} MiB", mib(p.total_bytes));
-            println!("fits            : {}", p.fits);
-            match p.max_ctx_that_fits {
-                Some(max) => println!("max ctx at this VRAM : {max}"),
-                None if p.weights_bytes >= available => {
-                    println!("max ctx at this VRAM : none, the weights alone exceed the budget")
+                let types: Vec<u32> = tensors.iter().map(|t| t.info.ggml_type).collect();
+                let total: usize = tensors.iter().map(|t| t.data.len()).sum();
+                println!("weights on disk : {:.2} GiB", mib(total) / 1024.0);
+                println!("quant histogram :");
+                for (name, count) in quant_histogram(&types) {
+                    println!("  {name:<18} {count}");
                 }
-                None => println!(
-                    "max ctx at this VRAM : none, the fixed overhead does not fit \
-                     ({:.0} MiB cuda context + {:.0} MiB reserve)",
-                    mib(p.context_allowance_bytes),
-                    mib(p.reserve_bytes)
-                ),
-            }
-            if !p.fits {
-                return Err(CliError::Model(format!(
-                    "model does not fit at context {ctx}"
-                )));
-            }
-            Ok(())
-        }),
+                Ok(())
+            })
+        }
 
-        Command::Tokenize { model, text, chat } => with_model(&model, |m, _| {
-            let tok = Tokenizer::from_metadata(m.metadata())
-                .map_err(|e| CliError::Model(e.to_string()))?;
-            let rendered = generate::build_prompt(&tok, &text, chat);
-            let ids = tok.encode(&rendered).map_err(|e| CliError::Model(e.to_string()))?;
-            println!("tokens   : {}", ids.len());
-            println!("ids      : {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
-            println!("roundtrip: {}", tok.decode(&ids).map_err(|e| CliError::Model(e.to_string()))?);
-            Ok(())
-        }),
+        Command::Plan {
+            model,
+            ctx,
+            vram_mb,
+        } => {
+            let path = resolve_model(&model)?;
+            with_model(&path, |m, cfg| {
+                let available = vram_mb.saturating_mul(1024 * 1024);
+                let p = plan(m, cfg, ctx, available).map_err(|e| CliError::Model(e.to_string()))?;
+                println!("context         : {ctx}");
+                println!("available VRAM  : {:.2} MiB", mib(available));
+                println!("weights         : {:.2} MiB", mib(p.weights_bytes));
+                println!("kv cache        : {:.2} MiB", mib(p.kv_bytes));
+                println!("activations     : {:.2} MiB", mib(p.activation_bytes));
+                println!("cuda context    : {:.2} MiB", mib(p.context_allowance_bytes));
+                println!("reserve         : {:.2} MiB", mib(p.reserve_bytes));
+                println!("total           : {:.2} MiB", mib(p.total_bytes));
+                println!("fits            : {}", p.fits);
+                match p.max_ctx_that_fits {
+                    Some(max) => println!("max ctx at this VRAM : {max}"),
+                    None if p.weights_bytes >= available => {
+                        println!("max ctx at this VRAM : none, the weights alone exceed the budget")
+                    }
+                    None => println!(
+                        "max ctx at this VRAM : none, the fixed overhead does not fit \
+                         ({:.0} MiB cuda context + {:.0} MiB reserve)",
+                        mib(p.context_allowance_bytes),
+                        mib(p.reserve_bytes)
+                    ),
+                }
+                if !p.fits {
+                    return Err(CliError::Model(format!(
+                        "model does not fit at context {ctx}"
+                    )));
+                }
+                Ok(())
+            })
+        }
 
-        Command::Logits { model, prompt, chat, ctx, out } => {
+        Command::Tokenize {
+            model,
+            text,
+            text_flag,
+            chat,
+        } => {
+            let text = text.or(text_flag).ok_or_else(|| {
+                CliError::Model(
+                    "no text to tokenize; pass it after the model, or use --text when the \
+                     model is left to its default"
+                        .to_string(),
+                )
+            })?;
+            let path = resolve_model(&model)?;
+            with_model(&path, |m, _| {
+                let tok = Tokenizer::from_metadata(m.metadata())
+                    .map_err(|e| CliError::Model(e.to_string()))?;
+                let rendered = generate::build_prompt(&tok, &text, chat);
+                let ids = tok.encode(&rendered).map_err(|e| CliError::Model(e.to_string()))?;
+                println!("tokens   : {}", ids.len());
+                println!(
+                    "ids      : {}",
+                    ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" ")
+                );
+                println!(
+                    "roundtrip: {}",
+                    tok.decode(&ids).map_err(|e| CliError::Model(e.to_string()))?
+                );
+                Ok(())
+            })
+        }
+
+        Command::Logits {
+            model,
+            prompt,
+            chat,
+            ctx,
+            out,
+        } => {
+            let path = resolve_model(&model)?;
             generate::dump_logits(
                 &GenerateArgs {
-                    model,
+                    model: path,
                     prompt,
                     chat,
                     n_predict: 0,
@@ -501,18 +589,21 @@ fn run(cli: Cli) -> Result<(), CliError> {
             top_k,
             top_p,
             seed,
-        } => generate::run(&GenerateArgs {
-            model,
-            prompt,
-            chat,
-            n_predict,
-            ctx,
-            temperature,
-            top_k,
-            top_p,
-            seed,
-        })
-        .map_err(CliError::Model),
+        } => {
+            let path = resolve_model(&model)?;
+            generate::run(&GenerateArgs {
+                model: path,
+                prompt,
+                chat,
+                n_predict,
+                ctx,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+            })
+            .map_err(CliError::Model)
+        }
 
         Command::Run {
             model,
@@ -531,7 +622,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
             // The backend name is checked before the model is opened so a typo
             // is reported immediately.
             let choice = BackendChoice::parse(&backend)?;
-            with_layer_map(&model, |m, cfg, map| {
+            let path = resolve_model(&model)?;
+            with_layer_map(&path, |m, cfg, map| {
                 let tk = Tokenizer::from_metadata(m.metadata())
                     .map_err(|e| CliError::Model(e.to_string()))?;
                 let text = generate::build_prompt(&tk, &prompt, chat);
@@ -566,13 +658,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             ctx,
             steps,
             vram_mb,
-        } => with_layer_map(&model, |m, cfg, map| {
-            require_fit(m, cfg, ctx, vram_mb)?;
-            let tk = Tokenizer::from_metadata(m.metadata())
-                .map_err(|e| CliError::Model(e.to_string()))?;
-            let prompt_ids = tk.encode(&prompt).map_err(|e| CliError::Model(e.to_string()))?;
-            verify_with(m, cfg, map, &prompt_ids, ctx, steps)
-        }),
+        } => {
+            let path = resolve_model(&model)?;
+            with_layer_map(&path, |m, cfg, map| {
+                require_fit(m, cfg, ctx, vram_mb)?;
+                let tk = Tokenizer::from_metadata(m.metadata())
+                    .map_err(|e| CliError::Model(e.to_string()))?;
+                let prompt_ids = tk.encode(&prompt).map_err(|e| CliError::Model(e.to_string()))?;
+                verify_with(m, cfg, map, &prompt_ids, ctx, steps)
+            })
+        }
+
+        Command::Fetch { model } => {
+            let path = resolve_model(&model)?;
+            println!("{}", path.display());
+            Ok(())
+        }
     }
 }
 
@@ -600,9 +701,10 @@ mod tests {
     use tokenizer::Tokenizer;
 
     use super::{
-        compare_logits, quant_histogram, run_with, verify_pair, BackendChoice, Cli, CliError,
-        Command, RunOpts,
+        compare_logits, quant_histogram, resolve_model, run_with, verify_pair, BackendChoice, Cli,
+        CliError, Command, ModelArgs, RunOpts,
     };
+    use crate::sha256;
 
     #[test]
     fn histogram_counts_by_type_name() {
@@ -786,7 +888,7 @@ mod tests {
             .expect("tokenize should parse");
         match cli.command {
             Command::Tokenize { text, chat, .. } => {
-                assert_eq!(text, "hello");
+                assert_eq!(text.as_deref(), Some("hello"));
                 assert!(chat);
             }
             _ => panic!("expected the tokenize subcommand"),
@@ -924,5 +1026,153 @@ mod tests {
             }
             _ => panic!("expected the verify subcommand"),
         }
+    }
+
+    #[test]
+    fn the_model_argument_is_optional_on_every_subcommand() {
+        // tokenize is excluded: it takes a second positional, so it needs text.
+        for args in [
+            vec!["qwen-sm89-runner", "info"],
+            vec!["qwen-sm89-runner", "plan"],
+            vec!["qwen-sm89-runner", "logits", "--out", "l.bin"],
+            vec!["qwen-sm89-runner", "generate"],
+            vec!["qwen-sm89-runner", "run"],
+            vec!["qwen-sm89-runner", "verify"],
+            vec!["qwen-sm89-runner", "fetch"],
+            vec!["qwen-sm89-runner", "tokenize", "--text", "hello"],
+        ] {
+            let subcommand = args[1];
+            let cli = Cli::try_parse_from(&args)
+                .unwrap_or_else(|e| panic!("{subcommand} should parse with no model: {e}"));
+            let model = match cli.command {
+                Command::Info { model }
+                | Command::Plan { model, .. }
+                | Command::Logits { model, .. }
+                | Command::Generate { model, .. }
+                | Command::Run { model, .. }
+                | Command::Verify { model, .. }
+                | Command::Fetch { model }
+                | Command::Tokenize { model, .. } => model,
+            };
+            assert!(
+                model.model.is_none(),
+                "{subcommand} should default the model"
+            );
+        }
+    }
+
+    #[test]
+    fn tokenize_takes_its_text_either_positionally_or_as_a_flag() {
+        let cli = Cli::try_parse_from(["qwen-sm89-runner", "tokenize", "m.gguf", "hello"])
+            .expect("positional text should parse");
+        match cli.command {
+            Command::Tokenize {
+                model,
+                text,
+                text_flag,
+                ..
+            } => {
+                assert_eq!(model.model.as_deref(), Some("m.gguf"));
+                assert_eq!(text.as_deref(), Some("hello"));
+                assert!(text_flag.is_none());
+            }
+            _ => panic!("expected the tokenize subcommand"),
+        }
+
+        let cli = Cli::try_parse_from(["qwen-sm89-runner", "tokenize", "--text", "hello"])
+            .expect("flag text should parse");
+        match cli.command {
+            Command::Tokenize {
+                model,
+                text,
+                text_flag,
+                ..
+            } => {
+                assert!(model.model.is_none());
+                assert!(text.is_none());
+                assert_eq!(text_flag.as_deref(), Some("hello"));
+            }
+            _ => panic!("expected the tokenize subcommand"),
+        }
+    }
+
+    #[test]
+    fn the_download_flags_parse_on_a_subcommand() {
+        let cli = Cli::try_parse_from([
+            "qwen-sm89-runner",
+            "fetch",
+            "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf",
+            "--models-dir",
+            r"D:\models",
+            "--sha256",
+            &"a".repeat(64),
+        ])
+        .expect("fetch should parse");
+        match cli.command {
+            Command::Fetch { model } => {
+                assert_eq!(
+                    model.model.as_deref(),
+                    Some("unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf")
+                );
+                assert_eq!(model.models_dir, Some(PathBuf::from(r"D:\models")));
+                assert_eq!(model.sha256.as_deref(), Some("a".repeat(64).as_str()));
+            }
+            _ => panic!("expected the fetch subcommand"),
+        }
+    }
+
+    #[test]
+    fn resolve_model_uses_a_path_that_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        fs::write(&path, b"weights").unwrap();
+
+        let args = ModelArgs {
+            model: Some(path.to_string_lossy().into_owned()),
+            models_dir: None,
+            sha256: None,
+        };
+        assert_eq!(resolve_model(&args).unwrap(), path);
+    }
+
+    #[test]
+    fn resolve_model_refuses_a_missing_path_without_reaching_the_network() {
+        let args = ModelArgs {
+            model: Some("definitely-not-here.gguf".to_owned()),
+            models_dir: None,
+            sha256: None,
+        };
+        let err = resolve_model(&args).unwrap_err();
+        assert_eq!(err.code(), 3);
+        assert!(
+            err.to_string().contains("no model file at"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_model_checks_a_digest_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        fs::write(&path, b"weights").unwrap();
+        let good = sha256::to_hex(&sha256::sha256_bytes(b"weights"));
+
+        let args = ModelArgs {
+            model: Some(path.to_string_lossy().into_owned()),
+            models_dir: None,
+            sha256: Some(good),
+        };
+        assert_eq!(resolve_model(&args).unwrap(), path);
+
+        let args = ModelArgs {
+            model: Some(path.to_string_lossy().into_owned()),
+            models_dir: None,
+            sha256: Some("0".repeat(64)),
+        };
+        let err = resolve_model(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("sha256 mismatch"),
+            "unexpected error: {err}"
+        );
     }
 }
