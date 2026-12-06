@@ -107,7 +107,11 @@ impl BarracudaApp {
     }
 
     /// The application, with the settings it starts with.
-    pub fn new(settings: Settings, settings_path: PathBuf, problem: Option<String>) -> BarracudaApp {
+    pub fn new(
+        settings: Settings,
+        settings_path: PathBuf,
+        problem: Option<String>,
+    ) -> BarracudaApp {
         let theme = ThemeChoice::parse(&settings.theme).unwrap_or(ThemeChoice::Dark);
         let model_input = startup_model(&settings);
         BarracudaApp {
@@ -279,9 +283,21 @@ impl BarracudaApp {
                 egui::ComboBox::from_id_salt("theme")
                     .selected_text(self.theme.name())
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.theme, ThemeChoice::Dark, ThemeChoice::Dark.name());
-                        ui.selectable_value(&mut self.theme, ThemeChoice::Light, ThemeChoice::Light.name());
-                        ui.selectable_value(&mut self.theme, ThemeChoice::System, ThemeChoice::System.name());
+                        ui.selectable_value(
+                            &mut self.theme,
+                            ThemeChoice::Dark,
+                            ThemeChoice::Dark.name(),
+                        );
+                        ui.selectable_value(
+                            &mut self.theme,
+                            ThemeChoice::Light,
+                            ThemeChoice::Light.name(),
+                        );
+                        ui.selectable_value(
+                            &mut self.theme,
+                            ThemeChoice::System,
+                            ThemeChoice::System.name(),
+                        );
                     });
 
                 ui.add_space(16.0);
@@ -315,7 +331,10 @@ impl BarracudaApp {
             let selected = self.selected;
             ui.horizontal_wrapped(|ui| {
                 for (index, label) in &labels {
-                    if ui.selectable_label(*index == selected, label.as_str()).clicked() {
+                    if ui
+                        .selectable_label(*index == selected, label.as_str())
+                        .clicked()
+                    {
                         self.selected = *index;
                     }
                 }
@@ -344,7 +363,10 @@ impl BarracudaApp {
             ui.heading("Traces");
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (index, text) in &rows {
-                    if ui.selectable_label(*index == selected, text.as_str()).clicked() {
+                    if ui
+                        .selectable_label(*index == selected, text.as_str())
+                        .clicked()
+                    {
                         self.selected = *index;
                     }
                 }
@@ -370,10 +392,12 @@ impl BarracudaApp {
             };
 
             match trace_tab::paint(ui, &palette, summary, detail, &mut self.prompt) {
-                Some(Action::Call(prompt)) => match self.runtime.call(*id, &prompt, CallParams::default()) {
-                    Ok(()) => self.notice = None,
-                    Err(e) => self.notice = Some(e.to_string()),
-                },
+                Some(Action::Call(prompt)) => {
+                    match self.runtime.call(*id, &prompt, CallParams::default()) {
+                        Ok(()) => self.notice = None,
+                        Err(e) => self.notice = Some(e.to_string()),
+                    }
+                }
                 None => {}
             }
         });
@@ -427,7 +451,12 @@ fn side_row(tab: &Tab) -> String {
     );
     // The elapsed time is in the header of the trace, which the view model
     // built.
-    if let Some((_, elapsed)) = tab.detail.header.iter().find(|(label, _)| label == "Elapsed") {
+    if let Some((_, elapsed)) = tab
+        .detail
+        .header
+        .iter()
+        .find(|(label, _)| label == "Elapsed")
+    {
         row.push_str(&format!("  {elapsed}"));
     }
     row

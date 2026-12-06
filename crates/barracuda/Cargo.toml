@@ -16,6 +16,10 @@ path = "src/main.rs"
 
 [dependencies]
 thiserror.workspace = true
+# The binary parses its modes with clap, as the rest of the workspace does.
+# The crate is already a workspace dependency, so nothing new enters the
+# workspace.
+clap.workspace = true
 trace = { path = "../trace" }
 qwen-sm89-runner = { path = "../.." }
 gguf = { path = "../gguf" }
