@@ -161,10 +161,13 @@ model that is split into shards is fetched whole, because its shards are opened
 together. A repository that is private or gated needs a token: see
 [The Hugging Face token](#the-hugging-face-token).
 
-This build runs dense `qwen3`. A model of another architecture, or a
-mixture-of-experts model, is detected from the header of its file and refused
-before anything is planned, with the reason: what the model is, and what this
-build runs.
+This build runs dense `qwen3` whose tensors use `F32`, `F16`, `Q4_K`, `Q6_K` or
+`IQ4_XS`. A model of another architecture, a mixture-of-experts model, or a
+model whose tensors use another quantisation is detected from the header of its
+file and refused before anything is opened, planned or moved onto the card,
+with the reason: what the model is, what it uses, and what this build runs. A
+quantisation this build does not decode is named — `IQ4_NL`, `IQ3_S` — and
+never reported as a bare id.
 
 ---
 

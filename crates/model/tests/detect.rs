@@ -233,6 +233,68 @@ fn reads_the_expert_count_from_the_tensor_shapes_when_the_metadata_is_silent() {
 // ---------------------------------------------------------------------
 
 #[test]
+fn refuses_a_model_whose_tensor_types_this_build_cannot_decode() {
+    // The header is read whatever the types are, so the detector sees the type
+    // and says what it is. Without this the model is called supported and the
+    // load fails later, inside the mapping, with an id nobody can read.
+    let mut tensors = dense_tensors();
+    for tensor in tensors.iter_mut() {
+        tensor.ty = 20; // IQ4_NL
+    }
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert_eq!(detection.architecture.as_deref(), Some("qwen3"));
+    assert_eq!(detection.kind, ModelKind::Dense);
+    assert!(
+        !detection.can_run(),
+        "a type this build cannot decode is not runnable"
+    );
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("IQ4_NL"),
+        "the reason names the quantisation: {reason}"
+    );
+    assert!(
+        reason.contains("IQ4_XS"),
+        "the reason names what this build decodes: {reason}"
+    );
+}
+
+#[test]
+fn a_type_nobody_has_a_name_for_is_reported_by_its_id() {
+    let mut tensors = dense_tensors();
+    for tensor in tensors.iter_mut() {
+        tensor.ty = 99;
+    }
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert!(!detection.can_run());
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("ggml type 99"),
+        "an id with no name is reported as it is: {reason}"
+    );
+}
+
+#[test]
+fn a_model_whose_types_are_all_decodable_stays_supported() {
+    let mut tensors = dense_tensors();
+    // Q4_K is a type this build decodes, and a mixture of types is what a real
+    // quantised model looks like: the norms stay F32.
+    for tensor in tensors.iter_mut().skip(1) {
+        tensor.ty = 12;
+    }
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert!(
+        detection.can_run(),
+        "a model this build can decode stays supported: {:?}",
+        detection.refusal_reason()
+    );
+}
+
+#[test]
 fn refuses_an_architecture_this_build_does_not_support() {
     let detection = detect_bytes(&dense_kv("llama"), &dense_tensors());
 

@@ -61,6 +61,20 @@ fn window_params() -> CallParams {
 /// The width of the sidebar.
 const SIDEBAR_WIDTH: f32 = 240.0;
 
+/// The smallest width of the field a model reference is typed in.
+const MIN_MODEL_FIELD_WIDTH: f32 = 160.0;
+
+/// The width of the field a model reference is typed in.
+///
+/// A reference is long — a repository, a file name and a quantisation — so the
+/// field is twice the width egui gives a single-line field, and never wider
+/// than the row it sits in.
+pub fn model_field_width(available: f32, default_width: f32) -> f32 {
+    let wanted = default_width * 2.0;
+    let room = available.max(0.0);
+    wanted.min(room).max(MIN_MODEL_FIELD_WIDTH.min(room))
+}
+
 /// The size of the window when the product has no size of its own.
 pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 720.0);
 
@@ -615,7 +629,11 @@ impl BarracudaApp {
             });
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Model").color(palette.dim));
-                ui.text_edit_singleline(&mut self.model_input);
+                let width = model_field_width(
+                    trace_tab::field_width(ui, "Load"),
+                    ui.spacing().text_edit_width,
+                );
+                ui.add(egui::TextEdit::singleline(&mut self.model_input).desired_width(width));
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
                 }
@@ -1236,8 +1254,8 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, startup_model, BarracudaApp, ClientTurn, Turn, DEFAULT_WINDOW,
-        MIN_WINDOW, SIDEBAR_WIDTH,
+        client_request, drain_one, model_field_width, startup_model, BarracudaApp, ClientTurn, Turn,
+        DEFAULT_WINDOW, MIN_WINDOW, SIDEBAR_WIDTH,
     };
     use crate::chat;
     use crate::endpoint_client;
@@ -1262,6 +1280,18 @@ mod tests {
         );
         assert!(DEFAULT_WINDOW.0 >= MIN_WINDOW.0);
         assert!(DEFAULT_WINDOW.1 >= MIN_WINDOW.1);
+    }
+
+    #[test]
+    fn the_model_field_is_twice_the_default_width_when_there_is_room() {
+        // A reference is long: a repository, a file name and a quantisation.
+        assert_eq!(model_field_width(900.0, 280.0), 560.0);
+    }
+
+    #[test]
+    fn the_model_field_never_takes_more_than_the_row_has() {
+        assert_eq!(model_field_width(300.0, 280.0), 300.0);
+        assert_eq!(model_field_width(0.0, 280.0), 0.0);
     }
 
     #[test]

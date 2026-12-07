@@ -611,15 +611,90 @@ fn read_dominant_quantisation(tensors: &[TensorInfo]) -> (Option<String>, Option
     }
 }
 
-/// The name of a ggml tensor type, or its id when this build does not know it.
+/// The name of a ggml tensor type.
+///
+/// The types this build decodes are named by the quantisation crate, so a type
+/// it learns tomorrow is named there and nowhere else. The other types of ggml
+/// are named here, because a refusal that says `IQ4_NL` tells the reader what
+/// the file holds and a refusal that says `ggml type 20` does not.
 fn ggml_type_name(id: u32) -> String {
-    match GgmlType::from_id(id) {
-        Ok(GgmlType::F32) => "F32".to_owned(),
-        Ok(GgmlType::F16) => "F16".to_owned(),
-        Ok(GgmlType::Q4K) => "Q4_K".to_owned(),
-        Ok(GgmlType::Q6K) => "Q6_K".to_owned(),
-        Ok(GgmlType::Iq4Xs) => "IQ4_XS".to_owned(),
-        Err(_) => format!("ggml type {id}"),
+    if let Ok(ty) = GgmlType::from_id(id) {
+        return match ty {
+            GgmlType::F32 => "F32".to_owned(),
+            GgmlType::F16 => "F16".to_owned(),
+            GgmlType::Q4K => "Q4_K".to_owned(),
+            GgmlType::Q6K => "Q6_K".to_owned(),
+            GgmlType::Iq4Xs => "IQ4_XS".to_owned(),
+        };
+    }
+    match id {
+        0 => "F32".to_owned(),
+        1 => "F16".to_owned(),
+        2 => "Q4_0".to_owned(),
+        3 => "Q4_1".to_owned(),
+        6 => "Q5_0".to_owned(),
+        7 => "Q5_1".to_owned(),
+        8 => "Q8_0".to_owned(),
+        9 => "Q8_1".to_owned(),
+        10 => "Q2_K".to_owned(),
+        11 => "Q3_K".to_owned(),
+        12 => "Q4_K".to_owned(),
+        13 => "Q5_K".to_owned(),
+        14 => "Q6_K".to_owned(),
+        15 => "Q8_K".to_owned(),
+        16 => "IQ2_XXS".to_owned(),
+        17 => "IQ2_XS".to_owned(),
+        18 => "IQ3_XXS".to_owned(),
+        19 => "IQ1_S".to_owned(),
+        20 => "IQ4_NL".to_owned(),
+        21 => "IQ3_S".to_owned(),
+        22 => "IQ2_S".to_owned(),
+        23 => "IQ4_XS".to_owned(),
+        24 => "IQ1_M".to_owned(),
+        25 => "BF16".to_owned(),
+        other => format!("ggml type {other}"),
+    }
+}
+
+/// The tensor types of a file this build cannot decode, as one phrase.
+///
+/// A model is mapped tensor by tensor before anything is planned, so one type
+/// this build does not know stops the load. The detector says which type it is
+/// here instead of leaving the load to fail later with an id nobody can read.
+fn undecodable_types(tensors: &[TensorInfo]) -> Option<String> {
+    let mut ids: Vec<u32> = tensors
+        .iter()
+        .map(|tensor| tensor.ggml_type)
+        .filter(|id| GgmlType::from_id(*id).is_err())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return None;
+    }
+    Some(
+        ids.iter()
+            .map(|id| ggml_type_name(*id))
+            .collect::<Vec<String>>()
+            .join(", "),
+    )
+}
+
+/// What this build decodes, as one phrase.
+///
+/// The list is read from the quantisation crate itself, so teaching the build
+/// a new type is a change there and nowhere else.
+fn decodable_label() -> String {
+    let mut names: Vec<String> = Vec::new();
+    for id in 0..64u32 {
+        if GgmlType::from_id(id).is_ok() {
+            names.push(ggml_type_name(id));
+        }
+    }
+    match names.split_last() {
+        None => "nothing".to_owned(),
+        Some((last, head)) if head.is_empty() => last.clone(),
+        Some((last, head)) => format!("{} and {last}", head.join(", ")),
     }
 }
 
@@ -852,6 +927,25 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>) -> Detection {
     }
 
     let support = support_for(architecture.as_deref(), &kind, &contradictions);
+    // An architecture this build runs is not enough: every tensor of a model is
+    // mapped before anything is planned, so a single type this build cannot
+    // decode stops the load. The refusal belongs here, where the type can be
+    // named, and not in the middle of a load.
+    let support = match (support, tensors) {
+        (Support::Supported, Some(tensors)) => match undecodable_types(tensors) {
+            Some(types) => Support::Unsupported {
+                reason: format!(
+                    "this is {} whose tensors use {}, which this build cannot decode; \
+                     it decodes {}",
+                    kind_phrase(&kind),
+                    types,
+                    decodable_label()
+                ),
+            },
+            None => Support::Supported,
+        },
+        (support, _) => support,
+    };
 
     Detection {
         architecture,

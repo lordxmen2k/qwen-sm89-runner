@@ -395,7 +395,7 @@ fn text_width(ui: &Ui, text: &str) -> f32 {
 /// A single-line field asks for the whole width of the row, which pushes the
 /// button out of a narrow panel. The field is given what is left once the
 /// button has its own width, so the button is always on the screen.
-fn field_width(ui: &Ui, button: &str) -> f32 {
+pub(crate) fn field_width(ui: &Ui, button: &str) -> f32 {
     let spacing = ui.spacing();
     let button_width = text_width(ui, button) + 2.0 * spacing.button_padding.x;
     (ui.available_width() - button_width - spacing.item_spacing.x).max(MIN_INPUT_WIDTH)

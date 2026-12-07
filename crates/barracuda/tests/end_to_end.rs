@@ -409,7 +409,7 @@ fn a_model_with_a_tensor_type_this_build_cannot_decode_is_still_detected() {
     );
     assert_eq!(
         detection.facts.dominant_quantisation.as_deref(),
-        Some("ggml type 8"),
+        Some("Q8_0"),
         "the quantisation of the weights is named even when this build cannot decode it"
     );
 
