@@ -8,7 +8,8 @@
 //! single candidate.
 
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 
 use crate::json::parse;
@@ -17,6 +18,189 @@ use crate::json::parse;
 pub const DEFAULT_REPO: &str = "unsloth/Qwen3-0.6B-GGUF";
 pub const DEFAULT_FILE: &str = "Qwen3-0.6B-IQ4_XS.gguf";
 pub const DEFAULT_SHA256: &str = "dacc1fe1dc6f4799f366ac3385299f71c7e02c58b8702448a174f14d91b1c64d";
+
+/// The base of the Hugging Face API and of the files it serves.
+pub const API_BASE: &str = "https://huggingface.co";
+
+/// The environment variables a token is read from, in the order they are read.
+///
+/// The variable of the product wins, so an operator can give the product a
+/// token of its own without changing the token of the machine.
+pub const TOKEN_VARIABLES: [&str; 2] = ["BARRACUDA_HF_TOKEN", "HF_TOKEN"];
+
+/// A Hugging Face access token that can be sent in an HTTP header.
+///
+/// A token is never printed: the `Debug` of a token says that it is a token
+/// and nothing else, so a log, a trace event or a panic message can never
+/// carry a secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// A token from raw text.
+    ///
+    /// Text that holds nothing but blanks is no token at all, so a variable
+    /// that was exported empty counts as unset. A token that cannot be sent
+    /// in a header is refused rather than mangled: a quote would end the
+    /// value of the curl configuration, a backslash would escape the next
+    /// character, a control character would end the line and a byte outside
+    /// ASCII is not a header value at all.
+    pub fn new(raw: &str) -> Result<Option<Token>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(bad) = trimmed.chars().find(|c| !is_header_byte(*c)) {
+            return Err(format!(
+                "it holds {bad:?}, and a token cannot hold a quote, a backslash, \
+                 a control character or a byte outside ASCII"
+            ));
+        }
+        Ok(Some(Token(trimmed.to_string())))
+    }
+
+    /// The token itself.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The header that carries the token.
+    pub fn header(&self) -> String {
+        format!("Authorization: Bearer {}", self.0)
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+/// Whether a character can stand in a header value that curl reads from a
+/// configuration.
+fn is_header_byte(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\'
+}
+
+/// The token of this machine, when one is set.
+///
+/// The variable of the product wins, and a variable that holds nothing but
+/// blanks counts as unset, so the next variable answers.
+pub fn token_from_env() -> Result<Option<Token>, String> {
+    for name in TOKEN_VARIABLES {
+        let Ok(raw) = std::env::var(name) else {
+            continue;
+        };
+        match Token::new(&raw) {
+            Ok(Some(token)) => return Ok(Some(token)),
+            Ok(None) => continue,
+            Err(reason) => {
+                return Err(format!("{name} holds a token that cannot be used: {reason}"))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The curl configuration that carries the token.
+///
+/// The token goes to the standard input of curl and never to its arguments:
+/// an argument is visible in the process list of the machine, in a shell
+/// history and in a log, and a token must never be any of those.
+pub fn curl_config(token: Option<&Token>) -> String {
+    match token {
+        Some(token) => format!("header = \"{}\"\n", token.header()),
+        None => String::new(),
+    }
+}
+
+/// Add the token to a curl command.
+///
+/// The command is told to read its configuration from the standard input, and
+/// the text that has to be written there is returned. A command without a
+/// token is left exactly as it was, so an anonymous call is the call curl
+/// would have made anyway.
+pub fn with_token(command: &mut Command, token: Option<&Token>) -> Option<String> {
+    let token = token?;
+    command.stdin(Stdio::piped());
+    command.args(["--config", "-"]);
+    Some(curl_config(Some(token)))
+}
+
+/// Run a curl command to completion, writing `stdin` when there is one.
+///
+/// The pipe is closed as soon as the text is written, so curl reads the whole
+/// configuration and sees the end of it. The output of curl is captured here:
+/// a command that is spawned without a pipe of its own would write to the
+/// console of the process and the caller would read nothing.
+pub(crate) fn run(command: &mut Command, stdin: Option<String>) -> std::io::Result<Output> {
+    let Some(text) = stdin else {
+        return command.output();
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        if let Err(e) = pipe.write_all(text.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    }
+    child.wait_with_output()
+}
+
+/// Whether a call without a token was refused because it needs one.
+fn needs_a_token(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        (line.contains("401") || line.contains("403")) && line.contains("error")
+    })
+}
+
+/// Remove a secret from a text that is about to be shown.
+fn redact(text: &str, token: Option<&Token>) -> String {
+    match token {
+        Some(token) if !token.as_str().is_empty() => text.replace(token.as_str(), "<redacted>"),
+        _ => text.to_string(),
+    }
+}
+
+/// The reason a curl call failed, as one sentence.
+///
+/// The reason says what curl said, and when a call without a token was
+/// refused it names the variable that would let it through. It never repeats
+/// a token, whatever curl printed.
+pub(crate) fn refusal(
+    what: &str,
+    curl: &str,
+    status: &str,
+    url: &str,
+    stderr: &str,
+    token: Option<&Token>,
+) -> String {
+    let mut reason = format!("{what}: {curl} exited with {status} for {url}");
+    let said = stderr.trim();
+    if !said.is_empty() {
+        reason.push_str(&format!("; {curl} said: {}", redact(said, token)));
+    }
+    if token.is_none() && needs_a_token(stderr) {
+        reason.push_str(&format!(
+            "; the server refused a request without a token, so the repository is private or \
+             gated: set {} (or {}) to a Hugging Face access token and try again",
+            TOKEN_VARIABLES[0], TOKEN_VARIABLES[1]
+        ));
+    }
+    reason
+}
+
+/// Whether a URL is served by Hugging Face.
+pub fn is_hugging_face_url(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    url.starts_with("https://huggingface.co/") || url.starts_with("http://huggingface.co/")
+}
 
 /// The curated table: repository id -> (file, sha256).
 ///
@@ -29,14 +213,42 @@ pub fn curated(repo: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// The file names in a repository, from the Hugging Face model listing.
+///
+/// The token of the environment is used when one is set, so a private or a
+/// gated repository can be listed.
 pub fn list_repo_files(repo: &str, curl: &str) -> Result<Vec<String>, String> {
+    let token = token_from_env()?;
+    list_repo_files_with(repo, curl, token.as_ref())
+}
+
+/// The file names in a repository, with the token to ask with.
+pub fn list_repo_files_with(
+    repo: &str,
+    curl: &str,
+    token: Option<&Token>,
+) -> Result<Vec<String>, String> {
+    list_repo_files_at(repo, curl, token, API_BASE)
+}
+
+/// The listing of a repository at a base of the caller's choosing.
+///
+/// The base is not a knob of the product: it exists so that a test can point
+/// the very same call at a listener on this machine and read back the request
+/// it made.
+fn list_repo_files_at(
+    repo: &str,
+    curl: &str,
+    token: Option<&Token>,
+    base: &str,
+) -> Result<Vec<String>, String> {
     if !is_usable_repo_id(repo) {
         return Err(format!(
             "{repo:?} is not a usable repository id; expected owner/name"
         ));
     }
-    let url = format!("https://huggingface.co/api/models/{repo}");
-    let output = Command::new(curl)
+    let url = format!("{base}/api/models/{repo}");
+    let mut command = Command::new(curl);
+    command
         .args([
             "-L",
             "--fail",
@@ -44,18 +256,22 @@ pub fn list_repo_files(repo: &str, curl: &str) -> Result<Vec<String>, String> {
             "--show-error",
             "--no-progress-meter",
         ])
-        .arg(&url)
-        .output()
-        .map_err(|e| {
-            format!(
-                "cannot run {curl}: {e}. curl ships with Windows 10+ and most Linux \
-                 distributions; install it or set QWEN_SM89_CURL"
-            )
-        })?;
+        .arg(&url);
+    let stdin = with_token(&mut command, token);
+    let output = run(&mut command, stdin).map_err(|e| {
+        format!(
+            "cannot run {curl}: {e}. curl ships with Windows 10+ and most Linux \
+             distributions; install it or set QWEN_SM89_CURL"
+        )
+    })?;
     if !output.status.success() {
-        return Err(format!(
-            "the listing of {repo} failed: {curl} exited with {} for {url}",
-            output.status
+        return Err(refusal(
+            &format!("the listing of {repo} failed"),
+            curl,
+            &output.status.to_string(),
+            &url,
+            &String::from_utf8_lossy(&output.stderr),
+            token,
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -352,5 +568,203 @@ mod tests {
     fn a_listing_without_siblings_is_an_error() {
         assert!(parse_siblings("{\"id\":\"x\"}").is_err());
         assert!(parse_siblings("not json").is_err());
+    }
+
+    // --- the token -------------------------------------------------------
+
+    #[test]
+    fn blank_text_is_no_token() {
+        assert_eq!(Token::new("").unwrap(), None);
+        assert_eq!(Token::new("   \r\n\t ").unwrap(), None);
+    }
+
+    #[test]
+    fn a_token_becomes_an_authorization_header_on_the_standard_input() {
+        let token = Token::new("  hf_abc123  ").unwrap().expect("a token");
+        assert_eq!(token.as_str(), "hf_abc123");
+        assert_eq!(
+            curl_config(Some(&token)),
+            "header = \"Authorization: Bearer hf_abc123\"\n"
+        );
+
+        let mut command = Command::new("curl");
+        command.args(["-L", "--fail"]);
+        let stdin = with_token(&mut command, Some(&token));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["-L", "--fail", "--config", "-"]);
+        assert!(
+            !args.iter().any(|arg| arg.contains("hf_abc123")),
+            "the token must never be an argument of curl: {args:?}"
+        );
+        assert_eq!(
+            stdin.as_deref(),
+            Some("header = \"Authorization: Bearer hf_abc123\"\n")
+        );
+    }
+
+    #[test]
+    fn without_a_token_curl_is_left_exactly_as_it_was() {
+        assert_eq!(curl_config(None), "");
+        let mut command = Command::new("curl");
+        command.args(["-L"]);
+        assert!(with_token(&mut command, None).is_none());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["-L"]);
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_in_a_header_is_refused() {
+        // A quote would end the value of the curl configuration, a backslash
+        // would escape the next character, a control character would end the
+        // line and a byte outside ASCII is not a header value at all.
+        for raw in [
+            "hf_a\"b",
+            "hf_a\\b",
+            "hf_a\nb",
+            "hf_a\rb",
+            "hf_a\tb",
+            "hf_a\u{e9}b",
+        ] {
+            let err = Token::new(raw).unwrap_err();
+            assert!(
+                !err.contains("hf_a"),
+                "the refusal must not repeat the token: {err}"
+            );
+        }
+        // and a real token is not refused
+        assert!(Token::new("hf_abc123").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_token_is_never_printed() {
+        let token = Token::new("hf_abc123").unwrap().expect("a token");
+        let shown = format!("{token:?}");
+        assert!(
+            !shown.contains("hf_abc123"),
+            "a token must never be printed: {shown}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_never_repeats_the_token() {
+        let token = Token::new("hf_leak_guard").unwrap().expect("a token");
+        let reason = refusal(
+            "the listing of owner/name failed",
+            "curl",
+            "exit code: 22",
+            "https://huggingface.co/api/models/owner/name",
+            "curl: (22) hf_leak_guard was refused",
+            Some(&token),
+        );
+        assert!(
+            !reason.contains("hf_leak_guard"),
+            "a refusal must never repeat the token: {reason}"
+        );
+        assert!(reason.contains("<redacted>"), "unexpected: {reason}");
+    }
+
+    #[test]
+    fn an_anonymous_refusal_names_the_variable_that_would_let_it_through() {
+        let reason = refusal(
+            "the listing of owner/name failed",
+            "curl",
+            "exit code: 22",
+            "https://huggingface.co/api/models/owner/name",
+            "curl: (22) The requested URL returned error: 401",
+            None,
+        );
+        assert!(reason.contains("BARRACUDA_HF_TOKEN"), "unexpected: {reason}");
+        assert!(reason.contains("HF_TOKEN"), "unexpected: {reason}");
+    }
+
+    #[test]
+    fn a_refusal_that_is_not_about_access_does_not_blame_the_token() {
+        let reason = refusal(
+            "the listing of owner/name failed",
+            "curl",
+            "exit code: 22",
+            "https://huggingface.co/api/models/owner/name",
+            "curl: (22) The requested URL returned error: 404",
+            None,
+        );
+        assert!(
+            !reason.contains("BARRACUDA_HF_TOKEN"),
+            "a missing file is not a missing token: {reason}"
+        );
+    }
+
+    /// The two variables are process-wide, so this test owns them and no other
+    /// test of this binary reads them.
+    #[test]
+    fn the_token_of_the_environment_is_the_first_variable_that_holds_one() {
+        std::env::remove_var("BARRACUDA_HF_TOKEN");
+        std::env::remove_var("HF_TOKEN");
+        assert_eq!(token_from_env().unwrap(), None);
+
+        std::env::set_var("HF_TOKEN", "hf_fallback");
+        assert_eq!(
+            token_from_env().unwrap().map(|t| t.as_str().to_string()),
+            Some("hf_fallback".to_string())
+        );
+
+        std::env::set_var("BARRACUDA_HF_TOKEN", "hf_primary");
+        assert_eq!(
+            token_from_env().unwrap().map(|t| t.as_str().to_string()),
+            Some("hf_primary".to_string())
+        );
+
+        // A variable that holds nothing but blanks is not set.
+        std::env::set_var("BARRACUDA_HF_TOKEN", "   ");
+        assert_eq!(
+            token_from_env().unwrap().map(|t| t.as_str().to_string()),
+            Some("hf_fallback".to_string())
+        );
+
+        std::env::remove_var("BARRACUDA_HF_TOKEN");
+        std::env::remove_var("HF_TOKEN");
+    }
+
+    #[test]
+    fn a_listing_is_asked_with_the_token_on_the_wire() {
+        let body = r#"{"siblings":[{"rfilename":"model.gguf"}]}"#;
+        let listener = crate::test_http::Listener::start(1, move |request| {
+            crate::test_http::reply("200 OK", body.as_bytes(), request)
+        });
+        let token = Token::new("hf_wire_token").unwrap().expect("a token");
+        let files = list_repo_files_at("owner/name", "curl", Some(&token), &listener.base)
+            .expect("the listing is answered");
+        assert_eq!(files, vec!["model.gguf".to_string()]);
+
+        let asked = listener.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer hf_wire_token"),
+            "the token must reach the wire: {}",
+            asked[0]
+        );
+    }
+
+    #[test]
+    fn a_listing_that_needs_a_token_says_so_when_none_is_set() {
+        let listener = crate::test_http::Listener::start(1, |request| {
+            crate::test_http::reply("401 Unauthorized", b"", request)
+        });
+        let err = list_repo_files_at("owner/name", "curl", None, &listener.base).unwrap_err();
+        assert!(err.contains("BARRACUDA_HF_TOKEN"), "unexpected: {err}");
+
+        let asked = listener.asked();
+        assert!(
+            !asked[0].to_ascii_lowercase().contains("authorization"),
+            "no token was set, so none may be sent: {}",
+            asked[0]
+        );
     }
 }

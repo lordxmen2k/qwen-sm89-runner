@@ -148,6 +148,10 @@ Where models are kept, in order: `BARRACUDA_MODELS_DIR`, then
 directory for one call, and `fetch --sha256 <digest>` refuses a file whose
 digest is not the one named.
 
+A file that is already in that directory is used as it is and never fetched
+again. A repository that is private or gated needs a token: see
+[The Hugging Face token](#the-hugging-face-token).
+
 This build runs dense `qwen3`. A model of another architecture, or a
 mixture-of-experts model, is detected from the header of its file and refused
 before anything is planned, with the reason: what the model is, and what this
@@ -163,6 +167,8 @@ build runs.
 | `BARRACUDA_BIND` | the address the endpoint binds. The loopback address is the default |
 | `BARRACUDA_MODELS_DIR` | the directory the models are kept in |
 | `QWEN_SM89_MODELS` | the runner's own models directory, used when `BARRACUDA_MODELS_DIR` is not set |
+| `BARRACUDA_HF_TOKEN` | a Hugging Face access token, for a private or gated repository |
+| `HF_TOKEN` | the token of the machine, used when `BARRACUDA_HF_TOKEN` is not set |
 | `BARRACUDA_HOME` | the install directory, read by `install.ps1` only |
 
 There is no variable that points the product at another server. The window asks
@@ -172,6 +178,43 @@ Without `BARRACUDA_PORT` the operating system chooses a free port, so a machine
 whose usual ports are taken still gets an endpoint. The port the listener really
 bound is what the window shows, what `endpoint.txt` holds and what `serve`
 prints.
+
+---
+
+## The Hugging Face token
+
+A public repository needs no token. A private or a gated one does, and the
+product reads it from the environment:
+
+| Variable | |
+|---|---|
+| `BARRACUDA_HF_TOKEN` | the token of the product. It wins when both are set |
+| `HF_TOKEN` | the token of the machine, used when `BARRACUDA_HF_TOKEN` is not set |
+
+A variable that holds nothing but blanks counts as unset. A token that cannot
+be sent in a header — one holding a quote, a backslash, a control character or
+a byte outside ASCII — is refused with the name of the variable, and nothing is
+fetched. A call that is refused with 401 or 403 and no token says so and names
+both variables.
+
+The token is handed to curl on its standard input, as a configuration line. It
+is never an argument of a process, never part of a URL, never printed and never
+written to a trace: a log line, a refusal and a panic message are all safe to
+read. It is sent only to `huggingface.co`; a URL of another host is never given
+it, and curl does not forward it when a download is redirected to another host.
+A model that is already on this machine is used without reading a token at all.
+
+To keep one for your user, without the token ever reaching a command line:
+
+```powershell
+[Environment]::SetEnvironmentVariable(
+    'BARRACUDA_HF_TOKEN',
+    (Get-Content 'C:\path\to\token.txt' -Raw).Trim(),
+    'User')
+```
+
+A process that is already running does not see it; a new one does. To remove it,
+set it to an empty string the same way.
 
 ---
 

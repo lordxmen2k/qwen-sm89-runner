@@ -15,8 +15,9 @@
 //! never be mistaken for a usable model on the next run.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -200,13 +201,70 @@ pub fn resolve(spec: &str, out_dir: &Path, expect_sha256: Option<&str>) -> Resul
 }
 
 /// Resolve a reference to a local file and tell the caller how it goes.
+///
+/// The token of the environment is read only for a reference that Hugging
+/// Face serves: a reference that names a file of this machine needs no
+/// network, and a token that cannot be used must not stop it.
 pub fn resolve_with(
     spec: &str,
     out_dir: &Path,
     expect_sha256: Option<&str>,
     sink: &mut dyn ProgressSink,
 ) -> Result<PathBuf, String> {
-    match parse(spec)? {
+    let source = parse(spec)?;
+    let token = if may_carry_a_token(&source) {
+        hf::token_from_env()?
+    } else {
+        None
+    };
+    resolve_source(source, out_dir, expect_sha256, sink, token.as_ref())
+}
+
+/// Resolve a reference with a token the caller already holds.
+///
+/// A caller that holds a token of its own — a test, or a tool that reads the
+/// token from somewhere else — uses this and never touches the environment.
+pub fn resolve_with_token(
+    spec: &str,
+    out_dir: &Path,
+    expect_sha256: Option<&str>,
+    sink: &mut dyn ProgressSink,
+    token: Option<&hf::Token>,
+) -> Result<PathBuf, String> {
+    resolve_source(parse(spec)?, out_dir, expect_sha256, sink, token)
+}
+
+/// Whether a source may be sent a token at all.
+///
+/// A file of this machine needs no network, and a URL of another host must
+/// never be sent the token: that would hand a secret to somebody else.
+fn may_carry_a_token(source: &Source) -> bool {
+    match source {
+        Source::Local(_) => false,
+        Source::HuggingFace { .. } | Source::HuggingFaceRepo { .. } => true,
+        Source::Url { url, .. } => hf::is_hugging_face_url(url),
+    }
+}
+
+/// The token a source is asked with.
+fn token_for<'a>(source: &Source, token: Option<&'a hf::Token>) -> Option<&'a hf::Token> {
+    if may_carry_a_token(source) {
+        token
+    } else {
+        None
+    }
+}
+
+/// Resolve a classified reference.
+fn resolve_source(
+    source: Source,
+    out_dir: &Path,
+    expect_sha256: Option<&str>,
+    sink: &mut dyn ProgressSink,
+    token: Option<&hf::Token>,
+) -> Result<PathBuf, String> {
+    let token = token_for(&source, token);
+    match source {
         Source::Local(path) => {
             if !path.is_file() {
                 let reason = format!(
@@ -225,12 +283,18 @@ pub fn resolve_with(
             sink.on_finished(&path, bytes, expect_sha256.is_some());
             Ok(path)
         }
-        Source::HuggingFace { repo, file } => {
-            fetch_with(&hf_url(&repo, &file), &out_dir.join(&file), expect_sha256, sink)
+        Source::HuggingFace { repo, file } => fetch_with_token(
+            &hf_url(&repo, &file),
+            &out_dir.join(&file),
+            expect_sha256,
+            sink,
+            token,
+        ),
+        Source::HuggingFaceRepo { repo } => {
+            resolve_repository(&repo, out_dir, expect_sha256, sink, token)
         }
-        Source::HuggingFaceRepo { repo } => resolve_repository(&repo, out_dir, expect_sha256, sink),
         Source::Url { url, file } => {
-            fetch_with(&url, &out_dir.join(&file), expect_sha256, sink)
+            fetch_with_token(&url, &out_dir.join(&file), expect_sha256, sink, token)
         }
     }
 }
@@ -245,17 +309,19 @@ fn resolve_repository(
     out_dir: &Path,
     expect_sha256: Option<&str>,
     sink: &mut dyn ProgressSink,
+    token: Option<&hf::Token>,
 ) -> Result<PathBuf, String> {
     if let Some((file, sha256)) = hf::curated(repo) {
-        return fetch_with(
+        return fetch_with_token(
             &hf_url(repo, file),
             &out_dir.join(file),
             Some(sha256),
             sink,
+            token,
         );
     }
 
-    let files = match hf::list_repo_files(repo, &curl_binary()) {
+    let files = match hf::list_repo_files_with(repo, &curl_binary(), token) {
         Ok(files) => files,
         Err(reason) => {
             sink.on_failed(&reason);
@@ -276,7 +342,13 @@ fn resolve_repository(
         }
     };
 
-    fetch_with(&hf_url(repo, &file), &out_dir.join(&file), digest, sink)
+    fetch_with_token(
+        &hf_url(repo, &file),
+        &out_dir.join(&file),
+        digest,
+        sink,
+        token,
+    )
 }
 
 /// The refusal message of a repository that offers no single candidate.
@@ -305,11 +377,12 @@ fn selection_message(repo: &str, err: &hf::SelectionError) -> String {
 }
 
 /// Download a file, unless it is already there.
-fn fetch_with(
+fn fetch_with_token(
     url: &str,
     dest: &Path,
     expect_sha256: Option<&str>,
     sink: &mut dyn ProgressSink,
+    token: Option<&hf::Token>,
 ) -> Result<PathBuf, String> {
     if dest.is_dir() {
         let reason = format!(
@@ -346,23 +419,30 @@ fn fetch_with(
     }
 
     sink.on_start(url, dest);
-    transfer(url, &part, dest, expect_sha256, sink)
+    transfer(url, &part, dest, expect_sha256, sink, token)
 }
 
 /// The transfer itself: curl writes to `<file>.part`, a monitor thread
 /// measures it, and the file is renamed into place only after it succeeded and
 /// the digest, when one is known, was checked.
+///
+/// The token goes to curl on its standard input, so it is never an argument
+/// of the process. What curl says on its standard error is read on a thread
+/// of its own: a call that wrote more than a pipe holds could never block the
+/// transfer, and the reason of a failure can quote what curl said.
 fn transfer(
     url: &str,
     part: &Path,
     dest: &Path,
     expect_sha256: Option<&str>,
     sink: &mut dyn ProgressSink,
+    token: Option<&hf::Token>,
 ) -> Result<PathBuf, String> {
     let curl = curl_binary();
-    let total = remote_size(url, &curl);
+    let total = remote_size(url, &curl, token);
 
-    let mut child = Command::new(&curl)
+    let mut command = Command::new(&curl);
+    command
         .args([
             "-L",
             "--fail",
@@ -374,14 +454,38 @@ fn transfer(
             "-o",
         ])
         .arg(part)
-        .arg(url)
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "cannot run {curl}: {e}. curl ships with Windows 10+ and most Linux \
-                 distributions; install it or set QWEN_SM89_CURL"
-            )
-        })?;
+        .arg(url);
+    let config = hf::with_token(&mut command, token);
+    command.stderr(Stdio::piped());
+
+    let mut child = command.spawn().map_err(|e| {
+        format!(
+            "cannot run {curl}: {e}. curl ships with Windows 10+ and most Linux \
+             distributions; install it or set QWEN_SM89_CURL"
+        )
+    })?;
+
+    if let Some(text) = config {
+        if let Some(mut pipe) = child.stdin.take() {
+            if let Err(e) = pipe.write_all(text.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let reason = format!("cannot give {curl} its configuration: {e}");
+                sink.on_failed(&reason);
+                return Err(reason);
+            }
+        }
+    }
+
+    let (said_tx, said_rx) = mpsc::channel::<String>();
+    let stderr_pipe = child.stderr.take();
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        let _ = said_tx.send(text);
+    });
 
     let (tx, rx) = mpsc::channel::<(u64, Option<u64>)>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -404,6 +508,7 @@ fn transfer(
             Err(e) => {
                 stop.store(true, Ordering::Relaxed);
                 let _ = monitor.join();
+                let _ = reader.join();
                 let reason = format!("cannot wait for {curl}: {e}");
                 sink.on_failed(&reason);
                 return Err(reason);
@@ -417,13 +522,22 @@ fn transfer(
 
     stop.store(true, Ordering::Relaxed);
     let _ = monitor.join();
+    let _ = reader.join();
     while let Ok((received, total)) = rx.try_recv() {
         sink.on_progress(received, total);
     }
+    let said = said_rx.try_recv().unwrap_or_default();
 
     if !status.success() {
         let _ = fs::remove_file(part);
-        let reason = format!("download failed: {curl} exited with {status} for {url}");
+        let reason = hf::refusal(
+            "download failed",
+            &curl,
+            &status.to_string(),
+            url,
+            &said,
+            token,
+        );
         sink.on_failed(&reason);
         return Err(reason);
     }
@@ -451,9 +565,11 @@ fn transfer(
 /// The size of a remote file, when the server says it.
 ///
 /// The answer is a convenience: when it is not available the caller shows a
-/// byte count only.
-fn remote_size(url: &str, curl: &str) -> Option<u64> {
-    let output = Command::new(curl)
+/// byte count only. The token is sent, so the size of a file in a private
+/// repository is known as well.
+fn remote_size(url: &str, curl: &str, token: Option<&hf::Token>) -> Option<u64> {
+    let mut command = Command::new(curl);
+    command
         .args([
             "-L",
             "--fail",
@@ -462,9 +578,9 @@ fn remote_size(url: &str, curl: &str) -> Option<u64> {
             "--no-progress-meter",
             "--head",
         ])
-        .arg(url)
-        .output()
-        .ok()?;
+        .arg(url);
+    let stdin = hf::with_token(&mut command, token);
+    let output = hf::run(&mut command, stdin).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -721,7 +837,7 @@ mod tests {
             source.to_string_lossy().replace('\\', "/")
         );
         let mut sink = RecordingSink::default();
-        let got = fetch_with(&url, &dest, None, &mut sink).unwrap();
+        let got = fetch_with_token(&url, &dest, None, &mut sink, None).unwrap();
 
         assert_eq!(got, dest);
         assert_eq!(fs::read(&dest).unwrap(), b"0123456789");
@@ -738,10 +854,133 @@ mod tests {
         let dir = scratch("failed");
         let dest = dir.join("out").join("model.bin");
         let mut sink = RecordingSink::default();
-        let err = fetch_with("file:///no/such/file.bin", &dest, None, &mut sink).unwrap_err();
+        let err =
+            fetch_with_token("file:///no/such/file.bin", &dest, None, &mut sink, None).unwrap_err();
         assert!(err.contains("download failed"), "unexpected: {err}");
         assert_eq!(sink.failed.len(), 1);
         assert!(sink.finished.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- the token -------------------------------------------------------
+
+    /// The tests that talk to a listener need curl, as the transfer above
+    /// does: a machine without it says so instead of failing.
+    fn curl_is_available() -> bool {
+        Command::new(curl_binary()).arg("--version").output().is_ok()
+    }
+
+    #[test]
+    fn a_token_is_only_ever_sent_to_hugging_face() {
+        let token = hf::Token::new("hf_abc123").unwrap().expect("a token");
+
+        let file = parse("unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf").unwrap();
+        assert!(token_for(&file, Some(&token)).is_some());
+
+        let repository = parse("unsloth/Qwen3-0.6B-GGUF").unwrap();
+        assert!(token_for(&repository, Some(&token)).is_some());
+
+        let on_hugging_face = parse("https://huggingface.co/o/n/resolve/main/f.gguf").unwrap();
+        assert!(token_for(&on_hugging_face, Some(&token)).is_some());
+
+        // A file that is already on this machine needs no network at all,
+        // and a URL of another host must never be sent the token: it would
+        // hand a secret to somebody else.
+        let local = parse(r"C:\models\model.gguf").unwrap();
+        assert!(token_for(&local, Some(&token)).is_none());
+        let elsewhere = parse("https://example.invalid/f.gguf").unwrap();
+        assert!(token_for(&elsewhere, Some(&token)).is_none());
+    }
+
+    #[test]
+    fn a_download_sends_the_token_on_the_wire() {
+        if !curl_is_available() {
+            eprintln!("curl is not available here, so the token is not put on the wire");
+            return;
+        }
+        let listener = crate::test_http::Listener::start(2, |request| {
+            if request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer hf_download")
+            {
+                crate::test_http::reply("200 OK", b"0123456789", request)
+            } else {
+                crate::test_http::reply("401 Unauthorized", b"", request)
+            }
+        });
+        let dir = scratch("token-download");
+        let dest = dir.join("model.bin");
+        let token = hf::Token::new("hf_download").unwrap().expect("a token");
+        let mut sink = RecordingSink::default();
+        let url = format!("{}/model.bin", listener.base);
+
+        fetch_with_token(&url, &dest, None, &mut sink, Some(&token)).unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"0123456789");
+        let asked = listener.asked();
+        assert_eq!(asked.len(), 2, "one HEAD and one GET: {asked:?}");
+        for request in &asked {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer hf_download"),
+                "the token must reach the wire: {request}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_needs_a_token_says_so_when_none_is_set() {
+        if !curl_is_available() {
+            eprintln!("curl is not available here, so the refusal is not exercised");
+            return;
+        }
+        let listener = crate::test_http::Listener::start(2, |request| {
+            crate::test_http::reply("401 Unauthorized", b"", request)
+        });
+        let dir = scratch("token-needed");
+        let dest = dir.join("model.bin");
+        let mut sink = RecordingSink::default();
+        let url = format!("{}/model.bin", listener.base);
+
+        let err = fetch_with_token(&url, &dest, None, &mut sink, None).unwrap_err();
+
+        assert!(err.contains("BARRACUDA_HF_TOKEN"), "unexpected: {err}");
+        assert!(err.contains("401"), "unexpected: {err}");
+        assert!(!dest.exists(), "a failed download leaves no file behind");
+        for request in listener.asked() {
+            assert!(
+                !request.to_ascii_lowercase().contains("authorization"),
+                "no token was set, so none may be sent: {request}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_token_is_never_sent_to_a_host_that_is_not_hugging_face() {
+        if !curl_is_available() {
+            eprintln!("curl is not available here, so the wire is not exercised");
+            return;
+        }
+        let listener = crate::test_http::Listener::start(2, |request| {
+            crate::test_http::reply("200 OK", b"0123456789", request)
+        });
+        let dir = scratch("foreign-host");
+        let token = hf::Token::new("hf_foreign_guard").unwrap().expect("a token");
+        let mut sink = RecordingSink::default();
+        let url = format!("{}/model.bin", listener.base);
+
+        let got = resolve_with_token(&url, &dir, None, &mut sink, Some(&token)).unwrap();
+
+        assert_eq!(fs::read(&got).unwrap(), b"0123456789");
+        for request in listener.asked() {
+            assert!(
+                !request.to_ascii_lowercase().contains("authorization"),
+                "a host that is not Hugging Face must never be sent the token: {request}"
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

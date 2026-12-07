@@ -9,3 +9,6 @@ pub mod hf;
 pub mod json;
 pub mod model_ref;
 pub mod sha256;
+
+#[cfg(test)]
+mod test_http;
