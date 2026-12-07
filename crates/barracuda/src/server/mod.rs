@@ -22,7 +22,7 @@ pub mod http;
 pub mod openai;
 
 use std::io::{BufReader, ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -246,6 +246,16 @@ impl Server {
         base_url(&self.bind, self.local.port())
     }
 
+    /// The base URL a client on this machine uses to reach the endpoint.
+    ///
+    /// It is the address the listener really bound, with an address that means
+    /// "every address" replaced by the loopback address of the same family:
+    /// the client of the window runs on this machine, and "every address" is
+    /// not an address a client can connect to.
+    pub fn client_base_url(&self) -> String {
+        format!("{}/v1", client_origin(self.local))
+    }
+
     /// The URL of a path of the endpoint.
     pub fn url_of(&self, path: &str) -> String {
         format!("{}{}", self.origin(), path)
@@ -283,6 +293,27 @@ fn origin(bind: &str, port: u16) -> String {
 /// The base URL of an API: the origin and the path of the OpenAI API.
 fn base_url(bind: &str, port: u16) -> String {
     format!("{}/v1", origin(bind, port))
+}
+
+/// The origin a client on this machine uses to reach an endpoint that bound
+/// this address.
+///
+/// An address that means "every address" is not an address a client can
+/// connect to, so the loopback address of the same family takes its place.
+fn client_origin(local: SocketAddr) -> String {
+    let ip = if local.ip().is_unspecified() {
+        match local {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        local.ip()
+    };
+    match ip {
+        IpAddr::V4(ip) => format!("http://{ip}:{}", local.port()),
+        // An IPv6 address is written in brackets in a URL.
+        IpAddr::V6(ip) => format!("http://[{ip}]:{}", local.port()),
+    }
 }
 
 /// The loop that accepts the connections.
@@ -964,6 +995,39 @@ mod tests {
     #[test]
     fn an_ipv6_address_is_written_in_brackets() {
         assert_eq!(origin("::1", 8080), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn a_client_reaches_the_address_the_endpoint_bound() {
+        let local: SocketAddr = "127.0.0.1:8080".parse().expect("the address parses");
+        assert_eq!(client_origin(local), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn a_client_on_this_machine_reaches_an_endpoint_bound_to_every_address() {
+        // An endpoint bound to every address is not reached through the
+        // address that means "every address": a client on this machine talks
+        // to the loopback address of the same family.
+        let local: SocketAddr = "0.0.0.0:8080".parse().expect("the address parses");
+        assert_eq!(client_origin(local), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn a_client_on_this_machine_reaches_an_endpoint_bound_to_every_ipv6_address() {
+        let local: SocketAddr = "[::]:8080".parse().expect("the address parses");
+        assert_eq!(client_origin(local), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn a_client_reaches_an_ipv6_address_the_endpoint_bound() {
+        let local: SocketAddr = "[::1]:8080".parse().expect("the address parses");
+        assert_eq!(client_origin(local), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn a_client_reaches_an_address_of_another_machine() {
+        let local: SocketAddr = "192.168.0.2:8080".parse().expect("the address parses");
+        assert_eq!(client_origin(local), "http://192.168.0.2:8080");
     }
 
     #[test]

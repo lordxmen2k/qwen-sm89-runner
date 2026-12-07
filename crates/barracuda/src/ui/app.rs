@@ -7,7 +7,8 @@
 //!
 //! Every load has a trace of its own, and every trace has a tab of its own:
 //! no trace shares a tab with another. Two tabs are not traces: the tab of
-//! the endpoints of the product, and the tab of the endpoint of the owner.
+//! the endpoints of the product, and the tab of the client that talks to that
+//! endpoint the way any other client would.
 //!
 //! The window has three parts: a top bar that names the product, the model
 //! that is ready, the state of the session and the URL of the endpoint; a
@@ -23,8 +24,8 @@ use trace::{Event, TraceId};
 
 use crate::branding;
 use crate::chat;
+use crate::endpoint_client;
 use crate::persist::{Settings, WindowGeometry};
-use crate::remote;
 use crate::runtime::{CallEvent, CallParams, Runtime, StopReason};
 use crate::server::{self, Server};
 use crate::ui::about;
@@ -92,8 +93,8 @@ enum TabKind {
     Trace(TraceId),
     /// The endpoints of the product.
     Endpoints,
-    /// The endpoint of the owner.
-    Remote,
+    /// The client of the endpoint of the product.
+    Client,
 }
 
 /// One tab, one subject.
@@ -130,8 +131,8 @@ struct ChatState {
 enum Turn {
     /// A call of the local runtime.
     Local(Receiver<CallEvent>),
-    /// A call of the remote endpoint.
-    Remote(Receiver<RemoteTurn>),
+    /// A call of the endpoint of the product, made through its client.
+    Client(Receiver<ClientTurn>),
 }
 
 impl Turn {
@@ -139,7 +140,7 @@ impl Turn {
     fn try_next(&mut self) -> Result<TurnEvent, TryRecvError> {
         match self {
             Turn::Local(receiver) => receiver.try_recv().map(TurnEvent::Local),
-            Turn::Remote(receiver) => receiver.try_recv().map(TurnEvent::Remote),
+            Turn::Client(receiver) => receiver.try_recv().map(TurnEvent::Client),
         }
     }
 }
@@ -148,38 +149,45 @@ impl Turn {
 enum TurnEvent {
     /// An event of a call of the local runtime.
     Local(CallEvent),
-    /// An event of a call of the remote endpoint.
-    Remote(RemoteTurn),
+    /// An event of a call of the endpoint of the product.
+    Client(ClientTurn),
 }
 
-/// What a running turn of the remote endpoint reports.
-enum RemoteTurn {
+/// What a running turn of the endpoint of the product reports.
+enum ClientTurn {
     /// A token, as it arrived.
     Token(String),
     /// The turn is over.
-    Done(Result<remote::Reply, remote::RemoteError>),
+    Done(Result<endpoint_client::Reply, endpoint_client::ClientError>),
 }
 
-/// The session against the endpoint of the owner.
-struct RemoteSession {
-    /// The address of the endpoint.
-    endpoint: remote::Endpoint,
+/// The session against the endpoint of the product.
+///
+/// The address is never one of the window's own: it is the address the
+/// endpoint of the product really bound, and there is none when the endpoint
+/// could not start.
+struct ClientSession {
+    /// The address of the endpoint, when the product serves one.
+    endpoint: Option<endpoint_client::Endpoint>,
     /// What the endpoint said about itself.
-    health: Option<remote::Health>,
+    health: Option<endpoint_client::Health>,
     /// The models the endpoint lists.
-    models: Vec<remote::Model>,
-    /// The last problem of the endpoint.
+    models: Vec<endpoint_client::Model>,
+    /// The last problem of the endpoint, or why there is no endpoint at all.
     problem: Option<String>,
     /// The conversation of the session.
     chat: ChatState,
     /// The probe that is running.
-    probe: Option<Receiver<RemoteProbe>>,
+    probe: Option<Receiver<ClientProbe>>,
 }
 
-/// What a probe of the remote endpoint found.
-enum RemoteProbe {
+/// What a probe of the endpoint of the product found.
+enum ClientProbe {
     /// The health and the models of the endpoint.
-    Ready(Result<remote::Health, remote::RemoteError>, Vec<remote::Model>),
+    Ready(
+        Result<endpoint_client::Health, endpoint_client::ClientError>,
+        Vec<endpoint_client::Model>,
+    ),
 }
 
 /// The application.
@@ -190,8 +198,8 @@ pub struct BarracudaApp {
     server: Option<Server>,
     /// Why the endpoint could not start, when it could not.
     server_problem: Option<String>,
-    /// The session against the endpoint of the owner.
-    remote: RemoteSession,
+    /// The session against the endpoint of the product.
+    client: ClientSession,
     /// The settings of the product.
     settings: Settings,
     /// Where the settings are kept.
@@ -250,22 +258,33 @@ impl BarracudaApp {
     ) -> BarracudaApp {
         let theme = ThemeChoice::parse(&settings.theme).unwrap_or(ThemeChoice::Dark);
         let model_input = startup_model(&settings);
-        // An endpoint the environment names and that cannot be used is
-        // reported in the window: the product never quietly talks to an
-        // address the operator did not ask for.
-        let (remote_endpoint, remote_problem) = match remote::Endpoint::from_env() {
-            Ok(endpoint) => (endpoint, None),
-            Err(e) => (remote::Endpoint::default(), Some(e.to_string())),
+        // The window holds no address of its own: it talks to the endpoint of
+        // the product, at the address that endpoint really bound. When the
+        // endpoint could not start there is no address, and the reason it could
+        // not start is the reason of the panel.
+        let (client_endpoint, client_problem) = match &server {
+            Some(server) => match endpoint_client::Endpoint::parse(&server.client_base_url()) {
+                Ok(endpoint) => (Some(endpoint), None),
+                Err(e) => (None, Some(e.to_string())),
+            },
+            None => (
+                None,
+                Some(
+                    server_problem
+                        .clone()
+                        .unwrap_or_else(|| "the endpoint of the product is not running".to_string()),
+                ),
+            ),
         };
         let mut app = BarracudaApp {
             runtime,
             server,
             server_problem,
-            remote: RemoteSession {
-                endpoint: remote_endpoint,
+            client: ClientSession {
+                endpoint: client_endpoint,
                 health: None,
                 models: Vec::new(),
-                problem: remote_problem,
+                problem: client_problem,
                 chat: ChatState::new(),
                 probe: None,
             },
@@ -286,7 +305,7 @@ impl BarracudaApp {
             notifier: false,
         };
         app.tabs.push(Tab::new(TabKind::Endpoints, TraceId(0)));
-        app.tabs.push(Tab::new(TabKind::Remote, TraceId(0)));
+        app.tabs.push(Tab::new(TabKind::Client, TraceId(0)));
         app
     }
 
@@ -425,41 +444,41 @@ impl BarracudaApp {
                 tab.chat.turn = Some(turn);
             }
         }
-        // The turn of the remote endpoint belongs to the session and not to a
-        // tab, so it is drained here. Without this the reply of the remote
+        // The turn of the endpoint of the product belongs to the session and
+        // not to a tab, so it is drained here. Without this the reply of the
         // endpoint would never reach the conversation, and the turn would
         // stay set for ever.
-        if let Some(mut turn) = self.remote.chat.turn.take() {
-            let (reported, ended) = drain_one(&mut turn, &mut self.remote.chat.conversation);
+        if let Some(mut turn) = self.client.chat.turn.take() {
+            let (reported, ended) = drain_one(&mut turn, &mut self.client.chat.conversation);
             changed |= reported;
             if !ended {
-                self.remote.chat.turn = Some(turn);
+                self.client.chat.turn = Some(turn);
             }
         }
         changed
     }
 
-    /// Reads what the probe of the remote endpoint found.
+    /// Reads what the probe of the endpoint of the product found.
     fn drain_probe(&mut self) -> bool {
-        let Some(receiver) = self.remote.probe.as_ref() else {
+        let Some(receiver) = self.client.probe.as_ref() else {
             return false;
         };
         match receiver.try_recv() {
-            Ok(RemoteProbe::Ready(health, models)) => {
+            Ok(ClientProbe::Ready(health, models)) => {
                 match health {
                     Ok(health) => {
-                        self.remote.health = Some(health);
-                        self.remote.models = models;
-                        self.remote.problem = None;
+                        self.client.health = Some(health);
+                        self.client.models = models;
+                        self.client.problem = None;
                     }
-                    Err(e) => self.remote.problem = Some(e.to_string()),
+                    Err(e) => self.client.problem = Some(e.to_string()),
                 }
-                self.remote.probe = None;
+                self.client.probe = None;
                 true
             }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
-                self.remote.probe = None;
+                self.client.probe = None;
                 true
             }
         }
@@ -468,8 +487,8 @@ impl BarracudaApp {
     /// Whether a load or a call is still running.
     fn busy(&self) -> bool {
         let running = self.tabs.iter().any(|tab| {
-            // The tabs that are not traces — the endpoints and the remote
-            // endpoint — have no trace of their own, so they have no state
+            // The tabs that are not traces — the endpoints and the client of
+            // the endpoint — have no trace of their own, so they have no state
             // that could be running.
             if !matches!(tab.kind, TabKind::Trace(_)) {
                 return false;
@@ -484,8 +503,8 @@ impl BarracudaApp {
         });
         running
             || self.tabs.iter().any(|tab| tab.chat.turn.is_some())
-            || self.remote.chat.turn.is_some()
-            || self.remote.probe.is_some()
+            || self.client.chat.turn.is_some()
+            || self.client.probe.is_some()
     }
 
     /// The size of the window, as it is now.
@@ -665,7 +684,7 @@ impl BarracudaApp {
 
         match kind {
             Some(TabKind::Endpoints) => self.endpoints_panel(ctx, palette),
-            Some(TabKind::Remote) => self.remote_panel(ctx, palette),
+            Some(TabKind::Client) => self.client_panel(ctx, palette),
             Some(TabKind::Trace(id)) => self.trace_panel(ctx, palette, id),
             None => {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -764,74 +783,107 @@ impl BarracudaApp {
         });
     }
 
-    /// The tab of the endpoint of the owner.
-    fn remote_panel(&mut self, ctx: &egui::Context, palette: theme::Palette) {
-        let endpoint = self.remote.endpoint.clone();
-        let health = self.remote.health.clone();
+    /// The tab of the client of the endpoint of the product.
+    ///
+    /// The window talks to the endpoint of the product over HTTP, the way any
+    /// other client would, so what the panel shows is what that endpoint
+    /// answered. When the endpoint could not start there is no address, and
+    /// the panel says so instead of naming one.
+    fn client_panel(&mut self, ctx: &egui::Context, palette: theme::Palette) {
+        let endpoint = self.client.endpoint.clone();
+        let health = self.client.health.clone();
         let models: Vec<String> = self
-            .remote
+            .client
             .models
             .iter()
             .map(|model| model.id.clone())
             .collect();
-        let problem = self.remote.problem.clone();
-        let probing = self.remote.probe.is_some();
-        let conversation = &self.remote.chat.conversation;
-        let input = &mut self.remote.chat.input;
+        let problem = self.client.problem.clone();
+        let probing = self.client.probe.is_some();
+        let conversation = &self.client.chat.conversation;
+        let input = &mut self.client.chat.input;
         let mut action: Option<Action> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label(egui::RichText::new("Remote endpoint").strong());
+            ui.label(egui::RichText::new("Endpoint client").strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Address").color(palette.dim));
-                ui.monospace(endpoint.base.as_str());
-                if ui.button("Connect").clicked() {
-                    action = Some(Action::RemoteConnect);
-                }
-                if probing {
-                    ui.colored_label(palette.dim, "connecting…");
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("State").color(palette.dim));
-                match (&health, &problem) {
-                    (Some(health), _) => {
-                        let ready = match health.ready {
-                            Some(ready) => ready,
-                            None => false,
-                        };
-                        ui.colored_label(
-                            if ready { palette.accent } else { palette.warn },
-                            health.status.clone().unwrap_or_else(|| "ok".to_string()),
-                        );
-                        if let Some(model) = &health.model {
-                            ui.label(egui::RichText::new(model).strong());
+            ui.label(
+                egui::RichText::new(
+                    "This panel asks the endpoint of the product over HTTP, the way any other \
+                     client would. What it shows is what that endpoint answered.",
+                )
+                .color(palette.dim),
+            );
+            ui.add_space(4.0);
+            match &endpoint {
+                Some(endpoint) => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Address").color(palette.dim));
+                        ui.monospace(endpoint.base.as_str());
+                        if ui.button("Connect").clicked() {
+                            action = Some(Action::ClientConnect);
                         }
-                    }
-                    (None, Some(problem)) => {
+                        if probing {
+                            ui.colored_label(palette.dim, "connecting…");
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("State").color(palette.dim));
+                        match (&health, &problem) {
+                            (Some(health), _) => {
+                                let ready = match health.ready {
+                                    Some(ready) => ready,
+                                    None => false,
+                                };
+                                ui.colored_label(
+                                    if ready { palette.accent } else { palette.warn },
+                                    health.status.clone().unwrap_or_else(|| "ok".to_string()),
+                                );
+                                if let Some(model) = &health.model {
+                                    ui.label(egui::RichText::new(model).strong());
+                                }
+                            }
+                            (None, Some(problem)) => {
+                                ui.colored_label(palette.error, problem.as_str());
+                            }
+                            (None, None) => {
+                                ui.colored_label(palette.dim, "not connected");
+                            }
+                        }
+                        if !models.is_empty() {
+                            ui.label(egui::RichText::new("Models").color(palette.dim));
+                            ui.label(models.join(", "));
+                        }
+                    });
+                }
+                None => {
+                    ui.colored_label(
+                        palette.error,
+                        "the endpoint of the product is not running",
+                    );
+                    if let Some(problem) = &problem {
                         ui.colored_label(palette.error, problem.as_str());
                     }
-                    (None, None) => {
-                        ui.colored_label(palette.dim, "not connected");
-                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "The endpoint starts with the window. There is nothing to talk to \
+                             until it does, and the panel never names an address of its own.",
+                        )
+                        .color(palette.dim),
+                    );
                 }
-                if !models.is_empty() {
-                    ui.label(egui::RichText::new("Models").color(palette.dim));
-                    ui.label(models.join(", "));
-                }
-            });
+            }
             ui.add_space(6.0);
 
             if let Some(sent) =
-                trace_tab::paint_chat(ui, &palette, conversation, input, "remote-chat")
+                trace_tab::paint_chat(ui, &palette, conversation, input, "endpoint-client-chat")
             {
                 action = Some(sent);
             }
         });
 
         if let Some(action) = action {
-            self.apply_remote(action);
+            self.apply_client(action);
         }
     }
 
@@ -855,17 +907,17 @@ impl BarracudaApp {
                     self.tabs[index].follow = true;
                 }
             }
-            Action::RemoteConnect => self.probe_remote(),
+            Action::ClientConnect => self.probe_client(),
         }
     }
 
-    /// What the application does with an action of the tab of the remote
-    /// endpoint.
-    fn apply_remote(&mut self, action: Action) {
+    /// What the application does with an action of the tab of the client of
+    /// the endpoint of the product.
+    fn apply_client(&mut self, action: Action) {
         match action {
-            Action::Chat(message) => self.send_remote(&message),
-            Action::ClearChat => self.remote.chat.conversation.clear(),
-            Action::RemoteConnect => self.probe_remote(),
+            Action::Chat(message) => self.send_client(&message),
+            Action::ClearChat => self.client.chat.conversation.clear(),
+            Action::ClientConnect => self.probe_client(),
             Action::Call(_) | Action::Follow => {}
         }
     }
@@ -903,73 +955,83 @@ impl BarracudaApp {
         }
     }
 
-    /// Sends a message of the conversation of the remote endpoint.
-    fn send_remote(&mut self, message: &str) {
-        if self.remote.chat.turn.is_some() {
+    /// Sends a message of the conversation of the endpoint of the product.
+    ///
+    /// A message that cannot be sent — because the product serves no endpoint
+    /// — never joins the conversation: it stays where it was typed, so sending
+    /// it again sends it once.
+    fn send_client(&mut self, message: &str) {
+        if self.client.chat.turn.is_some() {
             self.notice = Some("the endpoint is still answering".to_string());
             return;
         }
-        let endpoint = self.remote.endpoint.clone();
-        let model = self.remote.models.first().map(|model| model.id.clone());
-        let request = remote_request(&mut self.remote.chat.conversation, message, model);
+        let Some(endpoint) = self.client.endpoint.clone() else {
+            self.notice = Some("the endpoint of the product is not running".to_string());
+            return;
+        };
+        let model = self.client.models.first().map(|model| model.id.clone());
+        let request = client_request(&mut self.client.chat.conversation, message, model);
         let (sender, receiver) = channel();
         let tokens = sender.clone();
         // The call runs on a thread of its own: the window never waits for
         // the network.
         let _ = std::thread::Builder::new()
-            .name("barracuda-remote".to_string())
+            .name("barracuda-endpoint-client".to_string())
             .spawn(move || {
-                let result = remote::chat_stream(&endpoint, &request, |token| {
-                    let _ = tokens.send(RemoteTurn::Token(token.to_string()));
+                let result = endpoint_client::chat_stream(&endpoint, &request, |token| {
+                    let _ = tokens.send(ClientTurn::Token(token.to_string()));
                 });
-                let _ = sender.send(RemoteTurn::Done(result));
+                let _ = sender.send(ClientTurn::Done(result));
             });
-        self.remote.chat.turn = Some(Turn::Remote(receiver));
+        self.client.chat.turn = Some(Turn::Client(receiver));
         // The message was sent, so the field it was typed in is empty again.
-        self.remote.chat.input.clear();
+        self.client.chat.input.clear();
         self.notice = None;
     }
 
-    /// Asks the remote endpoint about itself, on a thread of its own.
-    fn probe_remote(&mut self) {
-        if self.remote.probe.is_some() {
+    /// Asks the endpoint of the product about itself, on a thread of its own.
+    fn probe_client(&mut self) {
+        if self.client.probe.is_some() {
             return;
         }
-        let endpoint = self.remote.endpoint.clone();
+        let Some(endpoint) = self.client.endpoint.clone() else {
+            self.notice = Some("the endpoint of the product is not running".to_string());
+            return;
+        };
         let (sender, receiver) = channel();
         let _ = std::thread::Builder::new()
-            .name("barracuda-remote-probe".to_string())
+            .name("barracuda-endpoint-probe".to_string())
             .spawn(move || {
-                let health = remote::health(&endpoint);
+                let health = endpoint_client::health(&endpoint);
                 let models = match &health {
-                    Ok(_) => remote::models(&endpoint).unwrap_or_default(),
+                    Ok(_) => endpoint_client::models(&endpoint).unwrap_or_default(),
                     Err(_) => Vec::new(),
                 };
-                let _ = sender.send(RemoteProbe::Ready(health, models));
+                let _ = sender.send(ClientProbe::Ready(health, models));
             });
-        self.remote.probe = Some(receiver);
+        self.client.probe = Some(receiver);
     }
 }
 
-/// How many tokens a reply of the remote endpoint may hold.
-const REMOTE_MAX_TOKENS: usize = 256;
+/// How many tokens a reply of the endpoint of the product may hold.
+const CLIENT_MAX_TOKENS: usize = 256;
 
-/// The request of one turn of the remote endpoint.
+/// The request of one turn of the endpoint of the product.
 ///
 /// The message of the user joins the history *before* the request is built, so
 /// the endpoint is asked the question that was just typed. A request built
 /// from the history alone would carry every turn but the newest one, and the
 /// first message of a conversation would send no message at all.
-fn remote_request(
+fn client_request(
     conversation: &mut chat::Conversation,
     message: &str,
     model: Option<String>,
-) -> remote::ChatRequest {
+) -> endpoint_client::ChatRequest {
     conversation.push_user(message);
-    remote::ChatRequest {
+    endpoint_client::ChatRequest {
         model,
         messages: conversation.messages().to_vec(),
-        max_tokens: Some(REMOTE_MAX_TOKENS),
+        max_tokens: Some(CLIENT_MAX_TOKENS),
         temperature: None,
         top_p: None,
         seed: None,
@@ -1026,17 +1088,18 @@ fn apply_local(conversation: &mut chat::Conversation, event: CallEvent) -> bool 
     }
 }
 
-/// What a turn of the remote endpoint reports, applied to a conversation.
+/// What a turn of the endpoint of the product reports, applied to a
+/// conversation.
 ///
 /// The answer says whether the event ended the turn.
-fn apply_remote_turn(conversation: &mut chat::Conversation, event: RemoteTurn) -> bool {
+fn apply_client_turn(conversation: &mut chat::Conversation, event: ClientTurn) -> bool {
     match event {
-        RemoteTurn::Token(text) => {
+        ClientTurn::Token(text) => {
             conversation.push_token(&text);
             false
         }
-        RemoteTurn::Done(Ok(reply)) => {
-            // The reason is the one the server reported, and a reason the
+        ClientTurn::Done(Ok(reply)) => {
+            // The reason is the one the endpoint reported, and a reason the
             // product does not know stays unknown.
             let stop = reply
                 .finish_reason
@@ -1045,7 +1108,7 @@ fn apply_remote_turn(conversation: &mut chat::Conversation, event: RemoteTurn) -
             conversation.finish(reply.timings(), stop);
             true
         }
-        RemoteTurn::Done(Err(e)) => {
+        ClientTurn::Done(Err(e)) => {
             conversation.fail(&e.to_string());
             true
         }
@@ -1068,9 +1131,9 @@ fn drain_one(turn: &mut Turn, conversation: &mut chat::Conversation) -> (bool, b
                 changed = true;
                 ended |= apply_local(conversation, event);
             }
-            Ok(TurnEvent::Remote(event)) => {
+            Ok(TurnEvent::Client(event)) => {
                 changed = true;
-                ended |= apply_remote_turn(conversation, event);
+                ended |= apply_client_turn(conversation, event);
             }
             Err(TryRecvError::Empty) => return (changed, ended),
             Err(TryRecvError::Disconnected) => {
@@ -1087,9 +1150,9 @@ fn drain_one(turn: &mut Turn, conversation: &mut chat::Conversation) -> (bool, b
 /// The row of a trace in the side list: its label, its state and its elapsed
 /// time.
 ///
-/// The tabs that are not traces — the endpoints and the remote endpoint —
-/// have no trace of their own, so they are named and nothing else: a state
-/// that belongs to no trace would be a word without a meaning.
+/// The tabs that are not traces — the endpoints and the client of the
+/// endpoint — have no trace of their own, so they are named and nothing else:
+/// a state that belongs to no trace would be a word without a meaning.
 fn side_row(tab: &Tab) -> String {
     if !matches!(tab.kind, TabKind::Trace(_)) {
         return summary_title(tab);
@@ -1117,8 +1180,8 @@ fn summary_title(tab: &Tab) -> String {
     if let TabKind::Endpoints = tab.kind {
         return "Endpoints".to_string();
     }
-    if let TabKind::Remote = tab.kind {
-        return "Remote endpoint".to_string();
+    if let TabKind::Client = tab.kind {
+        return "Endpoint client".to_string();
     }
     tab.summary.title.clone()
 }
@@ -1173,12 +1236,12 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_one, remote_request, startup_model, BarracudaApp, RemoteTurn, Turn, DEFAULT_WINDOW,
+        client_request, drain_one, startup_model, BarracudaApp, ClientTurn, Turn, DEFAULT_WINDOW,
         MIN_WINDOW, SIDEBAR_WIDTH,
     };
     use crate::chat;
+    use crate::endpoint_client;
     use crate::persist::Settings;
-    use crate::remote;
     use crate::runtime::{CallEvent, Runtime, StopReason};
     use crate::ui::trace_tab;
     use std::path::PathBuf;
@@ -1247,16 +1310,16 @@ mod tests {
     }
 
     #[test]
-    fn the_reply_of_the_remote_endpoint_reaches_the_conversation() {
+    fn the_reply_of_the_endpoint_of_the_product_reaches_the_conversation() {
         let mut conversation = chat::Conversation::new();
         conversation.push_user("hello");
         let (sender, receiver) = channel();
-        sender.send(RemoteTurn::Token("hi".to_string())).unwrap();
+        sender.send(ClientTurn::Token("hi".to_string())).unwrap();
         sender
-            .send(RemoteTurn::Done(Ok(remote::Reply::default())))
+            .send(ClientTurn::Done(Ok(endpoint_client::Reply::default())))
             .unwrap();
         drop(sender);
-        let mut turn = Turn::Remote(receiver);
+        let mut turn = Turn::Client(receiver);
         let (changed, ended) = drain_one(&mut turn, &mut conversation);
         assert!(changed);
         assert!(ended);
@@ -1266,24 +1329,24 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_of_the_remote_endpoint_reaches_the_conversation() {
+    fn the_refusal_of_the_endpoint_of_the_product_reaches_the_conversation() {
         let mut conversation = chat::Conversation::new();
         conversation.push_user("hello");
         let (sender, receiver) = channel();
         sender
-            .send(RemoteTurn::Done(Err(remote::RemoteError::Configuration(
+            .send(ClientTurn::Done(Err(endpoint_client::ClientError::Configuration(
                 "the endpoint is not there".to_string(),
             ))))
             .unwrap();
         drop(sender);
-        let mut turn = Turn::Remote(receiver);
+        let mut turn = Turn::Client(receiver);
         let (_, ended) = drain_one(&mut turn, &mut conversation);
         assert!(ended);
         assert_eq!(conversation.error(), Some("the endpoint is not there"));
     }
 
     #[test]
-    fn the_turn_of_the_remote_session_is_drained_by_the_window() {
+    fn the_turn_of_the_client_session_is_drained_by_the_window() {
         let mut app = BarracudaApp::new(
             Arc::new(Runtime::new()),
             None,
@@ -1292,30 +1355,33 @@ mod tests {
             PathBuf::from("settings.json"),
             None,
         );
-        app.remote.chat.conversation.push_user("hello");
+        app.client.chat.conversation.push_user("hello");
         let (sender, receiver) = channel();
-        sender.send(RemoteTurn::Token("hi".to_string())).unwrap();
+        sender.send(ClientTurn::Token("hi".to_string())).unwrap();
         sender
-            .send(RemoteTurn::Done(Ok(remote::Reply::default())))
+            .send(ClientTurn::Done(Ok(endpoint_client::Reply::default())))
             .unwrap();
         drop(sender);
-        app.remote.chat.turn = Some(Turn::Remote(receiver));
-        assert!(app.busy(), "a turn of the remote endpoint is work in flight");
+        app.client.chat.turn = Some(Turn::Client(receiver));
+        assert!(
+            app.busy(),
+            "a turn of the endpoint of the product is work in flight"
+        );
 
         assert!(app.poll());
 
         assert!(
-            app.remote.chat.turn.is_none(),
+            app.client.chat.turn.is_none(),
             "the turn reported its end, so it is not kept"
         );
-        assert_eq!(app.remote.chat.conversation.messages().len(), 2);
-        assert_eq!(app.remote.chat.conversation.messages()[1].content, "hi");
-        assert_eq!(app.remote.chat.conversation.error(), None);
+        assert_eq!(app.client.chat.conversation.messages().len(), 2);
+        assert_eq!(app.client.chat.conversation.messages()[1].content, "hi");
+        assert_eq!(app.client.chat.conversation.error(), None);
         assert!(!app.busy());
     }
 
     #[test]
-    fn the_window_is_not_busy_when_only_the_endpoints_and_the_remote_tabs_exist() {
+    fn the_window_is_not_busy_when_only_the_endpoints_and_the_client_tabs_exist() {
         let app = BarracudaApp::new(
             Arc::new(Runtime::new()),
             None,
@@ -1331,21 +1397,21 @@ mod tests {
     }
 
     #[test]
-    fn the_request_of_the_remote_endpoint_carries_the_message_just_typed() {
+    fn the_request_of_the_endpoint_carries_the_message_just_typed() {
         let mut conversation = chat::Conversation::new();
-        let request = remote_request(&mut conversation, "what is a tensor?", None);
+        let request = client_request(&mut conversation, "what is a tensor?", None);
         assert_eq!(request.messages.len(), 1);
         assert_eq!(request.messages[0].role, chat::Role::User);
         assert_eq!(request.messages[0].content, "what is a tensor?");
     }
 
     #[test]
-    fn the_second_turn_of_the_remote_endpoint_carries_the_whole_history() {
+    fn the_second_turn_of_the_endpoint_carries_the_whole_history() {
         let mut conversation = chat::Conversation::new();
         conversation.push_user("first");
         conversation.push_token("answer");
         conversation.finish(chat::Timings::default(), Some(StopReason::EndOfText));
-        let request = remote_request(&mut conversation, "second", None);
+        let request = client_request(&mut conversation, "second", None);
         assert_eq!(request.messages.len(), 3);
         assert_eq!(request.messages[0].content, "first");
         assert_eq!(request.messages[1].role, chat::Role::Assistant);
@@ -1353,9 +1419,9 @@ mod tests {
     }
 
     #[test]
-    fn a_request_of_the_remote_endpoint_asks_for_a_stream() {
+    fn a_request_of_the_endpoint_asks_for_a_stream() {
         let mut conversation = chat::Conversation::new();
-        let request = remote_request(&mut conversation, "hello", Some("a-model".to_string()));
+        let request = client_request(&mut conversation, "hello", Some("a-model".to_string()));
         assert!(request.stream);
         assert_eq!(request.model.as_deref(), Some("a-model"));
     }
@@ -1373,6 +1439,84 @@ mod tests {
         assert_eq!(
             startup_model(&Settings::default()),
             qwen_sm89_runner::model_ref::DEFAULT_MODEL
+        );
+    }
+
+    #[test]
+    fn the_client_of_the_window_talks_to_the_endpoint_of_the_product() {
+        // The window never holds an address of its own: the address it talks
+        // to is the one the endpoint of the product really bound.
+        let dir = tempfile::tempdir().expect("the directory is there");
+        let runtime = Arc::new(Runtime::new());
+        let server = crate::server::Server::start_at(
+            Arc::clone(&runtime),
+            crate::server::Endpoint {
+                bind: "127.0.0.1".to_string(),
+                port: None,
+            },
+            dir.path().join("endpoint.txt"),
+        )
+        .expect("the endpoint of the product starts");
+        let expected = server.client_base_url();
+
+        let app = BarracudaApp::new(
+            runtime,
+            Some(server),
+            None,
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+
+        let endpoint = app
+            .client
+            .endpoint
+            .as_ref()
+            .expect("the window holds a client of the endpoint of the product");
+        assert_eq!(endpoint.base, expected);
+        assert_eq!(app.client.problem, None);
+    }
+
+    #[test]
+    fn the_window_has_no_client_when_the_endpoint_of_the_product_is_not_running() {
+        let app = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            Some("cannot bind 127.0.0.1:8080: the address is in use".to_string()),
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        assert!(
+            app.client.endpoint.is_none(),
+            "there is no address to talk to when the product serves nothing"
+        );
+        assert_eq!(
+            app.client.problem.as_deref(),
+            Some("cannot bind 127.0.0.1:8080: the address is in use"),
+            "the reason the endpoint could not start is the reason of the panel"
+        );
+    }
+
+    #[test]
+    fn a_message_is_refused_when_the_endpoint_of_the_product_is_not_running() {
+        let mut app = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            None,
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        app.send_client("hello");
+        assert!(app.client.chat.turn.is_none(), "no turn is started");
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("the endpoint of the product is not running")
+        );
+        assert!(
+            app.client.chat.conversation.messages().is_empty(),
+            "a message that cannot be sent is not added to the conversation"
         );
     }
 }

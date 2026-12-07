@@ -1,15 +1,21 @@
-//! The client of a remote endpoint, over loopback.
+//! The client of the endpoint of the product, over loopback.
 //!
-//! The tests stand a tiny server of their own — `std` only, no crate — that
-//! answers with the canned bodies of the OpenAI API, and they talk to it with
-//! the client of the product. The server of the owner is never needed, and
-//! the network is never touched.
+//! Two kinds of test live here. Some stand a tiny server of their own — `std`
+//! only, no crate — that answers with the canned bodies of the OpenAI API, so
+//! the reading of a malformed answer is exercised without a model. The others
+//! start the endpoint of the product itself, with the tiny fixture on the CPU
+//! reference backend, and talk to it with the client the window uses: the
+//! panel is proved against the real endpoint and against nothing else.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::time::Duration;
 
 use barracuda::chat::{Message, Role};
-use barracuda::remote::{self, ChatRequest, Endpoint};
+use barracuda::endpoint_client::{self, ChatRequest, Endpoint};
+use barracuda::runtime::{BackendPolicy, Runtime};
+use barracuda::server::{Endpoint as ServerEndpoint, Server};
 
 /// A server that answers every request with the given answer.
 fn serve(answer: String) -> SocketAddr {
@@ -83,7 +89,7 @@ fn the_health_of_the_endpoint_is_read() {
         "application/json",
         r#"{"status":"ok","session_ready":true,"model":"m"}"#,
     ));
-    let health = remote::health(&endpoint_of(addr)).expect("the health is read");
+    let health = endpoint_client::health(&endpoint_of(addr)).expect("the health is read");
     assert_eq!(health.ready, Some(true));
     assert_eq!(health.model.as_deref(), Some("m"));
     assert_eq!(health.status.as_deref(), Some("ok"));
@@ -97,7 +103,7 @@ fn the_models_of_the_endpoint_are_read() {
         r#"{"object":"list","data":[{"id":"a","object":"model","owned_by":"someone"},
            {"id":"b","object":"model","owned_by":"someone"}]}"#,
     ));
-    let models = remote::models(&endpoint_of(addr)).expect("the models are read");
+    let models = endpoint_client::models(&endpoint_of(addr)).expect("the models are read");
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "a");
     assert_eq!(models[1].id, "b");
@@ -113,7 +119,7 @@ fn a_chat_completion_is_read_with_the_numbers_the_server_reports() {
            "finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,
            "total_tokens":6},"timings":{"prefill_ms":1.5,"decode_tokens_per_second":20.0}}"#,
     ));
-    let reply = remote::chat(&endpoint_of(addr), &request()).expect("the reply is read");
+    let reply = endpoint_client::chat(&endpoint_of(addr), &request()).expect("the reply is read");
     assert_eq!(reply.text, "hi there");
     assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
     let timings = reply.timings();
@@ -137,7 +143,7 @@ fn a_chat_completion_without_numbers_reports_none() {
            "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},
            "finish_reason":"stop"}]}"#,
     ));
-    let reply = remote::chat(&endpoint_of(addr), &request()).expect("the reply is read");
+    let reply = endpoint_client::chat(&endpoint_of(addr), &request()).expect("the reply is read");
     assert_eq!(reply.text, "hi");
     let timings = reply.timings();
     assert_eq!(timings.prompt_tokens, None);
@@ -158,7 +164,7 @@ fn a_streamed_chat_completion_arrives_token_by_token() {
          data: [DONE]\n\n",
     ));
     let mut tokens: Vec<String> = Vec::new();
-    let reply = remote::chat_stream(&endpoint_of(addr), &request(), |token| {
+    let reply = endpoint_client::chat_stream(&endpoint_of(addr), &request(), |token| {
         tokens.push(token.to_string())
     })
     .expect("the stream is read");
@@ -179,7 +185,7 @@ fn a_status_that_is_not_a_success_is_an_error_with_the_reason() {
         "application/json",
         r#"{"error":{"message":"no model is loaded","type":"server_error"}}"#,
     ));
-    let error = remote::chat(&endpoint_of(addr), &request()).expect_err("the call is refused");
+    let error = endpoint_client::chat(&endpoint_of(addr), &request()).expect_err("the call is refused");
     let text = error.to_string();
     assert!(text.contains("503"), "the status is in the message: {text}");
     assert!(
@@ -191,7 +197,7 @@ fn a_status_that_is_not_a_success_is_an_error_with_the_reason() {
 #[test]
 fn an_answer_that_is_not_json_is_an_error() {
     let addr = serve(answer("200 OK", "application/json", "not!"));
-    let error = remote::chat(&endpoint_of(addr), &request()).expect_err("the answer is refused");
+    let error = endpoint_client::chat(&endpoint_of(addr), &request()).expect_err("the answer is refused");
     assert!(
         error.to_string().contains("not JSON"),
         "the message says what is wrong: {error}"
@@ -205,7 +211,7 @@ fn a_chunk_of_a_stream_that_is_not_json_is_an_error() {
         "text/event-stream",
         "data: {not json\n\n",
     ));
-    let error = remote::chat_stream(&endpoint_of(addr), &request(), |_| {})
+    let error = endpoint_client::chat_stream(&endpoint_of(addr), &request(), |_| {})
         .expect_err("the stream is refused");
     assert!(
         error.to_string().contains("malformed"),
@@ -221,7 +227,7 @@ fn an_endpoint_that_is_not_there_is_an_error() {
     let port = listener.local_addr().expect("the test has an address").port();
     drop(listener);
     let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}")).expect("it parses");
-    let error = remote::health(&endpoint).expect_err("the endpoint is not there");
+    let error = endpoint_client::health(&endpoint).expect_err("the endpoint is not there");
     assert!(
         error.to_string().contains("could not be reached"),
         "the message says what happened: {error}"
@@ -230,8 +236,8 @@ fn an_endpoint_that_is_not_there_is_an_error() {
 
 #[test]
 fn the_client_reads_a_chunked_stream() {
-    // A server that answers with a chunked body, the way a llama-server
-    // answers a streamed completion.
+    // A server that answers with a chunked body, the way the endpoint of the
+    // product answers a streamed completion.
     let listener = TcpListener::bind("127.0.0.1:0").expect("the test server binds");
     let addr = listener.local_addr().expect("the test server has an address");
     std::thread::spawn(move || {
@@ -278,7 +284,7 @@ fn the_client_reads_a_chunked_stream() {
     });
 
     let mut tokens: Vec<String> = Vec::new();
-    let reply = remote::chat_stream(&endpoint_of(addr), &request(), |token| {
+    let reply = endpoint_client::chat_stream(&endpoint_of(addr), &request(), |token| {
         tokens.push(token.to_string())
     })
     .expect("the stream is read");
@@ -340,7 +346,7 @@ fn the_client_writes_the_request_the_server_expects() {
         seed: Some(7),
         stream: true,
     };
-    let _ = remote::chat(&endpoint_of(addr), &request);
+    let _ = endpoint_client::chat(&endpoint_of(addr), &request);
     let (head, body) = receiver.recv().expect("the server read the request");
     assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"), "{head}");
     assert!(head.contains("Content-Type: application/json"), "{head}");
@@ -355,4 +361,145 @@ fn the_client_writes_the_request_the_server_expects() {
     assert!(body.contains("\"temperature\":0.5"), "{body}");
     assert!(body.contains("\"top_p\":0.9"), "{body}");
     assert!(body.contains("\"seed\":7"), "{body}");
+}
+
+/// The tiny fixture with a byte-level tokenizer, on disk.
+fn tiny_model(dir: &std::path::Path) -> std::path::PathBuf {
+    let model = dir.join("tiny.gguf");
+    std::fs::write(&model, testutil::qwen3_fixture_seeded_with_tokenizer(7))
+        .expect("the fixture is written");
+    model
+}
+
+/// The endpoint of the product itself, with the tiny fixture loaded on the
+/// CPU reference backend, and the client address of it.
+///
+/// The client of the window talks to this and to nothing else, so these tests
+/// exercise the panel against the real endpoint of the product and never
+/// against a server of someone else.
+fn product_endpoint(dir: &std::path::Path) -> (Arc<Runtime>, Server, Endpoint) {
+    let model = tiny_model(dir);
+    let runtime = Arc::new(Runtime::with_policy(BackendPolicy::CpuReference));
+    let handle = runtime.load(&model.to_string_lossy());
+    let mut ready = false;
+    for _ in 0..600 {
+        if runtime
+            .report(handle.id())
+            .map(|report| report.ready)
+            .unwrap_or(false)
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "the session never became ready");
+
+    let server = Server::start_at(
+        Arc::clone(&runtime),
+        ServerEndpoint {
+            bind: "127.0.0.1".to_string(),
+            port: None,
+        },
+        dir.join("endpoint.txt"),
+    )
+    .expect("the endpoint of the product starts");
+    let endpoint =
+        Endpoint::parse(&server.client_base_url()).expect("the address of the endpoint parses");
+    (runtime, server, endpoint)
+}
+
+/// The request of a chat completion against the endpoint of the product.
+fn product_request(model: &str) -> ChatRequest {
+    ChatRequest {
+        model: Some(model.to_string()),
+        messages: vec![Message::new(Role::User, "hello")],
+        max_tokens: Some(8),
+        temperature: Some(0.0),
+        top_p: None,
+        seed: Some(7),
+        stream: false,
+    }
+}
+
+#[test]
+fn the_client_reads_the_health_and_the_models_of_the_endpoint_of_the_product() {
+    let dir = tempfile::tempdir().expect("the directory is there");
+    let (runtime, _server, endpoint) = product_endpoint(dir.path());
+
+    let health = endpoint_client::health(&endpoint).expect("the health is read");
+    assert_eq!(
+        health.ready,
+        Some(true),
+        "the endpoint serves the session that is ready"
+    );
+    assert_eq!(health.model.as_deref(), Some("tiny"));
+    assert_eq!(health.status.as_deref(), Some("ok"));
+
+    let models = endpoint_client::models(&endpoint).expect("the models are read");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "tiny");
+
+    runtime.shutdown();
+}
+
+#[test]
+fn the_client_reads_a_reply_of_the_endpoint_of_the_product() {
+    let dir = tempfile::tempdir().expect("the directory is there");
+    let (runtime, _server, endpoint) = product_endpoint(dir.path());
+
+    let reply = endpoint_client::chat(&endpoint, &product_request("tiny")).expect("the reply is read");
+    assert!(!reply.text.is_empty(), "the endpoint of the product answered");
+    // The fixture carries no end-of-text token, so a reply that used its whole
+    // budget was cut off by it. A reply that said "stop" here would be a cut
+    // reply called whole.
+    assert_eq!(reply.finish_reason.as_deref(), Some("length"));
+    let timings = reply.timings();
+    assert_eq!(timings.completion_tokens, Some(8));
+    assert!(timings.prompt_tokens.is_some());
+    assert!(
+        timings.decode_tokens_per_second.is_some(),
+        "the endpoint measured the decode"
+    );
+
+    runtime.shutdown();
+}
+
+#[test]
+fn the_client_reads_the_stream_of_the_endpoint_of_the_product() {
+    let dir = tempfile::tempdir().expect("the directory is there");
+    let (runtime, _server, endpoint) = product_endpoint(dir.path());
+
+    let mut tokens: Vec<String> = Vec::new();
+    let reply = endpoint_client::chat_stream(&endpoint, &product_request("tiny"), |token| {
+        tokens.push(token.to_string())
+    })
+    .expect("the stream is read");
+    assert!(!tokens.is_empty(), "the reply arrived token by token");
+    assert_eq!(
+        reply.text,
+        tokens.concat(),
+        "the reply is the tokens that arrived"
+    );
+    assert_eq!(reply.finish_reason.as_deref(), Some("length"));
+    assert_eq!(reply.timings().completion_tokens, Some(8));
+
+    runtime.shutdown();
+}
+
+#[test]
+fn the_client_reports_what_the_endpoint_of_the_product_refuses() {
+    let dir = tempfile::tempdir().expect("the directory is there");
+    let (runtime, _server, endpoint) = product_endpoint(dir.path());
+
+    let error = endpoint_client::chat(&endpoint, &product_request("not-loaded"))
+        .expect_err("the endpoint refuses a model it does not serve");
+    let text = error.to_string();
+    assert!(text.contains("404"), "the status is in the message: {text}");
+    assert!(
+        text.contains("is not loaded"),
+        "the reason of the endpoint is in the message: {text}"
+    );
+
+    runtime.shutdown();
 }

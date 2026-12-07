@@ -166,13 +166,37 @@ changed them:
   a key length of 256, a vocabulary of 248 320, `256 experts, 8 used per
   token` and `IQ4_XS, 59.8% of the weights`.
 
+## What was checked after the acceptance run
+
+The client of the endpoint was pointed at the endpoint of the product itself,
+because the product runs everything and no llama-server is used. On this
+machine, with the same model:
+
+- **The panel holds no address of its own.** The Endpoint client tab showed
+  `http://127.0.0.1:59156/v1`, the address the endpoint of the product bound
+  and the same one the top bar shows.
+- **Connect read the endpoint.** The state became `ok` with the model
+  `Qwen3-0.6B-IQ4_XS`, and the model list held the same name: both came from
+  `/health` and `/v1/models` of the product.
+- **A message was answered through the endpoint.** `Name three colours.` was
+  streamed back token by token and answered `Three common colors are:
+  1. **Red** 2. **Blue** 3. **Green**`.
+- **The call is in the trace of the session.** 12 prompt tokens, 138 decode
+  tokens, prefill 1430.5 ms at 8.39 tok/s, decode 13457.2 ms at 10.25 tok/s,
+  total 14887.7 ms, ended because the model ended the reply. The conversation
+  showed no cut-short warning, which is what that reason means.
+
+The workspace suite after this work: **380 passed, 0 failed, 28 ignored,
+exit 0**.
+
 ## What was not verified
 
 - **The division line.** It is still a placeholder, so `legal-check` exits 6
   and a release may not be packaged. No substitute was invented.
-- **The remote-endpoint client.** The owner's llama-server is not running, so
-  the panel that talks to a remote OpenAI-compatible endpoint was not
-  exercised in this run.
+- **The numbers of a reply in a conversation.** Neither conversation panel
+  paints the numbers of a reply: they are the facts of the trace the call
+  belongs to, in the tab of that trace. A reply that was cut short says so in
+  the conversation; a whole one has no line under it.
 - **The 28 ignored tests**, apart from the one named above: the CUDA forward
   tests, the measured-path end-to-end test and the rest were not run.
 - **The llama.cpp cross-check** was never run; no token of this product has

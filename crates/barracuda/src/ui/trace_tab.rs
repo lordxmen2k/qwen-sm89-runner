@@ -30,8 +30,8 @@ pub enum Action {
     ClearChat,
     /// Follow the newest line of the log again.
     Follow,
-    /// Ask the remote endpoint about itself.
-    RemoteConnect,
+    /// Ask the endpoint of the product about itself.
+    ClientConnect,
 }
 
 /// The width of the column of the sequence numbers.
@@ -404,8 +404,9 @@ fn field_width(ui: &Ui, button: &str) -> f32 {
 /// Paints the conversation of a session.
 ///
 /// The messages are a conversation: the user and the model are told apart,
-/// the reply that is being produced grows as its tokens arrive, and the
-/// numbers of the reply are in a muted line under it.
+/// the reply that is being produced grows as its tokens arrive, and a reply
+/// that was cut short says so under it. The numbers of a reply are not painted
+/// here: they are the facts of the trace the call belongs to.
 pub fn paint_chat(
     ui: &mut Ui,
     palette: &theme::Palette,

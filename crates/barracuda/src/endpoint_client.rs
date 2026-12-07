@@ -1,16 +1,22 @@
-//! The client of a remote OpenAI-compatible endpoint.
+//! The client of the OpenAI-compatible endpoint the product itself serves.
 //!
-//! The owner runs a model server of their own. The product can talk to it
-//! with the same chat panel it uses for its own model, and the reply of the
-//! remote server is read exactly as it is sent: the tokens as they arrive,
-//! and the numbers the server reports — and only those.
+//! The product runs everything: it loads the model, it serves the endpoint and
+//! it answers the calls. This module is the window talking to that endpoint
+//! over HTTP, the way any other client would, so the endpoint is exercised from
+//! inside the product and the numbers the window shows are the numbers the
+//! endpoint reported — and only those.
+//!
+//! The address is never one of this module's own: it is the address the
+//! endpoint of the product really bound, and the window hands it over. There is
+//! no built-in address and no environment variable here, because there is no
+//! server but the one of the product.
 //!
 //! The client speaks HTTP/1.1 over a plain socket. There is no TLS here: the
-//! endpoint of the owner runs on the loopback address, and a scheme the
+//! endpoint of the product runs on the loopback address, and a scheme the
 //! client cannot speak is refused with a clear message rather than silently
 //! downgraded.
 //!
-//! A number the server does not report is `None`. It is never a guess and
+//! A number the endpoint does not report is `None`. It is never a guess and
 //! never a zero pretending to be a measurement.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,15 +27,9 @@ use thiserror::Error;
 
 use crate::chat::{Message, Timings};
 
-/// The base URL of the endpoint, when nothing says otherwise.
-pub const DEFAULT_BASE: &str = "http://127.0.0.1:8080/v1";
-
-/// The environment variable that names the endpoint.
-pub const ENDPOINT_VARIABLE: &str = "BARRACUDA_ENDPOINT";
-
-/// Why a request to the remote endpoint failed.
+/// Why a request to the endpoint failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum RemoteError {
+pub enum ClientError {
     /// The endpoint could not be reached.
     #[error("the endpoint {url} could not be reached: {reason}")]
     Connect { url: String, reason: String },
@@ -55,7 +55,7 @@ pub enum RemoteError {
     Configuration(String),
 }
 
-/// The address of a remote endpoint.
+/// The address of an endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     /// The base URL, as it was written.
@@ -64,55 +64,26 @@ pub struct Endpoint {
     pub host: String,
     /// The port to connect to.
     pub port: u16,
-    /// The path the OpenAI API of the server lives under, such as `/v1`.
+    /// The path the OpenAI API of the endpoint lives under, such as `/v1`.
     pub prefix: String,
 }
 
-impl Default for Endpoint {
-    /// The built-in endpoint.
-    ///
-    /// This is the endpoint of the owner, and it never reads the environment:
-    /// a variable that cannot be used is an error the caller must report, not
-    /// a reason to talk to an address the operator did not name. Use
-    /// [`Endpoint::from_env`] to honour `BARRACUDA_ENDPOINT`.
-    fn default() -> Endpoint {
-        Endpoint {
-            base: DEFAULT_BASE.to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 8080,
-            prefix: "/v1".to_string(),
-        }
-    }
-}
-
 impl Endpoint {
-    /// The endpoint the environment names, or the built-in one.
-    ///
-    /// A variable that is set and cannot be used is an error. Falling back to
-    /// the built-in address would show an endpoint in the window that the
-    /// operator never asked for.
-    pub fn from_env() -> Result<Endpoint, RemoteError> {
-        match std::env::var(ENDPOINT_VARIABLE) {
-            Ok(value) if !value.trim().is_empty() => Endpoint::parse(value.trim()),
-            _ => Endpoint::parse(DEFAULT_BASE),
-        }
-    }
-
     /// The address of a base URL.
     ///
     /// Only `http` is spoken. A scheme the client cannot speak is refused.
-    pub fn parse(base: &str) -> Result<Endpoint, RemoteError> {
+    pub fn parse(base: &str) -> Result<Endpoint, ClientError> {
         let base = base.trim();
         let rest = match base.strip_prefix("http://") {
             Some(rest) => rest,
             None => {
                 if let Some(rest) = base.strip_prefix("https://") {
                     let _ = rest;
-                    return Err(RemoteError::Configuration(format!(
+                    return Err(ClientError::Configuration(format!(
                         "the endpoint {base:?} needs TLS, which the client of the product does not speak"
                     )));
                 }
-                return Err(RemoteError::Configuration(format!(
+                return Err(ClientError::Configuration(format!(
                     "the endpoint {base:?} has no scheme: it must start with http://"
                 )));
             }
@@ -124,14 +95,21 @@ impl Endpoint {
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
                 let port = port.parse::<u16>().map_err(|_| {
-                    RemoteError::Configuration(format!("the port {port:?} of {base:?} is not a port"))
+                    ClientError::Configuration(format!("the port {port:?} of {base:?} is not a port"))
                 })?;
                 (host.to_string(), port)
             }
             _ => (authority.to_string(), 80),
         };
+        // An IPv6 address is written in brackets in a URL, and a socket takes
+        // none: the host that is kept is the one a socket can connect to.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .map(String::from)
+            .unwrap_or(host);
         if host.is_empty() {
-            return Err(RemoteError::Configuration(format!(
+            return Err(ClientError::Configuration(format!(
                 "the endpoint {base:?} names no host"
             )));
         }
@@ -151,6 +129,10 @@ impl Endpoint {
 
     /// The origin of the endpoint.
     pub fn origin(&self) -> String {
+        if self.host.contains(':') {
+            // An IPv6 address is written in brackets in a URL.
+            return format!("http://[{}]:{}", self.host, self.port);
+        }
         format!("http://{}:{}", self.host, self.port)
     }
 
@@ -324,7 +306,7 @@ impl ChatRequest {
 }
 
 /// Asks the endpoint whether it is alive.
-pub fn health(endpoint: &Endpoint) -> Result<Health, RemoteError> {
+pub fn health(endpoint: &Endpoint) -> Result<Health, ClientError> {
     let url = endpoint.health_url();
     let (status, body) = send(endpoint, "GET", "/health", None)?;
     if !(200..300).contains(&status) {
@@ -345,7 +327,7 @@ pub fn health(endpoint: &Endpoint) -> Result<Health, RemoteError> {
 }
 
 /// Asks the endpoint which models it serves.
-pub fn models(endpoint: &Endpoint) -> Result<Vec<Model>, RemoteError> {
+pub fn models(endpoint: &Endpoint) -> Result<Vec<Model>, ClientError> {
     let url = endpoint.models_url();
     let (status, body) = send(endpoint, "GET", &format!("{}/models", endpoint.prefix), None)?;
     if !(200..300).contains(&status) {
@@ -353,7 +335,7 @@ pub fn models(endpoint: &Endpoint) -> Result<Vec<Model>, RemoteError> {
     }
     let value = parse_json(&url, &body)?;
     let Some(items) = value.get("data").and_then(|data| data.as_array()) else {
-        return Err(RemoteError::Malformed {
+        return Err(ClientError::Malformed {
             url,
             reason: "the answer holds no list of models".to_string(),
         });
@@ -371,7 +353,7 @@ pub fn models(endpoint: &Endpoint) -> Result<Vec<Model>, RemoteError> {
 }
 
 /// Asks the endpoint for a chat completion, and waits for the whole reply.
-pub fn chat(endpoint: &Endpoint, request: &ChatRequest) -> Result<Reply, RemoteError> {
+pub fn chat(endpoint: &Endpoint, request: &ChatRequest) -> Result<Reply, ClientError> {
     let url = endpoint.chat_url();
     let body = request.to_json();
     let (status, answer) = send(
@@ -399,7 +381,7 @@ pub fn chat_stream(
     endpoint: &Endpoint,
     request: &ChatRequest,
     mut on_token: impl FnMut(&str),
-) -> Result<Reply, RemoteError> {
+) -> Result<Reply, ClientError> {
     let url = endpoint.chat_url();
     let mut request = request.clone();
     request.stream = true;
@@ -444,7 +426,7 @@ pub fn chat_stream(
         let value = match qwen_sm89_runner::json::parse(payload) {
             Ok(value) => value,
             Err(e) => {
-                return Err(RemoteError::Stream {
+                return Err(ClientError::Stream {
                     url: url.clone(),
                     reason: format!("a chunk of the stream is not JSON: {e}"),
                 })
@@ -511,17 +493,17 @@ fn chunk_of(value: &JsonValue) -> Option<Chunk> {
 }
 
 /// The reply of a value of the OpenAI API.
-fn reply_of(url: &str, value: &JsonValue, _object: &str) -> Result<Reply, RemoteError> {
+fn reply_of(url: &str, value: &JsonValue, _object: &str) -> Result<Reply, ClientError> {
     let choices = value
         .get("choices")
         .and_then(|choices| choices.as_array())
-        .ok_or_else(|| RemoteError::Malformed {
+        .ok_or_else(|| ClientError::Malformed {
             url: url.to_string(),
             reason: "the answer holds no choices".to_string(),
         })?;
     let choice = choices
         .first()
-        .ok_or_else(|| RemoteError::Malformed {
+        .ok_or_else(|| ClientError::Malformed {
             url: url.to_string(),
             reason: "the answer holds an empty list of choices".to_string(),
         })?;
@@ -606,7 +588,7 @@ fn send(
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(u16, Vec<u8>), RemoteError> {
+) -> Result<(u16, Vec<u8>), ClientError> {
     let mut stream = connect(endpoint, path)?;
     let (header, reader) = send_request(&mut stream, endpoint, method, path, body)?;
     let body = read_body(reader, &header)?;
@@ -614,10 +596,10 @@ fn send(
 }
 
 /// Opens a connection to the endpoint.
-fn connect(endpoint: &Endpoint, path: &str) -> Result<TcpStream, RemoteError> {
+fn connect(endpoint: &Endpoint, path: &str) -> Result<TcpStream, ClientError> {
     let url = endpoint.url_of(path);
     TcpStream::connect((endpoint.host.as_str(), endpoint.port)).map_err(|e| {
-        RemoteError::Connect {
+        ClientError::Connect {
             url,
             reason: e.to_string(),
         }
@@ -635,7 +617,7 @@ fn send_request(
     method: &str,
     path: &str,
     body: Option<&str>,
-) -> Result<(Header, BufReader<TcpStream>), RemoteError> {
+) -> Result<(Header, BufReader<TcpStream>), ClientError> {
     let url = endpoint.url_of(path);
     let mut request = format!("{method} {path} HTTP/1.1\r\n");
     request.push_str(&format!("Host: {}:{}\r\n", endpoint.host, endpoint.port));
@@ -652,7 +634,7 @@ fn send_request(
     stream
         .write_all(request.as_bytes())
         .and_then(|_| stream.flush())
-        .map_err(|e| RemoteError::Connect {
+        .map_err(|e| ClientError::Connect {
             url: url.clone(),
             reason: e.to_string(),
         })?;
@@ -660,18 +642,18 @@ fn send_request(
     let mut reader = BufReader::new(
         stream
             .try_clone()
-            .map_err(|e| RemoteError::Connect {
+            .map_err(|e| ClientError::Connect {
                 url: url.clone(),
                 reason: e.to_string(),
             })?,
     );
     let mut line = String::new();
-    let read = reader.read_line(&mut line).map_err(|e| RemoteError::Connect {
+    let read = reader.read_line(&mut line).map_err(|e| ClientError::Connect {
         url: url.clone(),
         reason: e.to_string(),
     })?;
     if read == 0 {
-        return Err(RemoteError::Connect {
+        return Err(ClientError::Connect {
             url,
             reason: "the endpoint closed the connection without an answer".to_string(),
         });
@@ -681,7 +663,7 @@ fn send_request(
     let status = parts
         .next()
         .and_then(|status| status.parse::<u16>().ok())
-        .ok_or_else(|| RemoteError::Malformed {
+        .ok_or_else(|| ClientError::Malformed {
             url: url.clone(),
             reason: format!("the status line {line:?} is not one the client reads"),
         })?;
@@ -693,7 +675,7 @@ fn send_request(
     };
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(|e| RemoteError::Malformed {
+        let read = reader.read_line(&mut line).map_err(|e| ClientError::Malformed {
             url: url.clone(),
             reason: e.to_string(),
         })?;
@@ -721,7 +703,7 @@ fn send_request(
 }
 
 /// Reads the whole body of an answer.
-fn read_body(reader: BufReader<TcpStream>, header: &Header) -> Result<Vec<u8>, RemoteError> {
+fn read_body(reader: BufReader<TcpStream>, header: &Header) -> Result<Vec<u8>, ClientError> {
     let mut body = Body::new(reader, header);
     let mut out = Vec::new();
     let mut line = Vec::new();
@@ -776,7 +758,7 @@ impl Body {
 
     /// Reads the next bytes of the body into `out`, and says how many it
     /// read.
-    fn read_more(&mut self, out: &mut Vec<u8>) -> Result<usize, RemoteError> {
+    fn read_more(&mut self, out: &mut Vec<u8>) -> Result<usize, ClientError> {
         match self.kind {
             BodyKind::Length(0) => Ok(0),
             BodyKind::Length(remaining) => {
@@ -797,7 +779,7 @@ impl Body {
                 if self.chunk_left == 0 {
                     let mut line = String::new();
                     let read = self.reader.read_line(&mut line).map_err(|e| {
-                        RemoteError::Stream {
+                        ClientError::Stream {
                             url: String::new(),
                             reason: e.to_string(),
                         }
@@ -813,7 +795,7 @@ impl Body {
                         .trim()
                         .to_string();
                     let size = usize::from_str_radix(&size, 16).map_err(|_| {
-                        RemoteError::Stream {
+                        ClientError::Stream {
                             url: String::new(),
                             reason: format!("the chunk size {size:?} is not a number"),
                         }
@@ -823,7 +805,7 @@ impl Body {
                         loop {
                             let mut trailer = String::new();
                             let read = self.reader.read_line(&mut trailer).map_err(|e| {
-                                RemoteError::Stream {
+                                ClientError::Stream {
                                     url: String::new(),
                                     reason: e.to_string(),
                                 }
@@ -845,13 +827,13 @@ impl Body {
                     // is not part of the body.
                     let mut ending = String::new();
                     let read = self.reader.read_line(&mut ending).map_err(|e| {
-                        RemoteError::Stream {
+                        ClientError::Stream {
                             url: String::new(),
                             reason: e.to_string(),
                         }
                     })?;
                     if read > 0 && !ending.trim().is_empty() {
-                        return Err(RemoteError::Stream {
+                        return Err(ClientError::Stream {
                             url: String::new(),
                             reason: format!("the chunk ends with {ending:?}"),
                         });
@@ -863,10 +845,10 @@ impl Body {
     }
 
     /// Reads into a buffer, and says how much it read.
-    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, RemoteError> {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, ClientError> {
         self.reader
             .read(buffer)
-            .map_err(|e| RemoteError::Stream {
+            .map_err(|e| ClientError::Stream {
                 url: String::new(),
                 reason: e.to_string(),
             })
@@ -876,7 +858,7 @@ impl Body {
     ///
     /// The line is written into `line`, and the answer says whether there
     /// was one.
-    fn read_line(&mut self, line: &mut String) -> Result<bool, RemoteError> {
+    fn read_line(&mut self, line: &mut String) -> Result<bool, ClientError> {
         loop {
             // The line is taken out of the buffer first: the buffer may hold
             // the end of the body and more than one line at the same time.
@@ -909,7 +891,7 @@ impl Body {
 }
 
 /// The error of an answer that is not a success.
-fn status_error(url: &str, status: u16, body: &str) -> RemoteError {
+fn status_error(url: &str, status: u16, body: &str) -> ClientError {
     let text = body.trim();
     let reason = match qwen_sm89_runner::json::parse(text) {
         Ok(value) => value
@@ -925,7 +907,7 @@ fn status_error(url: &str, status: u16, body: &str) -> RemoteError {
     } else {
         reason
     };
-    RemoteError::Status {
+    ClientError::Status {
         url: url.to_string(),
         status,
         reason,
@@ -933,9 +915,9 @@ fn status_error(url: &str, status: u16, body: &str) -> RemoteError {
 }
 
 /// The body of an answer, as a JSON value.
-fn parse_json(url: &str, body: &[u8]) -> Result<JsonValue, RemoteError> {
+fn parse_json(url: &str, body: &[u8]) -> Result<JsonValue, ClientError> {
     let text = String::from_utf8_lossy(body);
-    qwen_sm89_runner::json::parse(text.trim()).map_err(|e| RemoteError::Malformed {
+    qwen_sm89_runner::json::parse(text.trim()).map_err(|e| ClientError::Malformed {
         url: url.to_string(),
         reason: format!("the answer is not JSON: {e}"),
     })
@@ -946,16 +928,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_of_the_type_is_the_built_in_endpoint() {
-        assert_eq!(
-            Endpoint::default(),
-            Endpoint::parse(DEFAULT_BASE).expect("the default parses")
-        );
-    }
-
-    #[test]
-    fn the_default_endpoint_is_the_one_the_owner_runs() {
-        let endpoint = Endpoint::parse(DEFAULT_BASE).expect("the default parses");
+    fn the_urls_of_the_endpoint_of_the_product_are_the_ones_it_serves() {
+        // The address is the one the endpoint of the product bound; the client
+        // only reads it. The paths are the paths that endpoint serves.
+        let endpoint = Endpoint::parse("http://127.0.0.1:8080/v1").expect("it parses");
         assert_eq!(endpoint.host, "127.0.0.1");
         assert_eq!(endpoint.port, 8080);
         assert_eq!(endpoint.prefix, "/v1");
@@ -984,14 +960,42 @@ mod tests {
     #[test]
     fn an_endpoint_that_needs_tls_is_refused() {
         let error = Endpoint::parse("https://127.0.0.1:8080/v1").unwrap_err();
-        assert!(matches!(error, RemoteError::Configuration(_)));
+        assert!(matches!(error, ClientError::Configuration(_)));
         assert!(error.to_string().contains("TLS"));
     }
 
     #[test]
     fn an_endpoint_without_a_scheme_is_refused() {
         let error = Endpoint::parse("127.0.0.1:8080").unwrap_err();
-        assert!(matches!(error, RemoteError::Configuration(_)));
+        assert!(matches!(error, ClientError::Configuration(_)));
+    }
+
+    #[test]
+    fn an_ipv6_endpoint_is_read_without_its_brackets() {
+        // The host is what a socket connects to, and a socket takes no
+        // brackets: an endpoint whose host kept them could never be reached.
+        let endpoint = Endpoint::parse("http://[::1]:8080/v1").expect("it parses");
+        assert_eq!(endpoint.host, "::1");
+        assert_eq!(endpoint.port, 8080);
+        assert_eq!(endpoint.prefix, "/v1");
+    }
+
+    #[test]
+    fn the_urls_of_an_ipv6_endpoint_are_written_in_brackets() {
+        let endpoint = Endpoint::parse("http://[::1]:8080/v1").expect("it parses");
+        assert_eq!(endpoint.origin(), "http://[::1]:8080");
+        assert_eq!(endpoint.health_url(), "http://[::1]:8080/health");
+        assert_eq!(
+            endpoint.chat_url(),
+            "http://[::1]:8080/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_endpoint_without_a_port_is_read() {
+        let endpoint = Endpoint::parse("http://[::1]/v1").expect("it parses");
+        assert_eq!(endpoint.host, "::1");
+        assert_eq!(endpoint.port, 80);
     }
 
     #[test]

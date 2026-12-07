@@ -10,10 +10,10 @@
 pub mod branding;
 pub mod chat;
 pub mod download;
+pub mod endpoint_client;
 pub mod error;
 pub mod hardware;
 pub mod persist;
-pub mod remote;
 pub mod runtime;
 pub mod server;
 pub mod tuning;

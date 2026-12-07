@@ -54,7 +54,7 @@
 - src/error.rs — `BarracudaError`
 - src/runtime.rs — sessions, worker threads, the command queue, the trace wiring, the report of a session
 - src/chat.rs — the conversation of a session and the one path from messages to prompt
-- src/remote.rs — the client of a remote OpenAI-compatible endpoint
+- src/endpoint_client.rs — the client of the OpenAI-compatible endpoint the product itself serves
 - src/server/mod.rs, src/server/http.rs, src/server/openai.rs — the endpoint of the product
 - src/hardware.rs — the probe
 - src/tuning.rs — the candidate list, the calibration and the selection
@@ -67,7 +67,7 @@
 - src/ui/view_model.rs — the egui-free projection of a trace
 - src/ui/about.rs — the About panel
 - src/ui/theme.rs — the palette and the text styles
-- tests/probe.rs, tests/tuning.rs, tests/download.rs, tests/legal_lines.rs, tests/end_to_end.rs, tests/server.rs, tests/remote.rs, tests/view_model.rs
+- tests/probe.rs, tests/tuning.rs, tests/download.rs, tests/legal_lines.rs, tests/end_to_end.rs, tests/server.rs, tests/endpoint_client.rs, tests/view_model.rs
 
 **crates/testutil** — one addition
 
@@ -2490,6 +2490,10 @@ wording in the places listed here; the code is the authority.
 | 16 | The plan's Step 5 says to compare the measured rate with the recorded figures and that a different number is not a failure. | The acceptance note records what was measured here — 10.37 tok/s decode and 8.38 tok/s prefill on a 64-token call, with a calibration of 10.40 tok/s — beside the 10.48/9.97 and 10.44/9.90 of the earlier sessions, and says why they differ. No number was adjusted. |
 | 16 | The version line of the release binary reads `commit e9f0963-dirty` although no tracked file was modified. | The build script asks `git status --porcelain`, and the untracked `qwen-sm89-runner-handoff.md` makes that command print a line. The script is right not to claim a clean tree; the note records the cause so the `-dirty` is not read as a modified source file. |
 | 16 | The plan asks for the test count to be recorded when it differs from the count before the task. | Before the acceptance run: 366 passed, 28 ignored. After it: 366 passed, 28 ignored, 0 failed. The acceptance run added no code. |
+| 17 | The client of Task 15 was built for a server of the owner — a llama-server at `http://127.0.0.1:8080/v1`, named by `BARRACUDA_ENDPOINT` — and the owner said the product runs everything itself: no llama-server is used, and the product is the one that serves. The tab contradicted the product, and the acceptance note had to list the panel as unverified because the server it talked to was never there. | The module is `crates/barracuda/src/endpoint_client.rs` and its error is `ClientError`. It has no built-in address, no `Default` and no environment variable: the window hands it `Server::client_base_url()` — the address the endpoint of the product really bound — and holds no address at all when that endpoint could not start, saying why. The tab is "Endpoint client" and its text says what it asks. A message that cannot be sent never joins the conversation, so sending it again sends it once. |
+| 17 | `Endpoint::parse` kept the brackets of an IPv6 authority, so the host it handed to a socket was `[::1]` and no IPv6 endpoint could ever be reached; and the address of an endpoint bound to every address (`0.0.0.0`, `::`) is not an address a client can connect to. | The brackets are stripped from the host and written back in the URLs, and `Server::client_base_url` replaces an unspecified address with the loopback address of the same family. Both were written as tests first and watched fail: the host came back as `"[::1]"`. |
+| 17 | `paint_chat` claimed in its doc comment that the numbers of a reply are painted in a muted line under it, which the painter never did: it paints the text, the error of a turn and the warning of a reply that was cut short. | The comment says what the painter does, and where the numbers are: the facts of the trace the call belongs to. The acceptance note records the gap. |
+| 17 | The plan asks for the test count to be recorded when it differs from the count before the task. | Before this work: 366 passed, 28 ignored. After it: 380 passed, 28 ignored, 0 failed. The fourteen new tests are the five of the address a client uses, the two that replaced the two of the built-in endpoint, the three of the client of the window (its address, its absence, the refusal of a message) and the four that drive the endpoint of the product itself: its health and its models, a reply, a stream and a refusal. |
 
 ## Notes
 
