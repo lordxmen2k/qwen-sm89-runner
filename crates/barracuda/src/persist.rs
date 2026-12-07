@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qwen_sm89_runner::json::{self, JsonValue};
 use thiserror::Error;
-use trace::{Event, EventKind, Level, SourceKind, TuneCandidate};
+use trace::{CallTimings, Event, EventKind, Level, SourceKind, TuneCandidate};
 
 /// The settings of the product.
 #[derive(Debug, Clone, PartialEq)]
@@ -284,6 +284,16 @@ impl Settings {
     }
 }
 
+/// The model the product starts with: the one the settings name, or the
+/// built-in default.
+pub fn startup_model(settings: &Settings) -> String {
+    settings
+        .last_models
+        .last()
+        .cloned()
+        .unwrap_or_else(|| qwen_sm89_runner::model_ref::DEFAULT_MODEL.to_string())
+}
+
 /// The path of the settings file: `%APPDATA%\Barracuda\settings.json`.
 pub fn default_settings_path() -> PathBuf {
     base_directory("APPDATA")
@@ -296,6 +306,43 @@ pub fn default_traces_dir() -> PathBuf {
     base_directory("LOCALAPPDATA")
         .join("Barracuda")
         .join("traces")
+}
+
+/// The file the base URL of the endpoint is written to:
+/// `%LOCALAPPDATA%\Barracuda\endpoint.txt`.
+///
+/// The file holds the URL the endpoint really bound, so a script finds the
+/// port of the endpoint without reading the window.
+pub fn default_endpoint_file() -> PathBuf {
+    base_directory("LOCALAPPDATA")
+        .join("Barracuda")
+        .join("endpoint.txt")
+}
+
+/// Writes the base URL of the endpoint to a file.
+///
+/// The file is written whole: a reader sees the URL or nothing.
+pub fn write_endpoint_file(path: &Path, base_url: &str) -> Result<(), PersistError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| PersistError::new(format!("{}: {e}", parent.display())))?;
+        }
+    }
+    std::fs::write(path, format!("{base_url}\n").as_bytes())
+        .map_err(|e| PersistError::new(format!("{}: {e}", path.display())))
+}
+
+/// Reads the base URL of the endpoint from a file.
+///
+/// A file that is not there, or that is empty, holds no URL.
+pub fn read_endpoint_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text)
 }
 
 /// A directory of the environment, or the working directory when the
@@ -459,7 +506,19 @@ fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
             call_id: required_number(value, "call_id")? as u64,
             tokens: required_number(value, "tokens")? as u32,
             elapsed_ms: required_number(value, "elapsed_ms")? as u64,
-            tokens_per_second: required_number(value, "tokens_per_second")?,
+            tokens_per_second: optional_number(value, "tokens_per_second")?,
+        },
+        "call_timed" => EventKind::CallTimed {
+            call_id: required_number(value, "call_id")? as u64,
+            timings: CallTimings {
+                prompt_tokens: required_number(value, "prompt_tokens")? as u32,
+                prefill_ms: required_number(value, "prefill_ms")?,
+                prefill_tokens_per_second: optional_number(value, "prefill_tokens_per_second")?,
+                decode_tokens: required_number(value, "decode_tokens")? as u32,
+                decode_ms: required_number(value, "decode_ms")?,
+                decode_tokens_per_second: optional_number(value, "decode_tokens_per_second")?,
+                total_ms: required_number(value, "total_ms")?,
+            },
         },
         "call_failed" => EventKind::CallFailed {
             call_id: required_number(value, "call_id")? as u64,

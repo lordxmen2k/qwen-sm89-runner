@@ -4,6 +4,7 @@
 //! reference resolver and the digest checker instead of carrying a second copy
 //! of them. The binary in `src/main.rs` uses this same library.
 
+pub mod chat;
 pub mod hf;
 pub mod json;
 pub mod model_ref;

@@ -22,19 +22,19 @@ fn the_tokens_of_a_call_are_joined_in_order() {
         ev(1, EventKind::CallStarted { call_id: 3, prompt: "hi".into(), params: "greedy".into() }),
         ev(2, EventKind::Token { call_id: 3, index: 0, token_id: 1, text: "a".into() }),
         ev(3, EventKind::Token { call_id: 3, index: 1, token_id: 2, text: "b".into() }),
-        ev(4, EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: 20.0 }),
+        ev(4, EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: Some(20.0) }),
     ]);
     assert_eq!(d.calls.len(), 1);
     assert_eq!(d.calls[0].output, "ab");
     assert_eq!(d.calls[0].tokens, 2);
-    assert_eq!(d.calls[0].tokens_per_second, 20.0);
+    assert_eq!(d.calls[0].tokens_per_second, Some(20.0));
 }
 
 #[test]
 fn the_summary_counts_the_calls_and_the_dropped_events() {
     let s = summarise(trace::TraceId(1), &[
         ev(1, EventKind::CallStarted { call_id: 1, prompt: "a".into(), params: "greedy".into() }),
-        ev(2, EventKind::CallFinished { call_id: 1, tokens: 1, elapsed_ms: 10, tokens_per_second: 100.0 }),
+        ev(2, EventKind::CallFinished { call_id: 1, tokens: 1, elapsed_ms: 10, tokens_per_second: Some(100.0) }),
     ], 0);
     assert_eq!(s.calls, 1);
     assert_eq!(s.events, 2);
@@ -175,8 +175,8 @@ fn the_calls_are_in_the_order_they_started() {
     let d = detail(&[
         ev(1, EventKind::CallStarted { call_id: 7, prompt: "b".into(), params: "greedy".into() }),
         ev(2, EventKind::CallStarted { call_id: 2, prompt: "a".into(), params: "greedy".into() }),
-        ev(3, EventKind::CallFinished { call_id: 7, tokens: 1, elapsed_ms: 1, tokens_per_second: 1.0 }),
-        ev(4, EventKind::CallFinished { call_id: 2, tokens: 1, elapsed_ms: 1, tokens_per_second: 1.0 }),
+        ev(3, EventKind::CallFinished { call_id: 7, tokens: 1, elapsed_ms: 1, tokens_per_second: Some(1.0) }),
+        ev(4, EventKind::CallFinished { call_id: 2, tokens: 1, elapsed_ms: 1, tokens_per_second: Some(1.0) }),
     ]);
     assert_eq!(d.calls.len(), 2);
     assert_eq!(d.calls[0].call_id, 7);
@@ -191,9 +191,28 @@ fn a_call_that_did_not_finish_claims_no_rate() {
     ]);
     assert_eq!(d.calls.len(), 1);
     assert!(!d.calls[0].finished);
-    assert_eq!(d.calls[0].tokens_per_second, 0.0);
+    assert_eq!(d.calls[0].tokens_per_second, None);
     assert_eq!(d.calls[0].error.as_deref(), Some("out of memory"));
     assert_eq!(d.errors, vec!["out of memory".to_string()]);
+}
+
+#[test]
+fn a_call_that_was_not_measured_claims_no_rate() {
+    let d = detail(&[
+        ev(1, EventKind::CallStarted { call_id: 1, prompt: "hi".into(), params: "greedy".into() }),
+        ev(2, EventKind::CallFinished {
+            call_id: 1,
+            tokens: 0,
+            elapsed_ms: 0,
+            tokens_per_second: None,
+        }),
+    ]);
+    assert_eq!(d.calls.len(), 1);
+    assert!(d.calls[0].finished);
+    assert_eq!(
+        d.calls[0].tokens_per_second, None,
+        "a call that produced no token has no rate: never a zero"
+    );
 }
 
 #[test]
@@ -263,4 +282,115 @@ fn a_candidate_that_was_not_measured_has_no_rate() {
     });
     assert!(text.contains("not measured"), "{text}");
     assert!(!text.contains("tok/s"), "no rate was measured: {text}");
+}
+
+/// An event at a moment of its own.
+fn at(seq: u64, kind: EventKind, seconds: u64) -> Event {
+    Event {
+        seq,
+        at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+        level: Level::Info,
+        kind,
+    }
+}
+
+/// A moment, `seconds` after the epoch.
+fn moment(seconds: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+}
+
+#[test]
+fn the_elapsed_time_of_a_running_trace_grows_with_the_moment() {
+    // The trace is still resolving: it has not reached a terminal state.
+    let events = vec![at(
+        1,
+        EventKind::ResolveStarted {
+            model_ref: "x".into(),
+        },
+        0,
+    )];
+    let first = elapsed(&events, moment(5)).expect("the elapsed time is there");
+    let later = elapsed(&events, moment(9)).expect("the elapsed time is there");
+    assert_eq!(first, "5.000 s");
+    assert_eq!(later, "9.000 s");
+}
+
+#[test]
+fn the_elapsed_time_of_a_finished_trace_does_not_move() {
+    let events = vec![
+        at(
+            1,
+            EventKind::ResolveStarted {
+                model_ref: "x".into(),
+            },
+            0,
+        ),
+        at(
+            2,
+            EventKind::EngineReady {
+                ctx: 512,
+                device_bytes: 0,
+            },
+            3,
+        ),
+    ];
+    let first = elapsed(&events, moment(100)).expect("the elapsed time is there");
+    let later = elapsed(&events, moment(1000)).expect("the elapsed time is there");
+    assert_eq!(first, later, "a finished trace keeps the span it took");
+    assert_eq!(first, "3.000 s");
+}
+
+#[test]
+fn a_trace_with_no_events_has_no_elapsed_time() {
+    assert_eq!(elapsed(&[], moment(10)), None);
+}
+
+#[test]
+fn the_elapsed_time_of_a_call_in_progress_grows() {
+    // The trace is ready and a call is running: it is still running.
+    let events = vec![
+        at(
+            1,
+            EventKind::ResolveStarted {
+                model_ref: "x".into(),
+            },
+            0,
+        ),
+        at(
+            2,
+            EventKind::EngineReady {
+                ctx: 512,
+                device_bytes: 0,
+            },
+            1,
+        ),
+        at(
+            3,
+            EventKind::CallStarted {
+                call_id: 1,
+                prompt: "hi".into(),
+                params: "greedy".into(),
+            },
+            2,
+        ),
+    ];
+    let during = elapsed(&events, moment(7)).expect("the elapsed time is there");
+    assert_eq!(during, "7.000 s");
+}
+
+#[test]
+fn the_header_of_a_running_trace_carries_the_live_elapsed_time() {
+    let events = vec![at(
+        1,
+        EventKind::ResolveStarted {
+            model_ref: "x".into(),
+        },
+        0,
+    )];
+    let header = header_at(&events, moment(4));
+    let elapsed = header
+        .iter()
+        .find(|(label, _)| label == "Elapsed")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(elapsed, Some("4.000 s"));
 }

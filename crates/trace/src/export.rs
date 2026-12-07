@@ -73,6 +73,7 @@ fn kind_tag(kind: &EventKind) -> &'static str {
         EventKind::CallStarted { .. } => "call_started",
         EventKind::Token { .. } => "token",
         EventKind::CallFinished { .. } => "call_finished",
+        EventKind::CallTimed { .. } => "call_timed",
         EventKind::CallFailed { .. } => "call_failed",
         EventKind::Note { .. } => "note",
     }
@@ -191,7 +192,25 @@ fn write_fields(out: &mut String, kind: &EventKind) {
             field_u64(out, "call_id", *call_id);
             field_u32(out, "tokens", *tokens);
             field_u64(out, "elapsed_ms", *elapsed_ms);
-            field_f64(out, "tokens_per_second", *tokens_per_second);
+            field_opt_f64(out, "tokens_per_second", *tokens_per_second);
+        }
+        EventKind::CallTimed { call_id, timings } => {
+            field_u64(out, "call_id", *call_id);
+            field_u32(out, "prompt_tokens", timings.prompt_tokens);
+            field_f64(out, "prefill_ms", timings.prefill_ms);
+            field_opt_f64(
+                out,
+                "prefill_tokens_per_second",
+                timings.prefill_tokens_per_second,
+            );
+            field_u32(out, "decode_tokens", timings.decode_tokens);
+            field_f64(out, "decode_ms", timings.decode_ms);
+            field_opt_f64(
+                out,
+                "decode_tokens_per_second",
+                timings.decode_tokens_per_second,
+            );
+            field_f64(out, "total_ms", timings.total_ms);
         }
         EventKind::CallFailed { call_id, reason } => {
             field_u64(out, "call_id", *call_id);
@@ -273,6 +292,17 @@ fn field_opt_u64(out: &mut String, key: &str, value: Option<u64>) {
     out.push(':');
     match value {
         Some(value) => out.push_str(&value.to_string()),
+        None => out.push_str("null"),
+    }
+}
+
+/// A number that may not have been measured.
+fn field_opt_f64(out: &mut String, key: &str, value: Option<f64>) {
+    out.push(',');
+    push_string(out, key);
+    out.push(':');
+    match value {
+        Some(value) => push_f64(out, value),
         None => out.push_str("null"),
     }
 }

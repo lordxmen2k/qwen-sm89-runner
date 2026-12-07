@@ -16,8 +16,9 @@ const TITLE: &str = "About";
 /// Paints the About window.
 ///
 /// The window is a window of its own, so it can be closed and opened again
-/// without disturbing the tabs.
-pub fn window(ctx: &Context, open: &mut bool) {
+/// without disturbing the tabs. The URL of the endpoint of the product is
+/// under the legal lines, when the endpoint is running.
+pub fn window(ctx: &Context, open: &mut bool, base_url: Option<String>) {
     egui::Window::new(TITLE)
         .open(open)
         .resizable(true)
@@ -25,6 +26,18 @@ pub fn window(ctx: &Context, open: &mut bool) {
             for line in branding::legal_lines() {
                 // Every legal line is rendered as it is written.
                 ui.label(line);
+            }
+
+            ui.separator();
+
+            match base_url {
+                Some(url) => {
+                    ui.label("Endpoint");
+                    ui.monospace(url);
+                }
+                None => {
+                    ui.label("The endpoint of the product is not running.");
+                }
             }
 
             ui.separator();

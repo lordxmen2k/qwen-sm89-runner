@@ -86,7 +86,7 @@ fn every_event_kind_survives_the_round_trip() {
         EventKind::EngineReady { ctx: 2048, device_bytes: 4096 },
         EventKind::CallStarted { call_id: 3, prompt: "hi".into(), params: "greedy".into() },
         EventKind::Token { call_id: 3, index: 0, token_id: 1, text: "a".into() },
-        EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: 20.0 },
+        EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: Some(20.0) },
         EventKind::CallFailed { call_id: 3, reason: "out of memory".into() },
         EventKind::Note { text: "hello".into() },
     ];

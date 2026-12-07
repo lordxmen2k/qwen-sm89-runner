@@ -44,6 +44,8 @@ enum Mode {
     },
     /// Print the hardware probe
     Probe,
+    /// Serve the OpenAI-compatible endpoint until the process is interrupted
+    Serve,
     /// Print the legal lines; exit 6 when a line is still a placeholder
     LegalCheck,
     /// Print the version line
@@ -65,6 +67,8 @@ fn main() -> ExitCode {
             MODEL,
         ),
         Some(Mode::Probe) => code(barracuda::run_probe(), HARDWARE),
+        // The endpoint could not be bound: that is a hardware error.
+        Some(Mode::Serve) => code(barracuda::run_serve(), HARDWARE),
         Some(Mode::LegalCheck) => legal_code(),
         Some(Mode::Version) => code(barracuda::run_version(), MODEL),
     })

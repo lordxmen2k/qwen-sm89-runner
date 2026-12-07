@@ -8,7 +8,7 @@ pub mod event;
 pub mod export;
 pub mod registry;
 
-pub use event::{Event, EventKind, Level, SourceKind, TraceId, TuneCandidate};
+pub use event::{CallTimings, Event, EventKind, Level, SourceKind, TraceId, TuneCandidate};
 pub use export::{to_jsonl, to_jsonl_line};
 pub use registry::{TraceHandle, TraceRegistry, TraceUpdate};
 

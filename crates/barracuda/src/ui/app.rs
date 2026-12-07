@@ -6,17 +6,27 @@
 //! call.
 //!
 //! Every load has a trace of its own, and every trace has a tab of its own:
-//! no trace shares a tab with another.
+//! no trace shares a tab with another. Two tabs are not traces: the tab of
+//! the endpoints of the product, and the tab of the endpoint of the owner.
+//!
+//! The window has three parts: a top bar that names the product, the model
+//! that is ready, the state of the session and the URL of the endpoint; a
+//! narrow sidebar that lists the traces; and the area of the tabs.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use trace::{Event, TraceId};
 
 use crate::branding;
+use crate::chat;
 use crate::persist::{Settings, WindowGeometry};
-use crate::runtime::{CallParams, Runtime};
+use crate::remote;
+use crate::runtime::{CallEvent, CallParams, Runtime};
+use crate::server::{self, Server};
 use crate::ui::about;
 use crate::ui::theme::{self, ThemeChoice};
 use crate::ui::trace_tab::{self, Action};
@@ -24,6 +34,9 @@ use crate::ui::view_model::{self, TraceDetail, TraceState, TraceSummary};
 
 /// How often the interface looks for work while a load or a call is running.
 const BUSY_POLL: Duration = Duration::from_millis(100);
+
+/// The width of the sidebar.
+const SIDEBAR_WIDTH: f32 = 240.0;
 
 /// The size of the window when the product has no size of its own.
 pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 720.0);
@@ -43,9 +56,22 @@ pub struct Startup {
     pub problem: Option<String>,
 }
 
-/// One trace, one tab.
+/// What a tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKind {
+    /// A trace of the local runtime.
+    Trace(TraceId),
+    /// The endpoints of the product.
+    Endpoints,
+    /// The endpoint of the owner.
+    Remote,
+}
+
+/// One tab, one subject.
 struct Tab {
-    /// The id of the trace.
+    /// What the tab shows.
+    kind: TabKind,
+    /// The id of the trace of the tab.
     id: TraceId,
     /// The sequence number of the last event that was read.
     seen: u64,
@@ -55,12 +81,88 @@ struct Tab {
     summary: TraceSummary,
     /// What the tab shows of the trace.
     detail: TraceDetail,
+    /// The conversation of the tab.
+    chat: ChatState,
+    /// Whether the log follows the newest line.
+    follow: bool,
+}
+
+/// The chat of one session.
+struct ChatState {
+    /// The conversation so far.
+    conversation: chat::Conversation,
+    /// The text of the input.
+    input: String,
+    /// The turn that is running.
+    turn: Option<Turn>,
+}
+
+/// The turn that is running.
+enum Turn {
+    /// A call of the local runtime.
+    Local(Receiver<CallEvent>),
+    /// A call of the remote endpoint.
+    Remote(Receiver<RemoteTurn>),
+}
+
+impl Turn {
+    /// The next event of the turn, without waiting for it.
+    fn try_next(&mut self) -> Result<TurnEvent, TryRecvError> {
+        match self {
+            Turn::Local(receiver) => receiver.try_recv().map(TurnEvent::Local),
+            Turn::Remote(receiver) => receiver.try_recv().map(TurnEvent::Remote),
+        }
+    }
+}
+
+/// What a running turn reports.
+enum TurnEvent {
+    /// An event of a call of the local runtime.
+    Local(CallEvent),
+    /// An event of a call of the remote endpoint.
+    Remote(RemoteTurn),
+}
+
+/// What a running turn of the remote endpoint reports.
+enum RemoteTurn {
+    /// A token, as it arrived.
+    Token(String),
+    /// The turn is over.
+    Done(Result<remote::Reply, remote::RemoteError>),
+}
+
+/// The session against the endpoint of the owner.
+struct RemoteSession {
+    /// The address of the endpoint.
+    endpoint: remote::Endpoint,
+    /// What the endpoint said about itself.
+    health: Option<remote::Health>,
+    /// The models the endpoint lists.
+    models: Vec<remote::Model>,
+    /// The last problem of the endpoint.
+    problem: Option<String>,
+    /// The conversation of the session.
+    chat: ChatState,
+    /// The probe that is running.
+    probe: Option<Receiver<RemoteProbe>>,
+}
+
+/// What a probe of the remote endpoint found.
+enum RemoteProbe {
+    /// The health and the models of the endpoint.
+    Ready(Result<remote::Health, remote::RemoteError>, Vec<remote::Model>),
 }
 
 /// The application.
 pub struct BarracudaApp {
     /// The runtime every load and every call is sent to.
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
+    /// The endpoint of the product, when it is running.
+    server: Option<Server>,
+    /// Why the endpoint could not start, when it could not.
+    server_problem: Option<String>,
+    /// The session against the endpoint of the owner.
+    remote: RemoteSession,
     /// The settings of the product.
     settings: Settings,
     /// Where the settings are kept.
@@ -71,7 +173,7 @@ pub struct BarracudaApp {
     theme: ThemeChoice,
     /// The index of the selected tab.
     selected: usize,
-    /// The tabs, one per trace, in the order the traces were created.
+    /// The tabs, one per subject, in the order they were created.
     tabs: Vec<Tab>,
     /// The model reference the user types.
     model_input: String,
@@ -108,14 +210,34 @@ impl BarracudaApp {
 
     /// The application, with the settings it starts with.
     pub fn new(
+        runtime: Arc<Runtime>,
+        server: Option<Server>,
+        server_problem: Option<String>,
         settings: Settings,
         settings_path: PathBuf,
         problem: Option<String>,
     ) -> BarracudaApp {
         let theme = ThemeChoice::parse(&settings.theme).unwrap_or(ThemeChoice::Dark);
         let model_input = startup_model(&settings);
-        BarracudaApp {
-            runtime: Runtime::new(),
+        // An endpoint the environment names and that cannot be used is
+        // reported in the window: the product never quietly talks to an
+        // address the operator did not ask for.
+        let (remote_endpoint, remote_problem) = match remote::Endpoint::from_env() {
+            Ok(endpoint) => (endpoint, None),
+            Err(e) => (remote::Endpoint::default(), Some(e.to_string())),
+        };
+        let mut app = BarracudaApp {
+            runtime,
+            server,
+            server_problem,
+            remote: RemoteSession {
+                endpoint: remote_endpoint,
+                health: None,
+                models: Vec::new(),
+                problem: remote_problem,
+                chat: ChatState::new(),
+                probe: None,
+            },
             settings,
             settings_path,
             settings_problem: problem,
@@ -128,7 +250,10 @@ impl BarracudaApp {
             about_open: true,
             notice: None,
             window: None,
-        }
+        };
+        app.tabs.push(Tab::new(TabKind::Endpoints, TraceId(0)));
+        app.tabs.push(Tab::new(TabKind::Remote, TraceId(0)));
+        app
     }
 
     /// Loads a model. Every load has a trace of its own, and therefore a tab
@@ -168,27 +293,25 @@ impl BarracudaApp {
 
     /// The tab of a trace, created when the trace is new.
     fn ensure_tab(&mut self, id: TraceId) {
-        if self.tabs.iter().any(|tab| tab.id == id) {
+        if self.tabs.iter().any(|tab| tab.kind == TabKind::Trace(id)) {
             return;
         }
         // The ids of the traces grow with every trace, so the tab of a new
         // trace goes where it belongs: after the tabs that came before it.
-        let index = self.tabs.partition_point(|tab| tab.id < id);
+        let index = self
+            .tabs
+            .partition_point(|tab| matches!(tab.kind, TabKind::Trace(other) if other < id));
         self.tabs.insert(
             index,
-            Tab {
-                id,
-                seen: 0,
-                events: Vec::new(),
-                summary: view_model::summarise(id, &[], 0),
-                detail: view_model::detail(&[]),
-            },
+            Tab::new(TabKind::Trace(id), id),
         );
     }
 
     /// The place of a trace in the tab bar.
     fn index_of(&self, id: TraceId) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.id == id)
+        self.tabs
+            .iter()
+            .position(|tab| tab.kind == TabKind::Trace(id))
     }
 
     /// Reads the events the traces have and the application has not seen.
@@ -196,6 +319,7 @@ impl BarracudaApp {
     /// The registry holds the events; the application keeps its own copy of
     /// them and reads only the new ones. Nothing here waits for a worker.
     fn poll(&mut self) -> bool {
+        let now = SystemTime::now();
         let mut changed = false;
         for handle in self.runtime.registry().handles() {
             self.ensure_tab(handle.id());
@@ -204,6 +328,9 @@ impl BarracudaApp {
         for tab in self.tabs.iter_mut() {
             let new = self.runtime.registry().events_since(tab.id, tab.seen);
             if new.is_empty() {
+                // The elapsed time of a trace that is running ticks, so the
+                // header is refreshed every frame.
+                tab.detail.header = view_model::header_at(&tab.events, now);
                 continue;
             }
             changed = true;
@@ -218,18 +345,76 @@ impl BarracudaApp {
             }
             let dropped = self.runtime.registry().dropped(tab.id);
             tab.summary = view_model::summarise(tab.id, &tab.events, dropped);
-            tab.detail = view_model::detail(&tab.events);
+            tab.detail = view_model::detail_at(&tab.events, now);
         }
 
-        if self.selected >= self.tabs.len() {
-            self.selected = self.tabs.len().saturating_sub(1);
+        changed |= self.drain_turns();
+        changed |= self.drain_probe();
+        changed
+    }
+
+    /// Reads what the running turns of the conversations report.
+    fn drain_turns(&mut self) -> bool {
+        let mut changed = false;
+        for tab in self.tabs.iter_mut() {
+            let Some(mut turn) = tab.chat.turn.take() else {
+                continue;
+            };
+            let (reported, ended) = drain_one(&mut turn, &mut tab.chat.conversation);
+            changed |= reported;
+            if !ended {
+                tab.chat.turn = Some(turn);
+            }
+        }
+        // The turn of the remote endpoint belongs to the session and not to a
+        // tab, so it is drained here. Without this the reply of the remote
+        // endpoint would never reach the conversation, and the turn would
+        // stay set for ever.
+        if let Some(mut turn) = self.remote.chat.turn.take() {
+            let (reported, ended) = drain_one(&mut turn, &mut self.remote.chat.conversation);
+            changed |= reported;
+            if !ended {
+                self.remote.chat.turn = Some(turn);
+            }
         }
         changed
     }
 
+    /// Reads what the probe of the remote endpoint found.
+    fn drain_probe(&mut self) -> bool {
+        let Some(receiver) = self.remote.probe.as_ref() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(RemoteProbe::Ready(health, models)) => {
+                match health {
+                    Ok(health) => {
+                        self.remote.health = Some(health);
+                        self.remote.models = models;
+                        self.remote.problem = None;
+                    }
+                    Err(e) => self.remote.problem = Some(e.to_string()),
+                }
+                self.remote.probe = None;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.remote.probe = None;
+                true
+            }
+        }
+    }
+
     /// Whether a load or a call is still running.
     fn busy(&self) -> bool {
-        self.tabs.iter().any(|tab| {
+        let running = self.tabs.iter().any(|tab| {
+            // The tabs that are not traces — the endpoints and the remote
+            // endpoint — have no trace of their own, so they have no state
+            // that could be running.
+            if !matches!(tab.kind, TabKind::Trace(_)) {
+                return false;
+            }
             if !matches!(tab.summary.state, TraceState::Ready | TraceState::Failed) {
                 return true;
             }
@@ -237,7 +422,11 @@ impl BarracudaApp {
                 .calls
                 .iter()
                 .any(|call| !call.finished && call.error.is_none())
-        })
+        });
+        running
+            || self.tabs.iter().any(|tab| tab.chat.turn.is_some())
+            || self.remote.chat.turn.is_some()
+            || self.remote.probe.is_some()
     }
 
     /// The size of the window, as it is now.
@@ -268,78 +457,95 @@ impl BarracudaApp {
         }
     }
 
-    /// The top panel: the title of the window, the model, the tab bar.
+    /// The URL of the endpoint of the product, when it is running.
+    fn base_url(&self) -> Option<String> {
+        self.server.as_ref().map(|server| server.base_url())
+    }
+
+    /// The state of the session that is ready, as the pill of the top bar
+    /// shows it.
+    fn state_pill(&self) -> (&'static str, egui::Color32) {
+        let palette = theme::palette(self.theme);
+        let reports = self.runtime.reports();
+        if reports.iter().any(|report| report.ready) {
+            ("Ready", palette.accent)
+        } else if reports.iter().any(|report| report.failure.is_some()) {
+            ("Failed", palette.error)
+        } else if !reports.is_empty() {
+            ("Loading", palette.warn)
+        } else {
+            ("No model", palette.dim)
+        }
+    }
+
+    /// The top bar: the product, the model that is ready, the state and the
+    /// URL of the endpoint.
     fn top_panel(&mut self, ctx: &egui::Context) {
         let mut load: Option<String> = None;
+        let mut theme = self.theme;
+        let mut about_open = self.about_open;
+        let palette = theme::palette(self.theme);
+        let (state, state_colour) = self.state_pill();
+        let model = self
+            .runtime
+            .ready_report()
+            .map(|report| report.model_id())
+            .unwrap_or_else(|| "no model is loaded".to_string());
+        let base_url = self.base_url();
+        let problem = self.server_problem.clone();
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                // The title of the window carries no version string: the
-                // version line lives in the About panel.
                 ui.label(egui::RichText::new(branding::PRODUCT_NAME).strong());
-                ui.add_space(16.0);
-
-                ui.label("Theme");
-                egui::ComboBox::from_id_salt("theme")
-                    .selected_text(self.theme.name())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.theme,
-                            ThemeChoice::Dark,
-                            ThemeChoice::Dark.name(),
-                        );
-                        ui.selectable_value(
-                            &mut self.theme,
-                            ThemeChoice::Light,
-                            ThemeChoice::Light.name(),
-                        );
-                        ui.selectable_value(
-                            &mut self.theme,
-                            ThemeChoice::System,
-                            ThemeChoice::System.name(),
-                        );
-                    });
-
-                ui.add_space(16.0);
-                if ui.button("About").clicked() {
-                    self.about_open = true;
-                }
+                ui.add_space(10.0);
+                // The status of the session, as a pill.
+                ui.colored_label(state_colour, format!("● {state}"));
+                ui.add_space(10.0);
+                // The model that is ready: it is named once, here.
+                ui.label(egui::RichText::new(model).strong());
             });
-
             ui.horizontal(|ui| {
-                ui.label("Model");
+                ui.label(egui::RichText::new("Endpoint").color(palette.dim));
+                match &base_url {
+                    Some(url) => {
+                        ui.label(egui::RichText::new(url).monospace().color(palette.accent));
+                    }
+                    None => {
+                        let reason = problem.unwrap_or_else(|| "not running".to_string());
+                        ui.colored_label(palette.error, reason);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("About").clicked() {
+                        about_open = true;
+                    }
+                    egui::ComboBox::from_id_salt("theme")
+                        .selected_text(theme.name())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut theme, ThemeChoice::Dark, "Dark");
+                            ui.selectable_value(&mut theme, ThemeChoice::Light, "Light");
+                            ui.selectable_value(&mut theme, ThemeChoice::System, "System");
+                        });
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Model").color(palette.dim));
                 ui.text_edit_singleline(&mut self.model_input);
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
                 }
             });
-
             if let Some(problem) = &self.settings_problem {
                 // The settings file could not be read, and it is not written
                 // over either.
-                ui.colored_label(theme::palette(self.theme).error, problem.as_str());
+                ui.colored_label(palette.error, problem.as_str());
             }
-
-            // The tab bar: one tab per trace, in the order the traces were
-            // created.
-            let labels: Vec<(usize, String)> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(index, tab)| (index, trace_tab::short_label(&tab.summary.title)))
-                .collect();
-            let selected = self.selected;
-            ui.horizontal_wrapped(|ui| {
-                for (index, label) in &labels {
-                    if ui
-                        .selectable_label(*index == selected, label.as_str())
-                        .clicked()
-                    {
-                        self.selected = *index;
-                    }
-                }
-            });
+            ui.add_space(4.0);
         });
+
+        self.theme = theme;
+        self.about_open = about_open;
 
         // The load is issued outside the panel, so that the runtime is not
         // touched while the interface is borrowed.
@@ -359,55 +565,474 @@ impl BarracudaApp {
             .collect();
         let selected = self.selected;
 
-        egui::SidePanel::left("side").show(ctx, |ui| {
-            ui.heading("Traces");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (index, text) in &rows {
-                    if ui
-                        .selectable_label(*index == selected, text.as_str())
-                        .clicked()
-                    {
-                        self.selected = *index;
+        egui::SidePanel::left("side")
+            .exact_width(SIDEBAR_WIDTH)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Traces").strong());
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (index, text) in &rows {
+                        if ui
+                            .selectable_label(*index == selected, text.as_str())
+                            .clicked()
+                        {
+                            self.selected = *index;
+                        }
                     }
-                }
+                });
             });
-        });
     }
 
-    /// The central panel: the tab of the selected trace.
+    /// The central panel: the tab of the selected subject.
     fn central_panel(&mut self, ctx: &egui::Context) {
         let palette = theme::palette(self.theme);
-        let selection = self.selection();
         let notice = self.notice.clone();
+        let selected = self.selected;
+        let kind = self.tabs.get(selected).map(|tab| tab.kind);
+
+        if let Some(notice) = notice {
+            egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
+                ui.colored_label(palette.error, notice);
+            });
+        }
+
+        match kind {
+            Some(TabKind::Endpoints) => self.endpoints_panel(ctx, palette),
+            Some(TabKind::Remote) => self.remote_panel(ctx, palette),
+            Some(TabKind::Trace(id)) => self.trace_panel(ctx, palette, id),
+            None => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("No trace yet");
+                    ui.label("Load a model to start one. Every load has a tab of its own.");
+                });
+            }
+        }
+    }
+
+    /// The tab of a trace.
+    fn trace_panel(&mut self, ctx: &egui::Context, palette: theme::Palette, id: TraceId) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let summary = self.tabs[index].summary.clone();
+        let detail = self.tabs[index].detail.clone();
+        let report = self.runtime.report(id);
+        let prompt = &mut self.prompt;
+        let tab = &mut self.tabs[index];
+        let chat = &mut tab.chat;
+        let follow = &mut tab.follow;
+        let mut action: Option<Action> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(notice) = notice.as_deref() {
-                ui.colored_label(palette.error, notice);
-            }
+            action = trace_tab::paint(
+                ui,
+                &palette,
+                &summary,
+                &detail,
+                report.as_ref(),
+                prompt,
+                &mut chat.conversation,
+                &mut chat.input,
+                follow,
+            );
+        });
 
-            let Some((id, summary, detail)) = selection.as_ref() else {
-                ui.heading("No trace yet");
-                ui.label("Load a model to start one. Every load has a tab of its own.");
-                return;
-            };
+        if let Some(action) = action {
+            self.apply(action, id);
+        }
+    }
 
-            match trace_tab::paint(ui, &palette, summary, detail, &mut self.prompt) {
-                Some(Action::Call(prompt)) => {
-                    match self.runtime.call(*id, &prompt, CallParams::default()) {
-                        Ok(()) => self.notice = None,
-                        Err(e) => self.notice = Some(e.to_string()),
-                    }
+    /// The tab of the endpoints of the product.
+    fn endpoints_panel(&mut self, ctx: &egui::Context, palette: theme::Palette) {
+        let base_url = self.base_url();
+        let problem = self.server_problem.clone();
+        let origin = self.server.as_ref().map(|server| server.origin());
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.label(egui::RichText::new("Endpoints").strong());
+            ui.add_space(4.0);
+            match (&base_url, &origin) {
+                (Some(url), Some(origin)) => {
+                    ui.label(
+                        egui::RichText::new("The endpoint serves the model that is ready.")
+                            .color(palette.dim),
+                    );
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Base URL").color(palette.dim));
+                            ui.label(egui::RichText::new(url).monospace().color(palette.accent));
+                            ui.add_space(6.0);
+                            for (path, description) in server::ENDPOINTS {
+                                ui.horizontal(|ui| {
+                                    let url = format!("{origin}{path}");
+                                    ui.monospace(url.as_str());
+                                    ui.label(
+                                        egui::RichText::new(description).color(palette.dim),
+                                    );
+                                    if ui.button("Copy").clicked() {
+                                        ui.ctx().copy_text(url);
+                                    }
+                                });
+                            }
+                        });
                 }
-                None => {}
+                _ => {
+                    ui.colored_label(palette.error, "the endpoint of the product is not running");
+                    if let Some(problem) = problem {
+                        ui.colored_label(palette.error, problem);
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "The endpoint starts with the window. Its address is the one the \
+                             listener bound, and it is written to the endpoint file of the \
+                             product.",
+                        )
+                        .color(palette.dim),
+                    );
+                }
             }
         });
     }
 
-    /// The trace of the selected tab, as the view model sees it.
-    fn selection(&self) -> Option<(TraceId, TraceSummary, TraceDetail)> {
-        let tab = self.tabs.get(self.selected)?;
-        Some((tab.id, tab.summary.clone(), tab.detail.clone()))
+    /// The tab of the endpoint of the owner.
+    fn remote_panel(&mut self, ctx: &egui::Context, palette: theme::Palette) {
+        let endpoint = self.remote.endpoint.clone();
+        let health = self.remote.health.clone();
+        let models: Vec<String> = self
+            .remote
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        let problem = self.remote.problem.clone();
+        let probing = self.remote.probe.is_some();
+        let conversation = &self.remote.chat.conversation;
+        let input = &mut self.remote.chat.input;
+        let mut action: Option<Action> = None;
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.label(egui::RichText::new("Remote endpoint").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Address").color(palette.dim));
+                ui.monospace(endpoint.base.as_str());
+                if ui.button("Connect").clicked() {
+                    action = Some(Action::RemoteConnect);
+                }
+                if probing {
+                    ui.colored_label(palette.dim, "connecting…");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("State").color(palette.dim));
+                match (&health, &problem) {
+                    (Some(health), _) => {
+                        let ready = match health.ready {
+                            Some(ready) => ready,
+                            None => false,
+                        };
+                        ui.colored_label(
+                            if ready { palette.accent } else { palette.warn },
+                            health.status.clone().unwrap_or_else(|| "ok".to_string()),
+                        );
+                        if let Some(model) = &health.model {
+                            ui.label(egui::RichText::new(model).strong());
+                        }
+                    }
+                    (None, Some(problem)) => {
+                        ui.colored_label(palette.error, problem.as_str());
+                    }
+                    (None, None) => {
+                        ui.colored_label(palette.dim, "not connected");
+                    }
+                }
+                if !models.is_empty() {
+                    ui.label(egui::RichText::new("Models").color(palette.dim));
+                    ui.label(models.join(", "));
+                }
+            });
+            ui.add_space(6.0);
+
+            let height = ui.available_height().max(MIN_REMOTE_CHAT);
+            if let Some(sent) = trace_tab::paint_chat(ui, &palette, conversation, input, height) {
+                action = Some(sent);
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply_remote(action);
+        }
     }
+
+    /// What the application does with an action of the tab of a trace.
+    fn apply(&mut self, action: Action, id: TraceId) {
+        match action {
+            Action::Call(prompt) => {
+                match self.runtime.call(id, &prompt, CallParams::default()) {
+                    Ok(()) => self.notice = None,
+                    Err(e) => self.notice = Some(e.to_string()),
+                }
+            }
+            Action::Chat(message) => self.send_chat(id, &message),
+            Action::ClearChat => {
+                if let Some(index) = self.index_of(id) {
+                    self.tabs[index].chat.conversation.clear();
+                }
+            }
+            Action::Follow => {
+                if let Some(index) = self.index_of(id) {
+                    self.tabs[index].follow = true;
+                }
+            }
+            Action::RemoteConnect => self.probe_remote(),
+        }
+    }
+
+    /// What the application does with an action of the tab of the remote
+    /// endpoint.
+    fn apply_remote(&mut self, action: Action) {
+        match action {
+            Action::Chat(message) => self.send_remote(&message),
+            Action::ClearChat => self.remote.chat.conversation.clear(),
+            Action::RemoteConnect => self.probe_remote(),
+            Action::Call(_) | Action::Follow => {}
+        }
+    }
+
+    /// Sends a message of the conversation of a trace.
+    fn send_chat(&mut self, id: TraceId, message: &str) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        if self.tabs[index].chat.turn.is_some() {
+            self.notice = Some("the model is still answering".to_string());
+            return;
+        }
+        let prompt = self.tabs[index].chat.conversation.push_user(message);
+        let (sender, receiver) = channel();
+        match self
+            .runtime
+            .call_streaming(id, &prompt, CallParams::default(), sender)
+        {
+            Ok(()) => {
+                self.tabs[index].chat.turn = Some(Turn::Local(receiver));
+                self.notice = None;
+            }
+            Err(e) => {
+                self.tabs[index].chat.conversation.fail(&e.to_string());
+                self.notice = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Sends a message of the conversation of the remote endpoint.
+    fn send_remote(&mut self, message: &str) {
+        if self.remote.chat.turn.is_some() {
+            self.notice = Some("the endpoint is still answering".to_string());
+            return;
+        }
+        let endpoint = self.remote.endpoint.clone();
+        let model = self.remote.models.first().map(|model| model.id.clone());
+        let request = remote_request(&mut self.remote.chat.conversation, message, model);
+        let (sender, receiver) = channel();
+        let tokens = sender.clone();
+        // The call runs on a thread of its own: the window never waits for
+        // the network.
+        let _ = std::thread::Builder::new()
+            .name("barracuda-remote".to_string())
+            .spawn(move || {
+                let result = remote::chat_stream(&endpoint, &request, |token| {
+                    let _ = tokens.send(RemoteTurn::Token(token.to_string()));
+                });
+                let _ = sender.send(RemoteTurn::Done(result));
+            });
+        self.remote.chat.turn = Some(Turn::Remote(receiver));
+        self.notice = None;
+    }
+
+    /// Asks the remote endpoint about itself, on a thread of its own.
+    fn probe_remote(&mut self) {
+        if self.remote.probe.is_some() {
+            return;
+        }
+        let endpoint = self.remote.endpoint.clone();
+        let (sender, receiver) = channel();
+        let _ = std::thread::Builder::new()
+            .name("barracuda-remote-probe".to_string())
+            .spawn(move || {
+                let health = remote::health(&endpoint);
+                let models = match &health {
+                    Ok(_) => remote::models(&endpoint).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                let _ = sender.send(RemoteProbe::Ready(health, models));
+            });
+        self.remote.probe = Some(receiver);
+    }
+}
+
+/// The smallest height of the conversation of the remote endpoint.
+const MIN_REMOTE_CHAT: f32 = 160.0;
+
+/// How many tokens a reply of the remote endpoint may hold.
+const REMOTE_MAX_TOKENS: usize = 256;
+
+/// The request of one turn of the remote endpoint.
+///
+/// The message of the user joins the history *before* the request is built, so
+/// the endpoint is asked the question that was just typed. A request built
+/// from the history alone would carry every turn but the newest one, and the
+/// first message of a conversation would send no message at all.
+fn remote_request(
+    conversation: &mut chat::Conversation,
+    message: &str,
+    model: Option<String>,
+) -> remote::ChatRequest {
+    conversation.push_user(message);
+    remote::ChatRequest {
+        model,
+        messages: conversation.messages().to_vec(),
+        max_tokens: Some(REMOTE_MAX_TOKENS),
+        temperature: None,
+        top_p: None,
+        seed: None,
+        stream: true,
+    }
+}
+
+impl Tab {
+    /// A tab of a subject.
+    fn new(kind: TabKind, id: TraceId) -> Tab {
+        Tab {
+            kind,
+            id,
+            seen: 0,
+            events: Vec::new(),
+            summary: view_model::summarise(id, &[], 0),
+            detail: view_model::detail(&[]),
+            chat: ChatState::new(),
+            follow: true,
+        }
+    }
+}
+
+impl ChatState {
+    /// A chat with no turns.
+    fn new() -> ChatState {
+        ChatState {
+            conversation: chat::Conversation::new(),
+            input: String::new(),
+            turn: None,
+        }
+    }
+}
+
+/// What a call of the local runtime reports, applied to a conversation.
+///
+/// The answer says whether the event ended the turn. A turn that already
+/// reported its end is never failed afterwards.
+fn apply_local(conversation: &mut chat::Conversation, event: CallEvent) -> bool {
+    match event {
+        CallEvent::Started { .. } => false,
+        CallEvent::Token { text, .. } => {
+            conversation.push_token(&text);
+            false
+        }
+        CallEvent::Finished { timings, .. } => {
+            conversation.finish(chat::Timings::measured(&timings));
+            true
+        }
+        CallEvent::Refused(reason) | CallEvent::Failed(reason) => {
+            conversation.fail(&reason);
+            true
+        }
+    }
+}
+
+/// What a turn of the remote endpoint reports, applied to a conversation.
+///
+/// The answer says whether the event ended the turn.
+fn apply_remote_turn(conversation: &mut chat::Conversation, event: RemoteTurn) -> bool {
+    match event {
+        RemoteTurn::Token(text) => {
+            conversation.push_token(&text);
+            false
+        }
+        RemoteTurn::Done(Ok(reply)) => {
+            conversation.finish(reply.timings());
+            true
+        }
+        RemoteTurn::Done(Err(e)) => {
+            conversation.fail(&e.to_string());
+            true
+        }
+    }
+}
+
+/// Reads what one running turn reports, and says whether the turn is over.
+///
+/// The turn is over when it reported its own end — a finished call, a refusal
+/// or a failure — or when its sender is gone without a word. A turn that
+/// already reported its end is never failed by the sender going away: the
+/// sender of a finished call is dropped as soon as the call is over, and that
+/// is not a failure. Only a turn that ended without saying anything is failed.
+fn drain_one(turn: &mut Turn, conversation: &mut chat::Conversation) -> (bool, bool) {
+    let mut changed = false;
+    let mut ended = false;
+    loop {
+        match turn.try_next() {
+            Ok(TurnEvent::Local(event)) => {
+                changed = true;
+                ended |= apply_local(conversation, event);
+            }
+            Ok(TurnEvent::Remote(event)) => {
+                changed = true;
+                ended |= apply_remote_turn(conversation, event);
+            }
+            Err(TryRecvError::Empty) => return (changed, ended),
+            Err(TryRecvError::Disconnected) => {
+                if !ended {
+                    conversation.fail("the turn ended without an answer");
+                    changed = true;
+                }
+                return (changed, true);
+            }
+        }
+    }
+}
+
+/// The row of a trace in the side list: its label, its state and its elapsed
+/// time.
+fn side_row(tab: &Tab) -> String {
+    let mut row = format!(
+        "{}  [{}]",
+        trace_tab::short_label(&summary_title(tab)),
+        tab.summary.state.label()
+    );
+    // The elapsed time is in the header of the trace, which the view model
+    // built.
+    if let Some((_, elapsed)) = tab
+        .detail
+        .header
+        .iter()
+        .find(|(label, _)| label == "Elapsed")
+    {
+        row.push_str(&format!("  {elapsed}"));
+    }
+    row
+}
+
+/// The title of a trace, as the side list shows it.
+fn summary_title(tab: &Tab) -> String {
+    if let TabKind::Endpoints = tab.kind {
+        return "Endpoints".to_string();
+    }
+    if let TabKind::Remote = tab.kind {
+        return "Remote endpoint".to_string();
+    }
+    tab.summary.title.clone()
 }
 
 impl eframe::App for BarracudaApp {
@@ -423,7 +1048,10 @@ impl eframe::App for BarracudaApp {
         self.top_panel(ctx);
         self.side_panel(ctx);
         self.central_panel(ctx);
-        about::window(ctx, &mut self.about_open);
+        let base_url = self.base_url();
+        let mut about_open = self.about_open;
+        about::window(ctx, &mut about_open, base_url);
+        self.about_open = about_open;
 
         if changed {
             // Something happened, so the next frame comes at once.
@@ -441,41 +1069,180 @@ impl eframe::App for BarracudaApp {
     }
 }
 
-/// The row of a trace in the side list: its label, its state and its elapsed
-/// time.
-fn side_row(tab: &Tab) -> String {
-    let mut row = format!(
-        "{}  [{}]",
-        trace_tab::short_label(&tab.summary.title),
-        tab.summary.state.label()
-    );
-    // The elapsed time is in the header of the trace, which the view model
-    // built.
-    if let Some((_, elapsed)) = tab
-        .detail
-        .header
-        .iter()
-        .find(|(label, _)| label == "Elapsed")
-    {
-        row.push_str(&format!("  {elapsed}"));
-    }
-    row
-}
-
 /// The model the product starts with: the one the settings name, or the
 /// built-in default.
 fn startup_model(settings: &Settings) -> String {
-    settings
-        .last_models
-        .last()
-        .cloned()
-        .unwrap_or_else(|| qwen_sm89_runner::model_ref::DEFAULT_MODEL.to_string())
+    crate::persist::startup_model(settings)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::startup_model;
+    use super::{drain_one, remote_request, startup_model, BarracudaApp, RemoteTurn, Turn};
+    use crate::chat;
     use crate::persist::Settings;
+    use crate::remote;
+    use crate::runtime::{CallEvent, Runtime};
+    use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_finished_call_is_not_failed_when_its_sender_goes_away() {
+        let mut conversation = chat::Conversation::new();
+        conversation.push_user("hello");
+        let (sender, receiver) = channel();
+        sender
+            .send(CallEvent::Token {
+                index: 0,
+                text: "hi".to_string(),
+            })
+            .unwrap();
+        sender
+            .send(CallEvent::Finished {
+                tokens: 1,
+                timings: trace::CallTimings::default(),
+            })
+            .unwrap();
+        // The worker drops the sink as soon as the call is over.
+        drop(sender);
+        let mut turn = Turn::Local(receiver);
+        let (changed, ended) = drain_one(&mut turn, &mut conversation);
+        assert!(changed);
+        assert!(ended);
+        assert_eq!(conversation.error(), None, "a finished call is not a failure");
+        assert_eq!(conversation.messages().len(), 2);
+        assert_eq!(conversation.messages()[1].content, "hi");
+    }
+
+    #[test]
+    fn a_turn_that_ends_without_a_word_is_a_failure() {
+        let mut conversation = chat::Conversation::new();
+        conversation.push_user("hello");
+        let (sender, receiver) = channel::<CallEvent>();
+        drop(sender);
+        let mut turn = Turn::Local(receiver);
+        let (changed, ended) = drain_one(&mut turn, &mut conversation);
+        assert!(changed);
+        assert!(ended);
+        assert_eq!(
+            conversation.error(),
+            Some("the turn ended without an answer")
+        );
+    }
+
+    #[test]
+    fn the_reply_of_the_remote_endpoint_reaches_the_conversation() {
+        let mut conversation = chat::Conversation::new();
+        conversation.push_user("hello");
+        let (sender, receiver) = channel();
+        sender.send(RemoteTurn::Token("hi".to_string())).unwrap();
+        sender
+            .send(RemoteTurn::Done(Ok(remote::Reply::default())))
+            .unwrap();
+        drop(sender);
+        let mut turn = Turn::Remote(receiver);
+        let (changed, ended) = drain_one(&mut turn, &mut conversation);
+        assert!(changed);
+        assert!(ended);
+        assert_eq!(conversation.error(), None);
+        assert_eq!(conversation.messages().len(), 2);
+        assert_eq!(conversation.messages()[1].content, "hi");
+    }
+
+    #[test]
+    fn the_refusal_of_the_remote_endpoint_reaches_the_conversation() {
+        let mut conversation = chat::Conversation::new();
+        conversation.push_user("hello");
+        let (sender, receiver) = channel();
+        sender
+            .send(RemoteTurn::Done(Err(remote::RemoteError::Configuration(
+                "the endpoint is not there".to_string(),
+            ))))
+            .unwrap();
+        drop(sender);
+        let mut turn = Turn::Remote(receiver);
+        let (_, ended) = drain_one(&mut turn, &mut conversation);
+        assert!(ended);
+        assert_eq!(conversation.error(), Some("the endpoint is not there"));
+    }
+
+    #[test]
+    fn the_turn_of_the_remote_session_is_drained_by_the_window() {
+        let mut app = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            None,
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        app.remote.chat.conversation.push_user("hello");
+        let (sender, receiver) = channel();
+        sender.send(RemoteTurn::Token("hi".to_string())).unwrap();
+        sender
+            .send(RemoteTurn::Done(Ok(remote::Reply::default())))
+            .unwrap();
+        drop(sender);
+        app.remote.chat.turn = Some(Turn::Remote(receiver));
+        assert!(app.busy(), "a turn of the remote endpoint is work in flight");
+
+        assert!(app.poll());
+
+        assert!(
+            app.remote.chat.turn.is_none(),
+            "the turn reported its end, so it is not kept"
+        );
+        assert_eq!(app.remote.chat.conversation.messages().len(), 2);
+        assert_eq!(app.remote.chat.conversation.messages()[1].content, "hi");
+        assert_eq!(app.remote.chat.conversation.error(), None);
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn the_window_is_not_busy_when_only_the_endpoints_and_the_remote_tabs_exist() {
+        let app = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            None,
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        assert!(
+            !app.busy(),
+            "the tabs that are not traces must not keep the window repainting"
+        );
+    }
+
+    #[test]
+    fn the_request_of_the_remote_endpoint_carries_the_message_just_typed() {
+        let mut conversation = chat::Conversation::new();
+        let request = remote_request(&mut conversation, "what is a tensor?", None);
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(request.messages[0].role, chat::Role::User);
+        assert_eq!(request.messages[0].content, "what is a tensor?");
+    }
+
+    #[test]
+    fn the_second_turn_of_the_remote_endpoint_carries_the_whole_history() {
+        let mut conversation = chat::Conversation::new();
+        conversation.push_user("first");
+        conversation.push_token("answer");
+        conversation.finish(chat::Timings::default());
+        let request = remote_request(&mut conversation, "second", None);
+        assert_eq!(request.messages.len(), 3);
+        assert_eq!(request.messages[0].content, "first");
+        assert_eq!(request.messages[1].role, chat::Role::Assistant);
+        assert_eq!(request.messages[2].content, "second");
+    }
+
+    #[test]
+    fn a_request_of_the_remote_endpoint_asks_for_a_stream() {
+        let mut conversation = chat::Conversation::new();
+        let request = remote_request(&mut conversation, "hello", Some("a-model".to_string()));
+        assert!(request.stream);
+        assert_eq!(request.model.as_deref(), Some("a-model"));
+    }
 
     #[test]
     fn the_product_starts_with_the_model_the_settings_name() {

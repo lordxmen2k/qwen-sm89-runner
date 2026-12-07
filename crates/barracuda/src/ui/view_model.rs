@@ -9,7 +9,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use trace::{Event, EventKind, Level, SourceKind, TraceId, TuneCandidate};
+use trace::{CallTimings, Event, EventKind, Level, SourceKind, TraceId, TuneCandidate};
+
+use crate::chat::Timings;
+use crate::runtime::{Calibration, SessionReport};
+
+/// The words the window uses for a number that was not measured.
+pub const NOT_MEASURED: &str = "not measured";
 
 /// The state of a trace, as the events of the trace say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,13 +95,19 @@ pub struct CallSummary {
     pub elapsed_ms: u64,
     /// The measured rate of the call, in tokens per second.
     ///
-    /// The rate is only a measurement when the call finished. When it did
-    /// not, the field holds zero and `finished` says so.
-    pub tokens_per_second: f64,
+    /// The rate is `None` when it was not measured: a call that produced no
+    /// token, or that is not finished, has no rate. It is never a zero that
+    /// pretends to be a measurement.
+    pub tokens_per_second: Option<f64>,
     /// Whether the call finished.
     pub finished: bool,
     /// The reason the call failed, verbatim, when it failed.
     pub error: Option<String>,
+    /// The measurements of the call: the prefill and the decode, apart.
+    ///
+    /// The measurements are there when the call was measured. A call that was
+    /// not measured carries none, and the interface shows nothing.
+    pub timings: Option<CallTimings>,
 }
 
 /// What the tab of one trace shows.
@@ -134,9 +146,20 @@ pub fn summarise(id: TraceId, events: &[Event], dropped: u64) -> TraceSummary {
 }
 
 /// The detail of a trace: its header, its timeline, its calls and its errors.
+///
+/// The elapsed time of the header is the span the trace holds. A caller that
+/// wants the live value of a running trace uses [`detail_at`].
 pub fn detail(events: &[Event]) -> TraceDetail {
+    detail_at(events, frozen_now(events))
+}
+
+/// The detail of a trace, at the moment the window is at.
+///
+/// The elapsed time of a trace that is still running counts to that moment,
+/// so a long phase ticks instead of standing still.
+pub fn detail_at(events: &[Event], now: SystemTime) -> TraceDetail {
     TraceDetail {
-        header: header(events),
+        header: header_at(events, now),
         timeline: events.iter().map(timeline_row).collect(),
         calls: call_ids(events)
             .into_iter()
@@ -144,6 +167,66 @@ pub fn detail(events: &[Event]) -> TraceDetail {
             .collect(),
         errors: errors(events),
     }
+}
+
+/// The header of a trace, at the moment the window is at.
+///
+/// The header is the part of the detail that changes while a trace runs, so
+/// the window refreshes it every frame.
+pub fn header_at(events: &[Event], now: SystemTime) -> Vec<(String, String)> {
+    let mut header: Vec<(String, String)> = Vec::new();
+
+    if let Some(reference) = first_string(events, |kind| match kind {
+        EventKind::TraceStarted { model_ref } => Some(model_ref.clone()),
+        EventKind::ResolveStarted { model_ref } => Some(model_ref.clone()),
+        _ => None,
+    }) {
+        header.push(("Reference".to_string(), reference));
+    }
+
+    let path = first_string(events, |kind| match kind {
+        EventKind::OpenStarted { path } => Some(path.clone()),
+        _ => None,
+    })
+    .or_else(|| {
+        first_string(events, |kind| match kind {
+            EventKind::DownloadFinished { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+    });
+    if let Some(path) = path {
+        header.push(("Path".to_string(), path));
+    }
+
+    if let Some(arch) = first_string(events, |kind| match kind {
+        EventKind::OpenFinished { arch, .. } => Some(arch.clone()),
+        _ => None,
+    }) {
+        header.push(("Architecture".to_string(), arch));
+    }
+
+    if let Some((ctx, device_bytes)) = events.iter().find_map(|event| match &event.kind {
+        EventKind::EngineReady { ctx, device_bytes } => Some((*ctx, *device_bytes)),
+        _ => None,
+    }) {
+        header.push(("Context".to_string(), ctx.to_string()));
+        header.push(("Device bytes".to_string(), device_bytes.to_string()));
+    }
+
+    if let Some(chosen) = first_string(events, |kind| match kind {
+        EventKind::TuneSelected { chosen, .. } => Some(chosen.clone()),
+        _ => None,
+    }) {
+        header.push(("Configuration".to_string(), chosen));
+    }
+
+    header.push(("State".to_string(), state_of(events).label().to_string()));
+
+    if let Some(elapsed) = elapsed(events, now) {
+        header.push(("Elapsed".to_string(), elapsed));
+    }
+
+    header
 }
 
 /// One human-readable line for one event kind.
@@ -237,8 +320,12 @@ pub fn describe(kind: &EventKind) -> String {
             elapsed_ms,
             tokens_per_second,
         } => format!(
-            "call {call_id} finished: {tokens} tokens in {elapsed_ms} ms at {} tok/s",
-            rate(*tokens_per_second)
+            "call {call_id} finished: {tokens} tokens in {elapsed_ms} ms at {}",
+            rate_text(*tokens_per_second)
+        ),
+        EventKind::CallTimed { call_id, timings } => format!(
+            "call {call_id} measured: prefill {} tokens in {:.1} ms, decode {} tokens in {:.1} ms",
+            timings.prompt_tokens, timings.prefill_ms, timings.decode_tokens, timings.decode_ms
         ),
         EventKind::CallFailed { call_id, reason } => format!("call {call_id} failed: {reason}"),
         EventKind::Note { text } => text.clone(),
@@ -266,63 +353,56 @@ fn state_of(events: &[Event]) -> TraceState {
     state
 }
 
-/// The key facts of a trace, as label and value pairs.
+/// The moment a trace is at, when it is not running.
 ///
-/// Only a fact that the trace actually holds is in the header.
-fn header(events: &[Event]) -> Vec<(String, String)> {
-    let mut header: Vec<(String, String)> = Vec::new();
+/// A trace that is not running is at the moment of its last event: its
+/// elapsed time is the span it really took.
+fn frozen_now(events: &[Event]) -> SystemTime {
+    events
+        .last()
+        .map(|event| event.at)
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
 
-    if let Some(reference) = first_string(events, |kind| match kind {
-        EventKind::TraceStarted { model_ref } => Some(model_ref.clone()),
-        EventKind::ResolveStarted { model_ref } => Some(model_ref.clone()),
-        _ => None,
-    }) {
-        header.push(("Reference".to_string(), reference));
+/// How long the trace ran.
+///
+/// A trace that is still running counts to the moment the window is at, so a
+/// long phase ticks instead of standing still. A trace that has finished
+/// keeps the span it really took, and a trace that has no events has no
+/// elapsed time at all: it is not zero, it is nothing.
+pub fn elapsed(events: &[Event], now: SystemTime) -> Option<String> {
+    let first = events.first()?.at;
+    let last = events.last()?.at;
+    let end = if is_running(events) { now } else { last };
+    let span = end.duration_since(first).ok()?;
+    let millis = span.as_millis();
+    if millis < 1000 {
+        Some(format!("{millis} ms"))
+    } else {
+        Some(format!("{:.3} s", span.as_secs_f64()))
     }
+}
 
-    let path = first_string(events, |kind| match kind {
-        EventKind::OpenStarted { path } => Some(path.clone()),
-        _ => None,
+/// Whether the trace is still running.
+///
+/// A trace that has not reached a terminal state is running, and so is a
+/// trace whose call has started and has not finished.
+fn is_running(events: &[Event]) -> bool {
+    if !matches!(
+        state_of(events),
+        TraceState::Ready | TraceState::Failed
+    ) {
+        return true;
+    }
+    call_ids(events).iter().any(|call_id| {
+        let started = events.iter().any(|event| {
+            matches!(&event.kind, EventKind::CallStarted { call_id: id, .. } if id == call_id)
+        });
+        let ended = events.iter().any(|event| {
+            matches!(&event.kind, EventKind::CallFinished { call_id: id, .. } | EventKind::CallFailed { call_id: id, .. } if id == call_id)
+        });
+        started && !ended
     })
-    .or_else(|| {
-        first_string(events, |kind| match kind {
-            EventKind::DownloadFinished { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-    });
-    if let Some(path) = path {
-        header.push(("Path".to_string(), path));
-    }
-
-    if let Some(arch) = first_string(events, |kind| match kind {
-        EventKind::OpenFinished { arch, .. } => Some(arch.clone()),
-        _ => None,
-    }) {
-        header.push(("Architecture".to_string(), arch));
-    }
-
-    if let Some((ctx, device_bytes)) = events.iter().find_map(|event| match &event.kind {
-        EventKind::EngineReady { ctx, device_bytes } => Some((*ctx, *device_bytes)),
-        _ => None,
-    }) {
-        header.push(("Context".to_string(), ctx.to_string()));
-        header.push(("Device bytes".to_string(), device_bytes.to_string()));
-    }
-
-    if let Some(chosen) = first_string(events, |kind| match kind {
-        EventKind::TuneSelected { chosen, .. } => Some(chosen.clone()),
-        _ => None,
-    }) {
-        header.push(("Configuration".to_string(), chosen));
-    }
-
-    header.push(("State".to_string(), state_of(events).label().to_string()));
-
-    if let Some(elapsed) = elapsed(events) {
-        header.push(("Elapsed".to_string(), elapsed));
-    }
-
-    header
 }
 
 /// One row of the timeline.
@@ -343,9 +423,10 @@ fn call_summary(events: &[Event], call_id: u64) -> CallSummary {
     let mut pieces: Vec<(u32, String)> = Vec::new();
     let mut tokens = 0u32;
     let mut elapsed_ms = 0u64;
-    let mut tokens_per_second = 0.0f64;
+    let mut tokens_per_second: Option<f64> = None;
     let mut finished = false;
     let mut error = None;
+    let mut timings = None;
 
     for event in events {
         match &event.kind {
@@ -378,6 +459,10 @@ fn call_summary(events: &[Event], call_id: u64) -> CallSummary {
                 call_id: id,
                 reason,
             } if *id == call_id => error = Some(reason.clone()),
+            EventKind::CallTimed {
+                call_id: id,
+                timings: measured,
+            } if *id == call_id => timings = Some(*measured),
             _ => {}
         }
     }
@@ -395,6 +480,7 @@ fn call_summary(events: &[Event], call_id: u64) -> CallSummary {
         tokens_per_second,
         finished,
         error,
+        timings,
     }
 }
 
@@ -429,6 +515,7 @@ fn call_id_of(kind: &EventKind) -> Option<u64> {
         EventKind::CallStarted { call_id, .. }
         | EventKind::Token { call_id, .. }
         | EventKind::CallFinished { call_id, .. }
+        | EventKind::CallTimed { call_id, .. }
         | EventKind::CallFailed { call_id, .. } => Some(*call_id),
         _ => None,
     }
@@ -437,19 +524,6 @@ fn call_id_of(kind: &EventKind) -> Option<u64> {
 /// The first value of a kind in the events, when there is one.
 fn first_string(events: &[Event], pick: impl Fn(&EventKind) -> Option<String>) -> Option<String> {
     events.iter().find_map(|event| pick(&event.kind))
-}
-
-/// How long the trace ran, from its first event to its last one.
-fn elapsed(events: &[Event]) -> Option<String> {
-    let first = events.first()?.at;
-    let last = events.last()?.at;
-    let span = last.duration_since(first).ok()?;
-    let millis = span.as_millis();
-    if millis < 1000 {
-        Some(format!("{millis} ms"))
-    } else {
-        Some(format!("{:.3} s", span.as_secs_f64()))
-    }
 }
 
 /// The clock time of a moment, in UTC.
@@ -506,4 +580,184 @@ fn source_label(source: &SourceKind) -> &'static str {
         SourceKind::HuggingFaceRepositoryListing => "a repository listing",
         SourceKind::Url => "a URL",
     }
+}
+
+/// The facts of a session, as the window shows them.
+///
+/// Every number is a measurement the product took. A fact that was not
+/// measured reads "not measured": it is never a zero pretending to be one.
+pub fn session_stats(report: &SessionReport) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    rows.push(("Model".to_string(), report.model_id()));
+    rows.push((
+        "State".to_string(),
+        if report.ready {
+            "Ready".to_string()
+        } else if report.failure.is_some() {
+            "Failed".to_string()
+        } else {
+            "Loading".to_string()
+        },
+    ));
+    rows.push((
+        "Backend".to_string(),
+        report
+            .backend
+            .clone()
+            .unwrap_or_else(|| NOT_MEASURED.to_string()),
+    ));
+    rows.push((
+        "Architecture".to_string(),
+        report
+            .architecture
+            .clone()
+            .unwrap_or_else(|| NOT_MEASURED.to_string()),
+    ));
+    rows.push((
+        "Quantisation".to_string(),
+        report
+            .quantisation
+            .clone()
+            .unwrap_or_else(|| NOT_MEASURED.to_string()),
+    ));
+    rows.push((
+        "Context".to_string(),
+        report
+            .context
+            .map(|context| context.to_string())
+            .unwrap_or_else(|| NOT_MEASURED.to_string()),
+    ));
+    rows.push((
+        "Device bytes".to_string(),
+        report
+            .device_bytes
+            .map(|bytes| bytes.to_string())
+            .unwrap_or_else(|| NOT_MEASURED.to_string()),
+    ));
+    rows.push(("Calls".to_string(), report.calls.to_string()));
+    rows.push((
+        "Prompt tokens".to_string(),
+        report.prompt_tokens.to_string(),
+    ));
+    rows.push((
+        "Generated tokens".to_string(),
+        report.generated_tokens.to_string(),
+    ));
+    if let Some(call) = report.last_call {
+        for (label, value) in call_measurements(&Timings::measured(&call)) {
+            rows.push((label, value));
+        }
+    }
+    if let Some(calibration) = &report.calibration {
+        for (label, value) in calibration_rows(calibration) {
+            rows.push((label, value));
+        }
+    }
+    rows
+}
+
+/// The measurements of a call, as the window shows them.
+///
+/// A number that was not measured reads "not measured": it is never a zero
+/// pretending to be one.
+pub fn call_measurements(timings: &Timings) -> Vec<(String, String)> {
+    vec![
+        (
+            "Prompt tokens".to_string(),
+            count(timings.prompt_tokens),
+        ),
+        ("Prefill".to_string(), millis(timings.prefill_ms)),
+        (
+            "Prefill rate".to_string(),
+            rate_text(timings.prefill_tokens_per_second),
+        ),
+        (
+            "Decode tokens".to_string(),
+            count(timings.completion_tokens),
+        ),
+        ("Decode".to_string(), millis(timings.decode_ms)),
+        (
+            "Decode rate".to_string(),
+            rate_text(timings.decode_tokens_per_second),
+        ),
+        ("Total".to_string(), millis(timings.total_ms)),
+    ]
+}
+
+/// The decision of the tuner, as the window shows it.
+pub fn calibration_rows(calibration: &Calibration) -> Vec<(String, String)> {
+    vec![
+        (
+            "Configuration".to_string(),
+            calibration.chosen.clone(),
+        ),
+        (
+            "Calibration rate".to_string(),
+            rate_text(calibration.tokens_per_second),
+        ),
+        (
+            "Calibration reason".to_string(),
+            calibration.reason.clone(),
+        ),
+    ]
+}
+
+/// The numbers of a reply, as the window shows them under the message.
+///
+/// A number that was not measured is not in the line at all: the line holds
+/// what was measured and nothing else.
+pub fn reply_measurements(timings: &Timings) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(tokens) = timings.completion_tokens {
+        parts.push(format!("{tokens} tokens"));
+    }
+    if let Some(rate) = timings.decode_tokens_per_second {
+        parts.push(format!("{rate:.1} tok/s"));
+    }
+    if let Some(prefill) = timings.prefill_ms {
+        parts.push(format!("prefill {prefill:.1} ms"));
+    }
+    if let Some(prompt) = timings.prompt_tokens {
+        parts.push(format!("{prompt} prompt tokens"));
+    }
+    parts
+}
+
+/// A count that was measured.
+fn count(value: Option<u32>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => NOT_MEASURED.to_string(),
+    }
+}
+
+/// A duration that was measured.
+fn millis(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{value:.1} ms"),
+        None => NOT_MEASURED.to_string(),
+    }
+}
+
+/// A rate that was measured.
+fn rate_text(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{value:.2} tok/s"),
+        None => NOT_MEASURED.to_string(),
+    }
+}
+
+/// A long text, shortened in the middle.
+///
+/// A path that is too long for its place is cut in the middle, so that the
+/// file name and the directory it is in both stay readable.
+pub fn shorten(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max || max < 5 {
+        return text.to_string();
+    }
+    let keep = (max - 1) / 2;
+    let head: String = text.chars().take(keep).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(keep)).collect();
+    format!("{head}…{tail}")
 }

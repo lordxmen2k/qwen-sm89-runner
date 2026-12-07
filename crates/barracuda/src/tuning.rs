@@ -139,6 +139,46 @@ fn reserve(free: u64) -> u64 {
     (free / 20).max(MIN_RESERVE)
 }
 
+/// Whether the CPU reference candidates must be measured.
+///
+/// The CPU reference backend is the oracle: it is always there, and it is
+/// slow. A measurement of it takes tens of seconds, and the calibration of
+/// every context of the ladder takes minutes. It is measured only when no
+/// CUDA candidate produced a measurement, because a candidate that was not
+/// measured cannot be chosen, and a CUDA candidate that was measured can.
+///
+/// The candidates carry their own measurement, so the policy reads only what
+/// was really measured.
+pub fn needs_cpu_measurement(candidates: &[Candidate]) -> bool {
+    !candidates.iter().any(|candidate| {
+        candidate.backend == BackendChoice::Cuda
+            && candidate.fits
+            && candidate.measured_tps.is_some()
+    })
+}
+
+/// The reason the CPU reference candidates were not measured.
+///
+/// The reason names the measurement that made them unnecessary, so the trace
+/// says why a measurement was not taken.
+pub fn cpu_skipped_reason(candidates: &[Candidate]) -> Option<String> {
+    let best = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.backend == BackendChoice::Cuda
+                && candidate.fits
+                && candidate.measured_tps.is_some()
+        })
+        .filter_map(|candidate| candidate.measured_tps)
+        .fold(None::<f64>, |best, rate| match best {
+            Some(current) if current >= rate => Some(current),
+            _ => Some(rate),
+        })?;
+    Some(format!(
+        "no CPU candidate was measured: a CUDA candidate fits and measured {best:.2} tok/s"
+    ))
+}
+
 /// The pure selection function.
 ///
 /// The candidate with the highest measured rate wins, among the candidates

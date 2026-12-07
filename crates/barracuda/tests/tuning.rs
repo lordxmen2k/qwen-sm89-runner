@@ -1,8 +1,21 @@
 use barracuda::hardware::{GpuInfo, Hardware, HostInfo};
 use barracuda::tuning::{
-    candidates, choose, BackendChoice, Candidate, TuningError, ATTENTION_POSITION_CAP,
+    candidates, choose, cpu_skipped_reason, needs_cpu_measurement, BackendChoice, Candidate,
+    TuningError, ATTENTION_POSITION_CAP,
 };
 use model::MemoryPlan;
+
+/// A candidate of a backend.
+fn on(backend: BackendChoice, fits: bool, tps: Option<f64>) -> Candidate {
+    Candidate {
+        name: format!("{} ctx 2048", backend.as_str()),
+        backend,
+        ctx: 2048,
+        vram_budget_bytes: 1 << 30,
+        fits,
+        measured_tps: tps,
+    }
+}
 
 fn c(name: &str, fits: bool, tps: Option<f64>) -> Candidate {
     Candidate {
@@ -130,5 +143,41 @@ fn the_fit_of_a_candidate_is_the_answer_of_the_planner() {
     assert!(
         list.iter().all(|candidate| !candidate.fits),
         "a context the planner cannot plan does not fit"
+    );
+}
+
+#[test]
+fn the_cpu_candidates_are_not_measured_when_a_cuda_candidate_was_measured() {
+    let list = vec![
+        on(BackendChoice::Cuda, true, Some(9.94)),
+        on(BackendChoice::CpuRef, true, None),
+    ];
+    assert!(
+        !needs_cpu_measurement(&list),
+        "a measured CUDA candidate makes the slow CPU measurement unnecessary"
+    );
+}
+
+#[test]
+fn the_cpu_candidates_are_measured_when_no_cuda_candidate_was_measured() {
+    let list = vec![
+        on(BackendChoice::Cuda, true, None),
+        on(BackendChoice::Cuda, false, Some(9.94)),
+        on(BackendChoice::CpuRef, true, None),
+    ];
+    assert!(
+        needs_cpu_measurement(&list),
+        "a CUDA candidate that does not fit, or that was not measured, leaves the CPU ones needed"
+    );
+}
+
+#[test]
+fn the_reason_of_a_skipped_measurement_names_the_measurement() {
+    let list = vec![on(BackendChoice::Cuda, true, Some(9.94))];
+    let reason = cpu_skipped_reason(&list).expect("the reason is there");
+    assert!(reason.contains("9.94"), "the reason names the rate: {reason}");
+    assert!(
+        reason.contains("no CPU candidate was measured"),
+        "the reason says what was not done: {reason}"
     );
 }

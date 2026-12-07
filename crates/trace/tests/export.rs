@@ -73,7 +73,7 @@ fn a_whole_number_keeps_its_fractional_part() {
         call_id: 1,
         tokens: 10,
         elapsed_ms: 1000,
-        tokens_per_second: 10.0,
+        tokens_per_second: Some(10.0),
     }));
     assert!(line.contains("\"tokens_per_second\":10.0"), "bad line: {line}");
 }

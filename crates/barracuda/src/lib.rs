@@ -8,15 +8,19 @@
 //! application and the headless modes that print what the product knows.
 
 pub mod branding;
+pub mod chat;
 pub mod download;
 pub mod error;
 pub mod hardware;
 pub mod persist;
+pub mod remote;
 pub mod runtime;
+pub mod server;
 pub mod tuning;
 pub mod ui;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::BarracudaError;
 
@@ -36,6 +40,18 @@ pub fn run_gui() -> Result<(), BarracudaError> {
         .map(|window| (window.width, window.height))
         .unwrap_or(ui::app::DEFAULT_WINDOW);
 
+    // The endpoint of the product starts with the window, on a thread of its
+    // own: the window never waits for it.
+    let runtime = Arc::new(runtime::Runtime::new());
+    let endpoint = server::Endpoint::from_env();
+    let (server, server_problem) = match endpoint {
+        Ok(endpoint) => match server::Server::start(Arc::clone(&runtime), endpoint) {
+            Ok(server) => (Some(server), None),
+            Err(e) => (None, Some(e.to_string())),
+        },
+        Err(e) => (None, Some(e.to_string())),
+    };
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(branding::PRODUCT_NAME)
@@ -53,6 +69,9 @@ pub fn run_gui() -> Result<(), BarracudaError> {
         Box::new(
             move |_cc| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(Box::new(ui::app::BarracudaApp::new(
+                    runtime,
+                    server,
+                    server_problem,
                     startup.settings,
                     settings_path,
                     startup.problem,
@@ -129,5 +148,46 @@ pub fn run_legal_check() -> Result<(), BarracudaError> {
 /// Prints the version line.
 pub fn run_version() -> Result<(), BarracudaError> {
     println!("{}", branding::version_line());
+    Ok(())
+}
+
+/// Serves the endpoint of the product until the process is interrupted.
+///
+/// The model the settings name is loaded — or the built-in default — and the
+/// endpoint serves it. The base URL is the first line of the output, so a
+/// script finds the port of the endpoint without reading the window.
+///
+/// The endpoint takes no flag: it uses the configuration the tuner of the
+/// product chose. The only thing an operator can say is where it listens, and
+/// that is the environment variable `BARRACUDA_PORT`.
+pub fn run_serve() -> Result<(), BarracudaError> {
+    let settings_path = persist::default_settings_path();
+    let (settings, problem) = match persist::Settings::load(&settings_path) {
+        Ok(settings) => (settings, None),
+        Err(e) => (persist::Settings::default(), Some(e.to_string())),
+    };
+    if let Some(problem) = problem {
+        eprintln!("barracuda: {problem}");
+    }
+
+    let model = persist::startup_model(&settings);
+    let runtime = Arc::new(runtime::Runtime::new());
+    runtime.load(&model);
+
+    let endpoint = server::Endpoint::from_env()
+        .map_err(|e| BarracudaError::Message(e.to_string()))?;
+    let server = server::Server::start(Arc::clone(&runtime), endpoint)
+        .map_err(|e| BarracudaError::Message(e.to_string()))?;
+
+    // The first line is the URL the endpoint really bound.
+    println!("{}", server.base_url());
+    println!("barracuda: serving {model} at {}", server.base_url());
+
+    // The endpoint runs until the process is interrupted.
+    let (keep_alive, wait) = std::sync::mpsc::channel::<()>();
+    let _ = wait.recv();
+    drop(keep_alive);
+
+    runtime.shutdown();
     Ok(())
 }

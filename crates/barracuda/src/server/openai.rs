@@ -1,0 +1,497 @@
+//! The shapes of the OpenAI API.
+//!
+//! The endpoint of the product speaks the dialect of the OpenAI API: the
+//! requests it reads and the bodies it writes have the names and the fields
+//! of that API, so a client that already knows it needs nothing new.
+//!
+//! A number the server did not measure is `null`, never a zero pretending to
+//! be a measurement.
+
+use qwen_sm89_runner::json::JsonValue;
+
+use crate::chat::{Message, Role, Timings};
+
+/// The request of a chat completion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRequest {
+    /// The model the client asked for.
+    pub model: Option<String>,
+    /// The turns of the conversation.
+    pub messages: Vec<Message>,
+    /// How many tokens the reply may hold.
+    pub max_tokens: Option<usize>,
+    /// The temperature of the sampler.
+    pub temperature: Option<f32>,
+    /// The top-p of the sampler.
+    pub top_p: Option<f32>,
+    /// The top-k of the sampler.
+    pub top_k: Option<u32>,
+    /// The seed of the sampler.
+    pub seed: Option<u64>,
+    /// Whether the reply is streamed.
+    pub stream: bool,
+}
+
+/// The request of a completion: the prompt form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionRequest {
+    /// The model the client asked for.
+    pub model: Option<String>,
+    /// The prompt of the completion.
+    pub prompt: String,
+    /// How many tokens the reply may hold.
+    pub max_tokens: Option<usize>,
+    /// The temperature of the sampler.
+    pub temperature: Option<f32>,
+    /// The top-p of the sampler.
+    pub top_p: Option<f32>,
+    /// The top-k of the sampler.
+    pub top_k: Option<u32>,
+    /// The seed of the sampler.
+    pub seed: Option<u64>,
+    /// Whether the reply is streamed.
+    pub stream: bool,
+}
+
+/// Reads the request of a chat completion.
+pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
+    let value = parse_body(body)?;
+    let messages = match value.get("messages") {
+        Some(JsonValue::Array(items)) => items.clone(),
+        Some(_) => return Err("the messages of the request are not a list".to_string()),
+        None => return Err("the request has no messages".to_string()),
+    };
+    if messages.is_empty() {
+        return Err("the request has no messages".to_string());
+    }
+    let mut turns = Vec::with_capacity(messages.len());
+    for item in &messages {
+        let Some(role) = item.get("role").and_then(|role| role.as_str()) else {
+            return Err("a message of the request has no role".to_string());
+        };
+        let Some(role) = Role::parse(role) else {
+            return Err(format!("the role {role:?} is not one the product knows"));
+        };
+        let Some(content) = item.get("content") else {
+            return Err("a message of the request has no content".to_string());
+        };
+        let Some(content) = content.as_str() else {
+            return Err("the content of a message of the request is not a string".to_string());
+        };
+        turns.push(Message::new(role, content));
+    }
+
+    Ok(ChatRequest {
+        model: optional_string(&value, "model")?,
+        messages: turns,
+        max_tokens: optional_usize(&value, "max_tokens")?,
+        temperature: optional_f32(&value, "temperature")?,
+        top_p: optional_f32(&value, "top_p")?,
+        top_k: optional_u32(&value, "top_k")?,
+        seed: optional_u64(&value, "seed")?,
+        stream: optional_bool(&value, "stream")?.unwrap_or(false),
+    })
+}
+
+/// Reads the request of a completion: the prompt form.
+pub fn parse_completion_request(body: &str) -> Result<CompletionRequest, String> {
+    let value = parse_body(body)?;
+    let Some(prompt) = value.get("prompt") else {
+        return Err("the request has no prompt".to_string());
+    };
+    let Some(prompt) = prompt.as_str() else {
+        return Err("the prompt of the request is not a string".to_string());
+    };
+    if prompt.is_empty() {
+        return Err("the prompt of the request is empty".to_string());
+    }
+    Ok(CompletionRequest {
+        model: optional_string(&value, "model")?,
+        prompt: prompt.to_string(),
+        max_tokens: optional_usize(&value, "max_tokens")?,
+        temperature: optional_f32(&value, "temperature")?,
+        top_p: optional_f32(&value, "top_p")?,
+        top_k: optional_u32(&value, "top_k")?,
+        seed: optional_u64(&value, "seed")?,
+        stream: optional_bool(&value, "stream")?.unwrap_or(false),
+    })
+}
+
+/// The body of a chat completion.
+pub fn chat_completion(
+    id: &str,
+    created: u64,
+    model: &str,
+    content: &str,
+    finish_reason: &str,
+    timings: &Timings,
+) -> String {
+    JsonValue::Object(vec![
+        ("id".to_string(), JsonValue::String(id.to_string())),
+        (
+            "object".to_string(),
+            JsonValue::String("chat.completion".to_string()),
+        ),
+        ("created".to_string(), JsonValue::Number(created as f64)),
+        ("model".to_string(), JsonValue::String(model.to_string())),
+        (
+            "choices".to_string(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                ("index".to_string(), JsonValue::Number(0.0)),
+                (
+                    "message".to_string(),
+                    JsonValue::Object(vec![
+                        (
+                            "role".to_string(),
+                            JsonValue::String("assistant".to_string()),
+                        ),
+                        (
+                            "content".to_string(),
+                            JsonValue::String(content.to_string()),
+                        ),
+                    ]),
+                ),
+                (
+                    "finish_reason".to_string(),
+                    JsonValue::String(finish_reason.to_string()),
+                ),
+            ])]),
+        ),
+        ("usage".to_string(), usage(timings)),
+        ("timings".to_string(), timings_object(timings)),
+    ])
+    .write()
+}
+
+/// The body of a completion: the prompt form.
+pub fn completion(
+    id: &str,
+    created: u64,
+    model: &str,
+    text: &str,
+    finish_reason: &str,
+    timings: &Timings,
+) -> String {
+    JsonValue::Object(vec![
+        ("id".to_string(), JsonValue::String(id.to_string())),
+        (
+            "object".to_string(),
+            JsonValue::String("text_completion".to_string()),
+        ),
+        ("created".to_string(), JsonValue::Number(created as f64)),
+        ("model".to_string(), JsonValue::String(model.to_string())),
+        (
+            "choices".to_string(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                ("index".to_string(), JsonValue::Number(0.0)),
+                ("text".to_string(), JsonValue::String(text.to_string())),
+                (
+                    "finish_reason".to_string(),
+                    JsonValue::String(finish_reason.to_string()),
+                ),
+            ])]),
+        ),
+        ("usage".to_string(), usage(timings)),
+        ("timings".to_string(), timings_object(timings)),
+    ])
+    .write()
+}
+
+/// One chunk of a streamed chat completion.
+///
+/// The last chunk of a stream carries the finish reason and the numbers of
+/// the reply, so that a client that reads the whole stream knows everything
+/// the non-streaming answer holds.
+pub fn chat_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    content: Option<&str>,
+    finish_reason: Option<&str>,
+    timings: Option<&Timings>,
+) -> String {
+    let mut choice = vec![("index".to_string(), JsonValue::Number(0.0))];
+    let delta = match content {
+        Some(text) => JsonValue::Object(vec![(
+            "content".to_string(),
+            JsonValue::String(text.to_string()),
+        )]),
+        None => JsonValue::Object(Vec::new()),
+    };
+    choice.push(("delta".to_string(), delta));
+    choice.push((
+        "finish_reason".to_string(),
+        match finish_reason {
+            Some(reason) => JsonValue::String(reason.to_string()),
+            None => JsonValue::Null,
+        },
+    ));
+
+    let mut members = vec![
+        ("id".to_string(), JsonValue::String(id.to_string())),
+        (
+            "object".to_string(),
+            JsonValue::String("chat.completion.chunk".to_string()),
+        ),
+        ("created".to_string(), JsonValue::Number(created as f64)),
+        ("model".to_string(), JsonValue::String(model.to_string())),
+        ("choices".to_string(), JsonValue::Array(vec![JsonValue::Object(choice)])),
+    ];
+    if let Some(timings) = timings {
+        members.push(("usage".to_string(), usage(timings)));
+        members.push(("timings".to_string(), timings_object(timings)));
+    }
+    JsonValue::Object(members).write()
+}
+
+/// One chunk of a streamed completion: the prompt form.
+pub fn completion_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    text: Option<&str>,
+    finish_reason: Option<&str>,
+    timings: Option<&Timings>,
+) -> String {
+    let mut members = vec![
+        ("id".to_string(), JsonValue::String(id.to_string())),
+        (
+            "object".to_string(),
+            JsonValue::String("text_completion".to_string()),
+        ),
+        ("created".to_string(), JsonValue::Number(created as f64)),
+        ("model".to_string(), JsonValue::String(model.to_string())),
+        (
+            "choices".to_string(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                ("index".to_string(), JsonValue::Number(0.0)),
+                (
+                    "text".to_string(),
+                    JsonValue::String(text.unwrap_or("").to_string()),
+                ),
+                (
+                    "finish_reason".to_string(),
+                    match finish_reason {
+                        Some(reason) => JsonValue::String(reason.to_string()),
+                        None => JsonValue::Null,
+                    },
+                ),
+            ])]),
+        ),
+    ];
+    if let Some(timings) = timings {
+        members.push(("usage".to_string(), usage(timings)));
+        members.push(("timings".to_string(), timings_object(timings)));
+    }
+    JsonValue::Object(members).write()
+}
+
+/// The usage of a reply.
+pub fn usage(timings: &Timings) -> JsonValue {
+    JsonValue::Object(vec![
+        (
+            "prompt_tokens".to_string(),
+            count(timings.prompt_tokens),
+        ),
+        (
+            "completion_tokens".to_string(),
+            count(timings.completion_tokens),
+        ),
+        ("total_tokens".to_string(), count(timings.total_tokens)),
+    ])
+}
+
+/// The measurements of a reply.
+pub fn timings_object(timings: &Timings) -> JsonValue {
+    JsonValue::Object(vec![
+        ("prefill_ms".to_string(), measure(timings.prefill_ms)),
+        (
+            "prefill_tokens_per_second".to_string(),
+            measure(timings.prefill_tokens_per_second),
+        ),
+        ("decode_ms".to_string(), measure(timings.decode_ms)),
+        (
+            "decode_tokens_per_second".to_string(),
+            measure(timings.decode_tokens_per_second),
+        ),
+        ("total_ms".to_string(), measure(timings.total_ms)),
+    ])
+}
+
+/// A count that was measured, or `null`.
+fn count(value: Option<u32>) -> JsonValue {
+    match value {
+        Some(value) => JsonValue::Number(value as f64),
+        None => JsonValue::Null,
+    }
+}
+
+/// A measurement that was taken, or `null`.
+fn measure(value: Option<f64>) -> JsonValue {
+    match value {
+        Some(value) if value.is_finite() => JsonValue::Number(value),
+        _ => JsonValue::Null,
+    }
+}
+
+/// The body of a request, as a JSON value.
+fn parse_body(body: &str) -> Result<JsonValue, String> {
+    if body.trim().is_empty() {
+        return Err("the request has no body".to_string());
+    }
+    qwen_sm89_runner::json::parse(body)
+        .map_err(|e| format!("the body of the request is not valid JSON: {e}"))
+}
+
+/// A member of an object, when it is a string.
+fn optional_string(value: &JsonValue, key: &str) -> Result<Option<String>, String> {
+    match value.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("the member {key:?} of the request is not a string")),
+    }
+}
+
+/// A member of an object, when it is a number.
+fn optional_f64(value: &JsonValue, key: &str) -> Result<Option<f64>, String> {
+    match value.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(number)) => Ok(Some(*number)),
+        Some(_) => Err(format!("the member {key:?} of the request is not a number")),
+    }
+}
+
+/// A member of an object, when it is a number the sampler takes.
+fn optional_f32(value: &JsonValue, key: &str) -> Result<Option<f32>, String> {
+    Ok(optional_f64(value, key)?.map(|number| number as f32))
+}
+
+/// A member of an object, when it is a whole number.
+fn optional_usize(value: &JsonValue, key: &str) -> Result<Option<usize>, String> {
+    match optional_f64(value, key)? {
+        None => Ok(None),
+        Some(number) if number < 0.0 => {
+            Err(format!("the member {key:?} of the request is negative"))
+        }
+        Some(number) => Ok(Some(number as usize)),
+    }
+}
+
+/// A member of an object, when it is a whole number.
+fn optional_u32(value: &JsonValue, key: &str) -> Result<Option<u32>, String> {
+    match optional_f64(value, key)? {
+        None => Ok(None),
+        Some(number) if number < 0.0 => {
+            Err(format!("the member {key:?} of the request is negative"))
+        }
+        Some(number) => Ok(Some(number as u32)),
+    }
+}
+
+/// A member of an object, when it is a whole number.
+fn optional_u64(value: &JsonValue, key: &str) -> Result<Option<u64>, String> {
+    match optional_f64(value, key)? {
+        None => Ok(None),
+        Some(number) if number < 0.0 => {
+            Err(format!("the member {key:?} of the request is negative"))
+        }
+        Some(number) => Ok(Some(number as u64)),
+    }
+}
+
+/// A member of an object, when it is a boolean.
+fn optional_bool(value: &JsonValue, key: &str) -> Result<Option<bool>, String> {
+    match value.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("the member {key:?} of the request is not a boolean")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_request_is_read() {
+        let request = parse_chat_request(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8,
+                "temperature":0.5,"top_p":0.9,"top_k":20,"seed":7,"stream":true}"#,
+        )
+        .expect("the request is read");
+        assert_eq!(request.model.as_deref(), Some("m"));
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(request.messages[0].role, Role::User);
+        assert_eq!(request.messages[0].content, "hi");
+        assert_eq!(request.max_tokens, Some(8));
+        assert_eq!(request.temperature, Some(0.5));
+        assert_eq!(request.top_p, Some(0.9));
+        assert_eq!(request.top_k, Some(20));
+        assert_eq!(request.seed, Some(7));
+        assert!(request.stream);
+    }
+
+    #[test]
+    fn a_request_without_messages_is_refused() {
+        assert!(parse_chat_request(r#"{"model":"m"}"#).is_err());
+        assert!(parse_chat_request(r#"{"messages":[]}"#).is_err());
+        assert!(parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#).is_err());
+        assert!(parse_chat_request(r#"{"messages":[{"role":"user"}]}"#).is_err());
+        assert!(parse_chat_request(r#"{"messages":[{"role":"tool","content":"x"}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_refused() {
+        assert!(parse_chat_request("{not json").is_err());
+        assert!(parse_chat_request("").is_err());
+    }
+
+    #[test]
+    fn a_member_of_the_wrong_type_is_refused() {
+        assert!(parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":"8"}"#).is_err());
+        assert!(parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"stream":"yes"}"#).is_err());
+        assert!(parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"model":7}"#).is_err());
+    }
+
+    #[test]
+    fn a_number_that_was_not_measured_is_null() {
+        let timings = Timings::default();
+        let body = chat_completion("id", 1, "m", "hi", "stop", &timings);
+        let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
+        let usage = value.get("usage").expect("the body holds a usage");
+        assert_eq!(usage.get("prompt_tokens"), Some(&JsonValue::Null));
+        assert_eq!(
+            usage.get("completion_tokens"),
+            Some(&JsonValue::Null)
+        );
+        let timings = value.get("timings").expect("the body holds the timings");
+        assert_eq!(timings.get("prefill_ms"), Some(&JsonValue::Null));
+        assert_eq!(
+            timings.get("decode_tokens_per_second"),
+            Some(&JsonValue::Null)
+        );
+    }
+
+    #[test]
+    fn the_last_chunk_of_a_stream_carries_the_numbers() {
+        let timings = Timings {
+            prompt_tokens: Some(4),
+            completion_tokens: Some(2),
+            total_tokens: Some(6),
+            ..Timings::default()
+        };
+        let chunk = chat_chunk("id", 1, "m", None, Some("stop"), Some(&timings));
+        let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
+        assert_eq!(
+            value
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|f| f.as_str()),
+            Some("stop")
+        );
+        let usage = value.get("usage").expect("the chunk holds a usage");
+        assert_eq!(usage.get("total_tokens").and_then(|t| t.as_f64()), Some(6.0));
+    }
+}
