@@ -80,13 +80,25 @@ pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 720.0);
 
 /// The smallest the window may be.
 ///
-/// The size is the smallest one at which the log and the conversation still
-/// sit side by side and the facts still fit above them. A smaller window would
-/// stack the two panels and push the field a message is typed in off the
-/// bottom, so the product says what it needs instead of showing a window whose
-/// chat cannot be reached. `the_smallest_window_shows_both_panels` keeps the
+/// The size is the smallest one at which the three rows of a trace — the
+/// facts, the conversation and the log — still get the smallest heights they
+/// need. A smaller window would squeeze the conversation until the field a
+/// message is typed in leaves the screen, so the product says what it needs
+/// instead of showing a window whose chat cannot be reached.
+/// `the_smallest_window_leaves_room_for_every_row_of_a_trace` keeps the
 /// arithmetic honest.
 pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
+
+/// The height the top bar and the margins of the central panel take.
+///
+/// Measured on the running window: the top bar is three rows of text and a
+/// field, and the central panel has a margin of its own.
+#[cfg(test)]
+const WINDOW_CHROME: f32 = 100.0;
+
+/// The vertical gap egui puts between two widgets of the theme.
+#[cfg(test)]
+const WINDOW_ITEM_SPACING: f32 = 6.0;
 
 /// The settings the product starts with, and the problem with them.
 pub struct Startup {
@@ -228,8 +240,6 @@ pub struct BarracudaApp {
     tabs: Vec<Tab>,
     /// The model reference the user types.
     model_input: String,
-    /// The prompt the user types.
-    prompt: String,
     /// Whether the model of the settings has been loaded.
     started: bool,
     /// Whether the About window is open.
@@ -309,7 +319,6 @@ impl BarracudaApp {
             selected: 0,
             tabs: Vec::new(),
             model_input,
-            prompt: String::new(),
             started: false,
             // The About panel is opened by the button of the top bar: a
             // window that opens on every start covers the work.
@@ -721,7 +730,6 @@ impl BarracudaApp {
         let summary = self.tabs[index].summary.clone();
         let detail = self.tabs[index].detail.clone();
         let report = self.runtime.report(id);
-        let prompt = &mut self.prompt;
         let tab = &mut self.tabs[index];
         let chat = &mut tab.chat;
         let follow = &mut tab.follow;
@@ -734,7 +742,6 @@ impl BarracudaApp {
                 &summary,
                 &detail,
                 report.as_ref(),
-                prompt,
                 &mut chat.conversation,
                 &mut chat.input,
                 follow,
@@ -763,7 +770,7 @@ impl BarracudaApp {
                             .color(palette.dim),
                     );
                     ui.add_space(4.0);
-                    egui::Frame::group(ui.style())
+                    theme::panel(ui.style(), &palette)
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new("Base URL").color(palette.dim));
@@ -908,12 +915,6 @@ impl BarracudaApp {
     /// What the application does with an action of the tab of a trace.
     fn apply(&mut self, action: Action, id: TraceId) {
         match action {
-            Action::Call(prompt) => {
-                match self.runtime.call(id, &prompt, window_params()) {
-                    Ok(()) => self.notice = None,
-                    Err(e) => self.notice = Some(e.to_string()),
-                }
-            }
             Action::Chat(message) => self.send_chat(id, &message),
             Action::ClearChat => {
                 if let Some(index) = self.index_of(id) {
@@ -936,7 +937,7 @@ impl BarracudaApp {
             Action::Chat(message) => self.send_client(&message),
             Action::ClearChat => self.client.chat.conversation.clear(),
             Action::ClientConnect => self.probe_client(),
-            Action::Call(_) | Action::Follow => {}
+            Action::Follow => {}
         }
     }
 
@@ -1255,7 +1256,7 @@ fn startup_model(settings: &Settings) -> String {
 mod tests {
     use super::{
         client_request, drain_one, model_field_width, startup_model, BarracudaApp, ClientTurn, Turn,
-        DEFAULT_WINDOW, MIN_WINDOW, SIDEBAR_WIDTH,
+        DEFAULT_WINDOW, MIN_WINDOW, WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::endpoint_client;
@@ -1267,16 +1268,16 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn the_smallest_window_shows_both_panels_side_by_side() {
-        // The area of the tabs is the window minus the sidebar and the margin
-        // of the central panel, and the log and the conversation need their own
-        // smallest widths and the gap between them. A window smaller than this
-        // stacks the two panels, which pushes the field a message is typed in
-        // off the bottom of a short window.
-        let central = MIN_WINDOW.0 - SIDEBAR_WIDTH - 16.0;
+    fn the_smallest_window_leaves_room_for_every_row_of_a_trace() {
+        // The rows of a trace are the facts, the conversation and the log, and
+        // each keeps a smallest height of its own, with the gaps between them.
+        // What is left of the height of the window goes to the top bar and to
+        // the margins of the central panel.
+        let rows = trace_tab::min_tab_height(WINDOW_ITEM_SPACING);
         assert!(
-            central >= trace_tab::MIN_CHAT_WIDTH + trace_tab::MIN_LOG_WIDTH + trace_tab::PANEL_GAP,
-            "the smallest window leaves {central} px for the log and the conversation"
+            MIN_WINDOW.1 - WINDOW_CHROME >= rows,
+            "the smallest window leaves {} px for rows that need {rows} px",
+            MIN_WINDOW.1 - WINDOW_CHROME
         );
         assert!(DEFAULT_WINDOW.0 >= MIN_WINDOW.0);
         assert!(DEFAULT_WINDOW.1 >= MIN_WINDOW.1);

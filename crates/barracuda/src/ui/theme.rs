@@ -72,48 +72,61 @@ pub struct Palette {
     pub warn: Color32,
     /// The colour of a failure.
     pub error: Color32,
+    /// The colour of the line a panel is drawn with.
+    pub line: Color32,
 }
 
-/// The dark palette.
+/// The radius every widget of the theme is drawn with.
+///
+/// One small radius for every widget is what makes the window read as one
+/// instrument instead of a set of parts.
+pub const RADIUS: f32 = 2.0;
+
+/// The dark palette: a deep blue field, cold light for the text and a cyan
+/// accent, so that what can be touched is the brightest thing on the screen.
 const DARK: Palette = Palette {
-    background: Color32::from_rgb(20, 23, 28),
-    panel: Color32::from_rgb(28, 32, 39),
-    text: Color32::from_rgb(232, 236, 242),
-    dim: Color32::from_rgb(152, 162, 179),
-    accent: Color32::from_rgb(76, 154, 255),
-    warn: Color32::from_rgb(229, 161, 58),
-    error: Color32::from_rgb(255, 107, 107),
+    background: Color32::from_rgb(4, 7, 13),
+    panel: Color32::from_rgb(11, 17, 28),
+    text: Color32::from_rgb(222, 234, 246),
+    dim: Color32::from_rgb(126, 146, 172),
+    accent: Color32::from_rgb(34, 211, 238),
+    warn: Color32::from_rgb(250, 178, 66),
+    error: Color32::from_rgb(255, 92, 124),
+    line: Color32::from_rgb(38, 62, 92),
 };
 
-/// The light palette.
+/// The light palette: the same instrument in daylight.
 const LIGHT: Palette = Palette {
-    background: Color32::from_rgb(255, 255, 255),
-    panel: Color32::from_rgb(242, 244, 247),
-    text: Color32::from_rgb(26, 29, 35),
-    dim: Color32::from_rgb(91, 100, 114),
-    accent: Color32::from_rgb(31, 111, 235),
+    background: Color32::from_rgb(244, 247, 251),
+    panel: Color32::from_rgb(255, 255, 255),
+    text: Color32::from_rgb(13, 20, 33),
+    dim: Color32::from_rgb(74, 90, 112),
+    accent: Color32::from_rgb(8, 112, 158),
     warn: Color32::from_rgb(150, 96, 0),
     error: Color32::from_rgb(192, 38, 38),
+    line: Color32::from_rgb(203, 213, 225),
 };
 
 /// The text styles of the theme: the name, the egui style, the family and
 /// the size in points.
 ///
 /// The families are egui's own. No font is bundled, so the binary carries no
-/// font licence question.
+/// font licence question. The headings and the buttons are written in the
+/// family a terminal writes in; the body is written in the proportional one,
+/// which is what a paragraph is read in.
 const TEXT_STYLES: [(&str, TextStyle, FontFamily, f32); 5] = [
     (
         "Heading",
         TextStyle::Heading,
-        FontFamily::Proportional,
+        FontFamily::Monospace,
         20.0,
     ),
     ("Body", TextStyle::Body, FontFamily::Proportional, 14.0),
     (
         "Button",
         TextStyle::Button,
-        FontFamily::Proportional,
-        14.0,
+        FontFamily::Monospace,
+        13.0,
     ),
     ("Small", TextStyle::Small, FontFamily::Proportional, 11.0),
     (
@@ -215,13 +228,18 @@ fn style_for(palette: &Palette, theme: Theme) -> egui::Style {
 }
 
 /// The visuals of one palette.
+///
+/// Every widget is drawn with the same small radius, and what the pointer
+/// touches lights up in the accent: the line of a hovered or pressed widget
+/// and the cursor of a text are the brightest thing on the screen.
 fn visuals_for(palette: &Palette, dark: bool) -> egui::Visuals {
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
-    visuals.panel_fill = palette.panel;
+    let radius = egui::Rounding::same(RADIUS);
+    visuals.panel_fill = palette.background;
     visuals.window_fill = palette.panel;
     visuals.faint_bg_color = palette.background;
     visuals.extreme_bg_color = palette.background;
@@ -235,12 +253,24 @@ fn visuals_for(palette: &Palette, dark: bool) -> egui::Visuals {
         70,
     );
     visuals.selection.stroke.color = palette.accent;
+    visuals.text_cursor.stroke.color = palette.accent;
+    visuals.window_rounding = radius;
+    visuals.menu_rounding = radius;
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, palette.line);
+    // A panel is a box of its own: the colour of a panel, the line of the
+    // theme and the radius every widget of the theme is drawn with.
     visuals.widgets.noninteractive.bg_fill = palette.panel;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, palette.line);
     visuals.widgets.noninteractive.fg_stroke.color = palette.text;
-    visuals.widgets.inactive.bg_fill = palette.panel;
+    visuals.widgets.noninteractive.rounding = radius;
+    visuals.widgets.inactive.bg_fill = palette.background;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, palette.line);
     visuals.widgets.inactive.fg_stroke.color = palette.dim;
+    visuals.widgets.inactive.rounding = radius;
     visuals.widgets.hovered.bg_fill = palette.panel;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
     visuals.widgets.hovered.fg_stroke.color = palette.text;
+    visuals.widgets.hovered.rounding = radius;
     // egui paints "strong" text with the colour of an active widget, so the
     // foreground of an active widget is the colour of every strong label of
     // the product — the product name, the model that is ready, the title of
@@ -250,11 +280,26 @@ fn visuals_for(palette: &Palette, dark: bool) -> egui::Visuals {
     // the foreground is the text, so both a pressed button and a strong label
     // are readable, and the accent moves to the outline that says "pressed".
     visuals.widgets.active.bg_fill = palette.background;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, palette.accent);
     visuals.widgets.active.fg_stroke.color = palette.text;
+    visuals.widgets.active.rounding = radius;
     visuals.widgets.open.bg_fill = palette.panel;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, palette.line);
     visuals.widgets.open.fg_stroke.color = palette.text;
+    visuals.widgets.open.rounding = radius;
     visuals
+}
+
+/// The frame of a panel of the product.
+///
+/// A panel is a box: it is filled with the colour of a panel and drawn with
+/// the line of the theme, so the panels of the window read as the parts of
+/// one instrument.
+pub fn panel(style: &egui::Style, palette: &Palette) -> egui::Frame {
+    egui::Frame::group(style)
+        .fill(palette.panel)
+        .stroke(egui::Stroke::new(1.0_f32, palette.line))
+        .rounding(egui::Rounding::same(RADIUS))
 }
 
 /// The WCAG relative-luminance contrast ratio between two colours.
@@ -397,5 +442,91 @@ mod tests {
             .iter()
             .any(|(name, _, size)| *name == "Body" && *size == 14.0));
         assert_eq!(applied.spacing, SPACING);
+    }
+
+    #[test]
+    fn a_panel_is_a_box_with_a_line_of_its_own() {
+        // A panel that is only a line around nothing reads as a form, not as
+        // an instrument: it is filled with the colour of a panel and drawn
+        // with the line of the theme.
+        for (choice, theme) in [
+            (ThemeChoice::Dark, Theme::Dark),
+            (ThemeChoice::Light, Theme::Light),
+        ] {
+            let p = palette(choice);
+            let style = style_for(&p, theme);
+            let frame = panel(&style, &p);
+            assert_eq!(frame.fill, p.panel, "{choice:?}");
+            assert_eq!(frame.stroke.color, p.line, "{choice:?}");
+            assert!(frame.stroke.width > 0.0, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn the_line_of_a_panel_is_seen_against_the_background_and_the_panel() {
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            let p = palette(choice);
+            assert!(
+                contrast_ratio(p.line, p.background) >= 1.2,
+                "{choice:?} the line is lost in the background"
+            );
+            assert!(
+                contrast_ratio(p.line, p.panel) >= 1.2,
+                "{choice:?} the line is lost in the panel"
+            );
+        }
+    }
+
+    #[test]
+    fn every_widget_of_the_theme_shares_one_small_radius() {
+        // One radius for every widget is what makes the window read as one
+        // instrument instead of a set of parts.
+        for (choice, theme) in [
+            (ThemeChoice::Dark, Theme::Dark),
+            (ThemeChoice::Light, Theme::Light),
+        ] {
+            let visuals = visuals_for(&palette(choice), theme == Theme::Dark);
+            let radius = egui::Rounding::same(RADIUS);
+            assert_eq!(visuals.widgets.noninteractive.rounding, radius, "{choice:?}");
+            assert_eq!(visuals.widgets.inactive.rounding, radius, "{choice:?}");
+            assert_eq!(visuals.widgets.hovered.rounding, radius, "{choice:?}");
+            assert_eq!(visuals.widgets.active.rounding, radius, "{choice:?}");
+            assert_eq!(visuals.widgets.open.rounding, radius, "{choice:?}");
+            assert_eq!(visuals.window_rounding, radius, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_pointer_touches_lights_up_in_the_accent() {
+        for (choice, theme) in [
+            (ThemeChoice::Dark, Theme::Dark),
+            (ThemeChoice::Light, Theme::Light),
+        ] {
+            let p = palette(choice);
+            let visuals = visuals_for(&p, theme == Theme::Dark);
+            assert_eq!(visuals.widgets.hovered.bg_stroke.color, p.accent, "{choice:?}");
+            assert_eq!(visuals.widgets.active.bg_stroke.color, p.accent, "{choice:?}");
+            assert_eq!(visuals.text_cursor.stroke.color, p.accent, "{choice:?}");
+            assert_eq!(visuals.selection.stroke.color, p.accent, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn the_buttons_and_the_headings_are_written_in_the_font_of_a_terminal() {
+        // The families are egui's own, so nothing is bundled: the monospace
+        // family is the one a terminal writes in.
+        let style = style_for(&palette(ThemeChoice::Dark), Theme::Dark);
+        assert_eq!(
+            style.text_styles[&TextStyle::Button].family,
+            FontFamily::Monospace
+        );
+        assert_eq!(
+            style.text_styles[&TextStyle::Heading].family,
+            FontFamily::Monospace
+        );
+        assert_eq!(
+            style.text_styles[&TextStyle::Body].family,
+            FontFamily::Proportional
+        );
     }
 }

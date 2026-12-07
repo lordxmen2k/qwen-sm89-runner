@@ -249,9 +249,24 @@ window, the models directory and the calibration.
 - **The top bar**: the product, the state of the session, the model that is
   ready, the base URL of the endpoint and the model to load.
 - **The sidebar**: one row per trace, newest first.
-- **One tab per load**: the facts of the session, what the detector found, the
-  numbers of the last call, the log that follows the newest line, a prompt for
-  a single call and a conversation.
+- **One tab per load**: three rows. The facts of the session, what the
+  detector found and the numbers of the last call; the conversation with the
+  model; and, as the last row, the log that follows the newest line. The
+  conversation stands above the log and each takes the whole width, so the log
+  never pushes the conversation aside.
+- **The input of a conversation**: a box of text of three rows that grows with
+  the message up to eight rows, and then scrolls inside itself. It takes the
+  whole width of the panel; Send and Clear stand together under it at the
+  right. Enter starts a new line; Ctrl+Enter sends, and the panel says so
+  under the field.
+- **How the height is shared**: the facts take their share of the height and
+  no more, so the conversation and the log always keep the smallest heights
+  they need. A session with many facts cannot squeeze the field a message is
+  typed in off the bottom of the window.
+- **The look**: one small radius for every widget, panels that are boxes with
+  a line of their own, a cyan accent for whatever the pointer touches, and
+  headings and buttons in the family a terminal writes in. The dark palette is
+  a deep blue field; the light one is the same instrument in daylight.
 - **Endpoints**: the base URL and every path, with a button to copy each.
 - **Endpoint client**: the window asking the endpoint of the product over HTTP,
   the way any other client would, so the endpoint is exercised from inside the
@@ -266,9 +281,9 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-380 passed, 0 failed, 28 ignored at the last code change, commit `bcd24a0`. The
-ignored tests need a card and the NVIDIA driver, or the real 35B model. One of
-them can be run on purpose:
+427 passed, 0 failed, 28 ignored at the last code change. The ignored tests need
+a card and the NVIDIA driver, or the real 35B model. One of them can be run on
+purpose:
 
 ```powershell
 cargo test -p model --test detect -- --ignored
