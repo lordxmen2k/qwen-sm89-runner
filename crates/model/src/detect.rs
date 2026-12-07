@@ -54,6 +54,16 @@ pub enum ModelKind {
     Unknown,
 }
 
+impl ModelKind {
+    /// A phrase saying what kind of model this is.
+    ///
+    /// The phrase never invents a count: a number that could not be read is
+    /// said to be unreadable rather than filled in.
+    pub fn phrase(&self) -> String {
+        kind_phrase(self)
+    }
+}
+
 /// How many experts a model has, and how many it uses per token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertCounts {
@@ -964,7 +974,10 @@ fn kind_phrase(kind: &ModelKind) -> String {
 }
 
 /// A phrase saying how many experts a model has.
-fn expert_phrase(count: Option<u32>, used: Option<u32>) -> String {
+///
+/// A count that could not be read is said to be unreadable rather than filled
+/// in, so a reader never takes a guess for a fact.
+pub fn expert_phrase(count: Option<u32>, used: Option<u32>) -> String {
     match (count, used) {
         (Some(c), Some(u)) => format!("{c} experts, {u} used per token"),
         (Some(c), None) => format!("{c} experts, an unstated number used per token"),

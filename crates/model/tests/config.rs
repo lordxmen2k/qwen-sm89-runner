@@ -107,3 +107,140 @@ fn rope_theta_defaults_to_ten_thousand_when_absent() {
     let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
     assert_eq!(cfg.rope_theta, 10_000.0);
 }
+
+/// A tensor spec with the right amount of F32 data for its shape.
+fn spec(name: &str, dims: &[u64]) -> TensorSpec {
+    let count: u64 = dims.iter().product();
+    TensorSpec {
+        name: name.to_owned(),
+        dims: dims.to_vec(),
+        ty: 0,
+        data: vec![0u8; (count * 4) as usize],
+    }
+}
+
+/// A model of another architecture, with the keys under its own namespace.
+fn model_of_architecture(arch: &str) -> GgufModel {
+    let key = |suffix: &str| -> &'static str {
+        Box::leak(format!("{arch}.{suffix}").into_boxed_str())
+    };
+    let kv: Vec<(&str, Value)> = vec![
+        ("general.architecture", Value::String(arch.to_owned())),
+        ("general.alignment", Value::U32(32)),
+        (key("block_count"), Value::U32(1)),
+        (key("embedding_length"), Value::U32(8)),
+        (key("feed_forward_length"), Value::U32(16)),
+        (key("attention.head_count"), Value::U32(2)),
+        (key("attention.head_count_kv"), Value::U32(1)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+    ];
+    let specs = vec![
+        spec("token_embd.weight", &[8, 16]),
+        spec("blk.0.attn_q.weight", &[8, 8]),
+        spec("blk.0.attn_output.weight", &[8, 8]),
+    ];
+    write_model(&kv, &specs)
+}
+
+/// A mixture-of-experts model: the metadata names the experts and the tensors
+/// are shaped for them.
+fn mixture_of_experts_model(expert_count: u32, experts_used: u32) -> GgufModel {
+    let kv: Vec<(&str, Value)> = vec![
+        ("general.architecture", Value::String("qwen3".into())),
+        ("general.alignment", Value::U32(32)),
+        ("qwen3.block_count", Value::U32(1)),
+        ("qwen3.embedding_length", Value::U32(8)),
+        ("qwen3.feed_forward_length", Value::U32(16)),
+        ("qwen3.attention.head_count", Value::U32(2)),
+        ("qwen3.attention.head_count_kv", Value::U32(1)),
+        ("qwen3.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+        ("qwen3.expert_count", Value::U32(expert_count)),
+        ("qwen3.expert_used_count", Value::U32(experts_used)),
+    ];
+    let e = expert_count as u64;
+    let specs = vec![
+        spec("token_embd.weight", &[8, 16]),
+        spec("blk.0.attn_q.weight", &[8, 8]),
+        spec("blk.0.attn_output.weight", &[8, 8]),
+        spec("blk.0.ffn_gate_inp.weight", &[8, e]),
+        spec("blk.0.ffn_gate_exps.weight", &[8, 16, e]),
+        spec("blk.0.ffn_down_exps.weight", &[16, 8, e]),
+    ];
+    write_model(&kv, &specs)
+}
+
+/// Writes a model to disk and opens it.
+fn write_model(kv: &[(&str, Value)], specs: &[TensorSpec]) -> GgufModel {
+    let bytes = gguf_bytes_with_data(kv, specs, 32);
+    let dir = Box::leak(Box::new(tempdir().unwrap()));
+    let path = dir.path().join("model.gguf");
+    fs::write(&path, bytes).unwrap();
+    GgufModel::open(&path).unwrap()
+}
+
+/// The gate of the configuration is the support table of the detector, not a
+/// string this file compares: a model this build does not run is refused with
+/// the reason the detector gives — what the model is and what this build runs.
+#[test]
+fn refuses_an_architecture_this_build_does_not_run_with_the_reason_of_the_detector() {
+    let model = model_of_architecture("llama");
+    let err = ArchConfig::from_metadata(model.metadata(), &model)
+        .expect_err("this build does not run llama");
+    let reason = err.to_string();
+    assert!(reason.contains("llama"), "the reason names the architecture: {reason}");
+    assert!(
+        reason.contains("dense qwen3"),
+        "the reason names what this build runs: {reason}"
+    );
+}
+
+/// A mixture-of-experts model is refused before its tensors are mapped: the
+/// reason says what kind of model it is, not that a tensor was missing.
+#[test]
+fn refuses_a_mixture_of_experts_model_with_the_reason_of_the_detector() {
+    let model = mixture_of_experts_model(8, 2);
+    let err = ArchConfig::from_metadata(model.metadata(), &model)
+        .expect_err("this build runs dense models only");
+    let reason = err.to_string();
+    assert!(
+        reason.contains("mixture-of-experts"),
+        "the reason names the kind: {reason}"
+    );
+    assert!(
+        reason.contains("8 experts"),
+        "the reason names the expert count: {reason}"
+    );
+    assert!(
+        reason.contains("dense qwen3"),
+        "the reason names what this build runs: {reason}"
+    );
+}
+
+/// A detection that was already taken is used as it is: the caller that
+/// detected the model does not pay for a second detection, and the gate of the
+/// configuration is the same table.
+#[test]
+fn builds_the_configuration_from_a_detection_that_was_already_taken() {
+    let model = fixture_model();
+    let detection = model::detect::detect_model(&model);
+    assert!(detection.can_run(), "the fixture is a dense qwen3 model");
+    let cfg = ArchConfig::from_detected(model.metadata(), &model, &detection).unwrap();
+    assert_eq!(cfg.arch, "qwen3");
+    assert_eq!(cfg.block_count, 2);
+}
+
+/// The same constructor refuses what the detection refuses, so a caller cannot
+/// reach the configuration of a model this build does not run by handing it a
+/// detection it took itself.
+#[test]
+fn a_detection_that_refuses_keeps_the_configuration_refused() {
+    let model = model_of_architecture("llama");
+    let detection = model::detect::detect_model(&model);
+    assert!(!detection.can_run());
+    let err = ArchConfig::from_detected(model.metadata(), &model, &detection)
+        .expect_err("the detection refuses the model");
+    assert!(
+        err.to_string().contains("dense qwen3"),
+        "the reason names what this build runs: {err}"
+    );
+}

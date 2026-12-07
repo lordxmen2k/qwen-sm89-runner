@@ -64,6 +64,8 @@ fn kind_tag(kind: &EventKind) -> &'static str {
         EventKind::DownloadProgress { .. } => "download_progress",
         EventKind::DownloadFinished { .. } => "download_finished",
         EventKind::OpenStarted { .. } => "open_started",
+        EventKind::ModelDetected { .. } => "model_detected",
+        EventKind::OpenRefused { .. } => "open_refused",
         EventKind::OpenFinished { .. } => "open_finished",
         EventKind::PlanComputed { .. } => "plan_computed",
         EventKind::ProbeFinished { .. } => "probe_finished",
@@ -125,6 +127,18 @@ fn write_fields(out: &mut String, kind: &EventKind) {
             field_bool(out, "digest_checked", *digest_checked);
         }
         EventKind::OpenStarted { path } => field_string(out, "path", path),
+        EventKind::ModelDetected {
+            architecture,
+            model_kind,
+            can_run,
+            reason,
+        } => {
+            field_opt_string(out, "architecture", architecture.as_deref());
+            field_string(out, "model_kind", model_kind);
+            field_bool(out, "can_run", *can_run);
+            field_opt_string(out, "reason", reason.as_deref());
+        }
+        EventKind::OpenRefused { reason } => field_string(out, "reason", reason),
         EventKind::OpenFinished {
             arch,
             layers,
@@ -251,6 +265,17 @@ fn field_string(out: &mut String, key: &str, value: &str) {
     push_string(out, key);
     out.push(':');
     push_string(out, value);
+}
+
+/// A string that may not be there.
+fn field_opt_string(out: &mut String, key: &str, value: Option<&str>) {
+    out.push(',');
+    push_string(out, key);
+    out.push(':');
+    match value {
+        Some(value) => push_string(out, value),
+        None => out.push_str("null"),
+    }
 }
 
 fn field_u64(out: &mut String, key: &str, value: u64) {

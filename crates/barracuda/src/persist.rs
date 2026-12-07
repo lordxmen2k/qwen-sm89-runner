@@ -465,6 +465,15 @@ fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
         "open_started" => EventKind::OpenStarted {
             path: required_string(value, "path")?,
         },
+        "model_detected" => EventKind::ModelDetected {
+            architecture: optional_string(value, "architecture")?,
+            model_kind: required_string(value, "model_kind")?,
+            can_run: required_bool(value, "can_run")?,
+            reason: optional_string(value, "reason")?,
+        },
+        "open_refused" => EventKind::OpenRefused {
+            reason: required_string(value, "reason")?,
+        },
         "open_finished" => EventKind::OpenFinished {
             arch: required_string(value, "arch")?,
             layers: required_number(value, "layers")? as u32,

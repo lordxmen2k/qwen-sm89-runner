@@ -2,8 +2,11 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ModelError {
-    #[error("unsupported architecture {0:?}, expected qwen3")]
-    UnsupportedArch(String),
+    /// This build cannot run the model. The reason says what was detected and
+    /// what this build runs; it comes from the detector, so it never names an
+    /// architecture this file happens to know.
+    #[error("{0}")]
+    Unsupported(String),
     #[error("metadata error: {0}")]
     Metadata(#[from] gguf::GgufError),
     #[error("missing required tensor {0}")]

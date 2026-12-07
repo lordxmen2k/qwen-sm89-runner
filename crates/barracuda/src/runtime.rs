@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime};
 use engine::{sample_greedy, sample_top_k_top_p, Engine, EngineError, Rng};
 use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend};
+use model::detect::{detect_path, Detection};
 use model::{plan, validate, ArchConfig, LayerMap};
 use quant::GgmlType;
 use qwen_sm89_runner::model_ref::NullSink;
@@ -187,6 +188,9 @@ pub struct SessionReport {
     pub last_call: Option<CallTimings>,
     /// Why the last call ended, when it ran.
     pub last_stop: Option<StopReason>,
+    /// What the detector found in the model file: the architecture, the kind
+    /// of model, the facts around it, and whether this build can run it.
+    pub detection: Option<Detection>,
 }
 
 impl SessionReport {
@@ -211,6 +215,7 @@ impl SessionReport {
             generated_tokens: 0,
             last_call: None,
             last_stop: None,
+            detection: None,
         }
     }
 
@@ -575,9 +580,57 @@ impl Worker {
             path: path.to_string_lossy().into_owned(),
         });
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        // The detector reads the metadata and the tensor names of the file and
+        // says what kind of model this is, whether this build can run it, and
+        // why not when it cannot. It runs before anything is planned,
+        // calibrated or moved onto a device, so a model this build does not run
+        // is refused with the true reason instead of failing somewhere in the
+        // middle of a load.
+        //
+        // The detection is taken from the header of the file and not from an
+        // opened model: the tensor list of the header is read whatever tensor
+        // types the weights use, so a model this build cannot decode is still
+        // detected instead of being described from its metadata alone.
+        let detection = detect_path(&path).map_err(|e| {
+            LoadFailure::Unreported(format!(
+                "cannot read the header of {}: {e}",
+                path.display()
+            ))
+        })?;
+        self.handle.emit(EventKind::ModelDetected {
+            architecture: detection.architecture.clone(),
+            model_kind: detection.kind.phrase(),
+            can_run: detection.can_run(),
+            reason: detection.refusal_reason(),
+        });
+        // Everything that limited the detection is part of the record: a
+        // reader of the trace must be able to see what the detector could not
+        // settle.
+        for note in &detection.notes {
+            self.handle.emit(EventKind::Note { text: note.clone() });
+        }
+        for contradiction in &detection.contradictions {
+            self.handle.emit(EventKind::Note {
+                text: format!(
+                    "the metadata and the tensor names disagree about the {}: {} but {}",
+                    contradiction.subject, contradiction.metadata, contradiction.tensors
+                ),
+            });
+        }
+        self.record(|report| report.detection = Some(detection.clone()));
+        if let Some(reason) = detection.refusal_reason() {
+            self.handle.emit(EventKind::OpenRefused {
+                reason: reason.clone(),
+            });
+            // The trace already carries the reason, so the worker does not
+            // report it a second time.
+            return Err(LoadFailure::Reported(reason));
+        }
+
         let model = GgufModel::open(&path)
             .map_err(|e| LoadFailure::Unreported(format!("cannot open {}: {e}", path.display())))?;
-        let cfg = ArchConfig::from_metadata(model.metadata(), &model)
+        let cfg = ArchConfig::from_detected(model.metadata(), &model, &detection)
             .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         let map = validate(&model, &cfg).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         let tok = Tokenizer::from_metadata(model.metadata())

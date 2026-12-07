@@ -1,5 +1,6 @@
 use gguf::{GgufModel, Metadata};
 
+use crate::detect::{detect_model, Detection};
 use crate::error::ModelError;
 
 #[derive(Debug, Clone)]
@@ -23,12 +24,44 @@ pub struct ArchConfig {
 }
 
 impl ArchConfig {
+    /// The configuration of a model this build can run.
+    ///
+    /// The architecture is not compared with a string here. The detector's
+    /// support table decides what this build runs, and a model it does not run
+    /// is refused with the reason the detector gives: what the model is, and
+    /// what this build runs. Teaching the build a new architecture is a row of
+    /// that table, not an edit here.
     pub fn from_metadata(md: &Metadata, model: &GgufModel) -> Result<ArchConfig, ModelError> {
-        let arch = md.str("general.architecture")?.to_owned();
-        if arch != "qwen3" {
-            return Err(ModelError::UnsupportedArch(arch));
+        let detection = detect_model(model);
+        ArchConfig::from_detected(md, model, &detection)
+    }
+
+    /// The configuration of a model that was already detected.
+    ///
+    /// A caller that took the detection itself — because it reports what it
+    /// found — hands it here, so the model is detected once and the gate stays
+    /// the support table.
+    pub fn from_detected(
+        md: &Metadata,
+        model: &GgufModel,
+        detection: &Detection,
+    ) -> Result<ArchConfig, ModelError> {
+        if let Some(reason) = detection.refusal_reason() {
+            return Err(ModelError::Unsupported(reason));
         }
-        let p = |suffix: &str| format!("qwen3.{suffix}");
+        let arch = match detection.architecture.as_deref() {
+            Some(arch) => arch.to_owned(),
+            None => {
+                return Err(ModelError::Unsupported(
+                    "the architecture of the model could not be identified, so this build \
+                     cannot run it"
+                        .to_owned(),
+                ))
+            }
+        };
+        // The keys of an architecture live under its own namespace, so a model
+        // of another architecture is read the same way.
+        let p = |suffix: &str| format!("{arch}.{suffix}");
 
         let block_count = md.u32(&p("block_count"))? as usize;
         let embedding_length = md.u32(&p("embedding_length"))? as usize;

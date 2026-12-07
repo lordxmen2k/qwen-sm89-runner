@@ -105,3 +105,45 @@ fn a_non_ascii_character_stays_raw() {
     let line = to_jsonl_line(&ev(1, EventKind::Note { text: "é".into() }));
     assert!(line.contains("é"), "bad line: {line}");
 }
+
+/// What the detector found is part of the durable record, and so is the
+/// refusal of a model this build cannot run: both are written with the fields
+/// they carry, and a field that is not there is written as `null`.
+#[test]
+fn a_detection_and_a_refusal_are_written_with_their_fields() {
+    let line = to_jsonl_line(&ev(1, EventKind::ModelDetected {
+        architecture: Some("qwen3moe".into()),
+        model_kind: "a mixture-of-experts model (8 experts, 2 used per token)".into(),
+        can_run: false,
+        reason: Some("this build runs dense qwen3 only".into()),
+    }));
+    assert!(line.contains("\"kind\":\"model_detected\""), "bad line: {line}");
+    assert!(line.contains("\"architecture\":\"qwen3moe\""), "bad line: {line}");
+    assert!(
+        line.contains("\"model_kind\":\"a mixture-of-experts model"),
+        "bad line: {line}"
+    );
+    assert!(line.contains("\"can_run\":false"), "bad line: {line}");
+    assert!(
+        line.contains("\"reason\":\"this build runs dense qwen3 only\""),
+        "bad line: {line}"
+    );
+
+    let unknown = to_jsonl_line(&ev(2, EventKind::ModelDetected {
+        architecture: None,
+        model_kind: "a model whose kind could not be settled".into(),
+        can_run: false,
+        reason: None,
+    }));
+    assert!(unknown.contains("\"architecture\":null"), "bad line: {unknown}");
+    assert!(unknown.contains("\"reason\":null"), "bad line: {unknown}");
+
+    let refused = to_jsonl_line(&ev(3, EventKind::OpenRefused {
+        reason: "this is a dense model with architecture llama".into(),
+    }));
+    assert!(refused.contains("\"kind\":\"open_refused\""), "bad line: {refused}");
+    assert!(
+        refused.contains("\"reason\":\"this is a dense model with architecture llama\""),
+        "bad line: {refused}"
+    );
+}

@@ -426,7 +426,195 @@ fn session_with_one_call() -> SessionReport {
             total_ms: 8191.5,
         }),
         last_stop: Some(StopReason::Length),
+        detection: None,
     }
+}
+
+/// A detection of a dense qwen3 model, with one fact the metadata did not
+/// carry, so the facts can be checked for a value that is not stated.
+fn dense_detection() -> model::detect::Detection {
+    model::detect::Detection {
+        architecture: Some("qwen3".into()),
+        kind: model::detect::ModelKind::Dense,
+        facts: model::detect::ModelFacts {
+            layer_count: Some(28),
+            embedding_length: Some(1024),
+            feed_forward_length: Some(3072),
+            head_count: Some(16),
+            head_count_kv: Some(8),
+            key_length: None,
+            value_length: None,
+            vocab_size: Some(151_936),
+            expert_blocks: None,
+            dominant_quantisation: Some("IQ4_XS".into()),
+            dominant_quantisation_share: Some(0.97),
+            tensor_count: 310,
+        },
+        support: model::detect::Support::Supported,
+        contradictions: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// A detection of a model this build cannot run.
+fn refused_detection() -> model::detect::Detection {
+    model::detect::Detection {
+        architecture: Some("qwen3moe".into()),
+        kind: model::detect::ModelKind::MixtureOfExperts {
+            expert_count: Some(128),
+            experts_used: Some(8),
+        },
+        facts: model::detect::ModelFacts {
+            layer_count: Some(48),
+            expert_blocks: Some(48),
+            ..model::detect::ModelFacts::default()
+        },
+        support: model::detect::Support::Unsupported {
+            reason: "this is a mixture-of-experts model (128 experts, 8 used per token) with \
+                     architecture qwen3moe; this build runs dense qwen3 only"
+                .into(),
+        },
+        contradictions: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+#[test]
+fn a_model_this_build_refuses_makes_the_trace_failed_with_the_reason() {
+    let reason = "this is a mixture-of-experts model (128 experts, 8 used per token) with \
+                  architecture qwen3moe; this build runs dense qwen3 only";
+    let events = [
+        ev(1, EventKind::OpenStarted { path: "C:\\models\\moe.gguf".into() }),
+        ev(2, EventKind::ModelDetected {
+            architecture: Some("qwen3moe".into()),
+            model_kind: "a mixture-of-experts model (128 experts, 8 used per token)".into(),
+            can_run: false,
+            reason: Some(reason.into()),
+        }),
+        ev(3, EventKind::OpenRefused { reason: reason.into() }),
+    ];
+    assert_eq!(
+        summarise(trace::TraceId(1), &events, 0).state,
+        TraceState::Failed,
+        "a model this build refuses is a failed trace"
+    );
+    let d = detail(&events);
+    assert_eq!(d.errors, vec![reason.to_string()], "the reason is shown verbatim");
+    assert_eq!(
+        describe(&EventKind::OpenRefused { reason: reason.into() }),
+        format!("refused: {reason}")
+    );
+}
+
+#[test]
+fn the_log_says_what_kind_of_model_was_detected() {
+    let line = describe(&EventKind::ModelDetected {
+        architecture: Some("qwen3".into()),
+        model_kind: "a dense model".into(),
+        can_run: true,
+        reason: None,
+    });
+    assert!(line.contains("qwen3"), "{line}");
+    assert!(line.contains("a dense model"), "{line}");
+    assert!(!line.contains("cannot run"), "a model this build runs says so: {line}");
+
+    let refused = describe(&EventKind::ModelDetected {
+        architecture: Some("qwen3moe".into()),
+        model_kind: "a mixture-of-experts model (128 experts, 8 used per token)".into(),
+        can_run: false,
+        reason: Some("this build runs dense qwen3 only".into()),
+    });
+    assert!(refused.contains("mixture-of-experts"), "{refused}");
+    assert!(
+        refused.contains("cannot run"),
+        "a model this build does not run says so: {refused}"
+    );
+
+    // An architecture the metadata does not carry is not invented.
+    let unknown = describe(&EventKind::ModelDetected {
+        architecture: None,
+        model_kind: "a model whose kind could not be settled".into(),
+        can_run: false,
+        reason: None,
+    });
+    assert!(unknown.contains("unknown architecture"), "{unknown}");
+}
+
+#[test]
+fn the_header_names_the_kind_of_model_that_was_detected() {
+    let d = detail(&[
+        ev(1, EventKind::OpenStarted { path: "p".into() }),
+        ev(2, EventKind::ModelDetected {
+            architecture: Some("qwen3".into()),
+            model_kind: "a dense model".into(),
+            can_run: true,
+            reason: None,
+        }),
+    ]);
+    let kind = d
+        .header
+        .iter()
+        .find(|(label, _)| label == "Model kind")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(kind, Some("a dense model"));
+}
+
+#[test]
+fn the_facts_of_a_session_show_what_was_detected() {
+    let mut report = session_with_one_call();
+    report.detection = Some(dense_detection());
+    let groups = session_groups(&report);
+    let detected = groups
+        .iter()
+        .find(|(title, _)| *title == "Detected")
+        .expect("the facts of the session show the detection");
+    let value = |label: &str| {
+        detected
+            .1
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(value("Architecture"), Some("qwen3"));
+    assert_eq!(value("Kind"), Some("a dense model"));
+    assert_eq!(value("Layers"), Some("28"));
+    assert_eq!(value("Vocabulary"), Some("151936"));
+    assert_eq!(value("Heads"), Some("16 (8 key-value)"));
+    // A fact the metadata does not carry is not a number that was invented.
+    assert_eq!(value("Key length"), Some(NOT_STATED));
+    // A dense model has no experts, so the row is not there at all.
+    assert!(value("Experts").is_none(), "a dense model has no expert row");
+}
+
+#[test]
+fn the_facts_of_a_session_show_the_experts_and_the_refusal_of_a_model_it_cannot_run() {
+    let mut report = session_with_one_call();
+    report.ready = false;
+    report.detection = Some(refused_detection());
+    let groups = session_groups(&report);
+    let detected = groups
+        .iter()
+        .find(|(title, _)| *title == "Detected")
+        .expect("the facts of the session show the detection");
+    let value = |label: &str| {
+        detected
+            .1
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(
+        value("Experts"),
+        Some("128 experts, 8 used per token"),
+        "the expert layout of a mixture-of-experts model is shown"
+    );
+    assert!(
+        value("Support")
+            .map(|text| text.contains("dense qwen3"))
+            .unwrap_or(false),
+        "the facts say what this build runs: {:?}",
+        value("Support")
+    );
 }
 
 #[test]

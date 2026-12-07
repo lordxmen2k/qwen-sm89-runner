@@ -241,7 +241,9 @@ impl TraceHandle {
     /// A refusal and a failed call are errors; everything else is info.
     pub fn emit(&self, kind: EventKind) -> u64 {
         let level = match &kind {
-            EventKind::ResolveRefused { .. } | EventKind::CallFailed { .. } => Level::Error,
+            EventKind::ResolveRefused { .. }
+            | EventKind::OpenRefused { .. }
+            | EventKind::CallFailed { .. } => Level::Error,
             _ => Level::Info,
         };
         self.emit_at(level, kind)

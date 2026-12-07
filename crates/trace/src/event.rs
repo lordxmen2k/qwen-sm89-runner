@@ -111,6 +111,33 @@ pub enum EventKind {
     DownloadProgress { received_bytes: u64, total_bytes: Option<u64> },
     DownloadFinished { path: String, bytes: u64, digest_checked: bool },
     OpenStarted { path: String },
+    /// What the detector found in the model file.
+    ///
+    /// The detection is part of the durable record: a reader of a trace must be
+    /// able to see what kind of model was loaded — or refused — without the
+    /// model file. A field the detector could not read is `None`, never a
+    /// value that was invented.
+    ModelDetected {
+        /// The `general.architecture` value, when the metadata carries one.
+        architecture: Option<String>,
+        /// The kind of model, in the words the detector uses.
+        ///
+        /// The field is not called `kind`: the tag of the event already owns
+        /// that name in the JSON Lines export, and a line with two `kind` keys
+        /// is not a line a reader can read back.
+        model_kind: String,
+        /// Whether this build can run it.
+        can_run: bool,
+        /// Why this build cannot run it, when it cannot.
+        reason: Option<String>,
+    },
+    /// The model file was read far enough to know what it is, and this build
+    /// refuses to run it.
+    ///
+    /// The refusal comes before any weight is planned, calibrated or moved onto
+    /// a device, and the reason says what the model is and what this build
+    /// runs.
+    OpenRefused { reason: String },
     OpenFinished { arch: String, layers: u32, quantisation: String, bytes: u64 },
     PlanComputed { total_bytes: u64, fits: bool, max_ctx: Option<usize> },
     ProbeFinished { summary: String },

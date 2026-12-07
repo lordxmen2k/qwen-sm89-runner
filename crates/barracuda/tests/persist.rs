@@ -64,6 +64,13 @@ fn every_event_kind_survives_the_round_trip() {
         EventKind::DownloadProgress { received_bytes: 50, total_bytes: Some(100) },
         EventKind::DownloadFinished { path: "C:\\models\\f.gguf".into(), bytes: 100, digest_checked: true },
         EventKind::OpenStarted { path: "C:\\models\\f.gguf".into() },
+        EventKind::ModelDetected {
+            architecture: Some("qwen3".into()),
+            model_kind: "a dense model".into(),
+            can_run: true,
+            reason: None,
+        },
+        EventKind::OpenRefused { reason: "this build runs dense qwen3 only".into() },
         EventKind::OpenFinished {
             arch: "qwen3".into(),
             layers: 28,

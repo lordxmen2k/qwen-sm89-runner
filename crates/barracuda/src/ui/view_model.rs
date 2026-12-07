@@ -9,6 +9,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use model::detect::{expert_phrase, Detection, ModelFacts, ModelKind};
 use trace::{
     CallTimings, Event, EventKind, Level, SourceKind, StopReason, TraceId, TuneCandidate,
 };
@@ -18,6 +19,12 @@ use crate::runtime::{Calibration, SessionReport};
 
 /// The words the window uses for a number that was not measured.
 pub const NOT_MEASURED: &str = "not measured";
+
+/// The words the window uses for a fact the model file does not state.
+///
+/// A fact that is not in the file is not a measurement that was missed: the
+/// product says the file does not state it rather than showing a number.
+pub const NOT_STATED: &str = "not stated";
 
 /// The state of a trace, as the events of the trace say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +216,16 @@ pub fn header_at(events: &[Event], now: SystemTime) -> Vec<(String, String)> {
         header.push(("Architecture".to_string(), arch));
     }
 
+    // What kind of model the detector found. It is here and not in the
+    // architecture row, because a model says what it is in more than one way:
+    // a mixture of experts and a dense model can share an architecture string.
+    if let Some(kind) = first_string(events, |kind| match kind {
+        EventKind::ModelDetected { model_kind, .. } => Some(model_kind.clone()),
+        _ => None,
+    }) {
+        header.push(("Model kind".to_string(), kind));
+    }
+
     if let Some((ctx, device_bytes)) = events.iter().find_map(|event| match &event.kind {
         EventKind::EngineReady { ctx, device_bytes } => Some((*ctx, *device_bytes)),
         _ => None,
@@ -280,6 +297,20 @@ pub fn describe(kind: &EventKind) -> String {
             line
         }
         EventKind::OpenStarted { path } => format!("opening {path}"),
+        EventKind::ModelDetected {
+            architecture,
+            model_kind,
+            can_run,
+            ..
+        } => {
+            let arch = architecture.as_deref().unwrap_or("unknown architecture");
+            let mut line = format!("detected {arch}: {model_kind}");
+            if !can_run {
+                line.push_str("; this build cannot run it");
+            }
+            line
+        }
+        EventKind::OpenRefused { reason } => format!("refused: {reason}"),
         EventKind::OpenFinished {
             arch,
             layers,
@@ -350,9 +381,9 @@ fn state_of(events: &[Event]) -> TraceState {
             EventKind::DownloadStarted { .. } => state = TraceState::Downloading,
             EventKind::OpenStarted { .. } => state = TraceState::Loading,
             EventKind::EngineReady { .. } => state = TraceState::Ready,
-            EventKind::ResolveRefused { .. } | EventKind::CallFailed { .. } => {
-                state = TraceState::Failed
-            }
+            EventKind::ResolveRefused { .. }
+            | EventKind::OpenRefused { .. }
+            | EventKind::CallFailed { .. } => state = TraceState::Failed,
             _ => {}
         }
     }
@@ -500,6 +531,7 @@ fn errors(events: &[Event]) -> Vec<String> {
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            EventKind::OpenRefused { reason } => Some(reason.clone()),
             EventKind::CallFailed { reason, .. } => Some(reason.clone()),
             _ => None,
         })
@@ -656,6 +688,95 @@ pub fn session_rows(report: &SessionReport) -> Vec<(String, String)> {
     rows
 }
 
+/// The facts the detector found in the model file, as the window shows them.
+///
+/// Every value is one the detector read from the file. A fact the file does
+/// not state reads "not stated": the product never shows a number it did not
+/// read, and never a zero in its place.
+pub fn detection_rows(detection: &Detection) -> Vec<(String, String)> {
+    let facts = &detection.facts;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    rows.push((
+        "Architecture".to_string(),
+        detection
+            .architecture
+            .clone()
+            .unwrap_or_else(|| NOT_STATED.to_string()),
+    ));
+    rows.push(("Kind".to_string(), detection.kind.phrase()));
+    rows.push(("Layers".to_string(), stated(facts.layer_count)));
+    rows.push((
+        "Heads".to_string(),
+        heads_text(facts.head_count, facts.head_count_kv),
+    ));
+    rows.push(("Key length".to_string(), stated(facts.key_length)));
+    rows.push(("Vocabulary".to_string(), stated(facts.vocab_size)));
+    // A model with no experts has no expert row at all: an absence is not a
+    // zero that the reader has to interpret.
+    if let Some(experts) = expert_text(&detection.kind) {
+        rows.push(("Experts".to_string(), experts));
+    }
+    rows.push((
+        "Weight quantisation".to_string(),
+        quantisation_text(facts),
+    ));
+    rows.push((
+        "Support".to_string(),
+        match detection.refusal_reason() {
+            Some(reason) => reason,
+            None => "this build runs it".to_string(),
+        },
+    ));
+    rows
+}
+
+/// A count the file states, or the words that say it does not.
+fn stated(value: Option<u32>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => NOT_STATED.to_string(),
+    }
+}
+
+/// The head counts, as one line.
+fn heads_text(head_count: Option<u32>, head_count_kv: Option<u32>) -> String {
+    match (head_count, head_count_kv) {
+        (Some(heads), Some(kv)) => format!("{heads} ({kv} key-value)"),
+        (Some(heads), None) => heads.to_string(),
+        (None, Some(kv)) => format!("{kv} key-value"),
+        (None, None) => NOT_STATED.to_string(),
+    }
+}
+
+/// The expert layout of a model that has one.
+fn expert_text(kind: &ModelKind) -> Option<String> {
+    match kind {
+        ModelKind::MixtureOfExperts {
+            expert_count,
+            experts_used,
+        } => Some(expert_phrase(*expert_count, *experts_used)),
+        ModelKind::Hybrid {
+            experts: Some(counts),
+            ..
+        } => Some(expert_phrase(counts.expert_count, counts.experts_used)),
+        _ => None,
+    }
+}
+
+/// The quantisation that covers most of the weights, and how much of them.
+fn quantisation_text(facts: &ModelFacts) -> String {
+    match (
+        facts.dominant_quantisation.as_deref(),
+        facts.dominant_quantisation_share,
+    ) {
+        (Some(name), Some(share)) => {
+            format!("{name}, {:.1}% of the weights", share * 100.0)
+        }
+        (Some(name), None) => name.to_string(),
+        (None, _) => NOT_STATED.to_string(),
+    }
+}
+
 /// The facts of a session, in the groups the window shows them in.
 ///
 /// The groups are the session itself, the measurements of the last call and
@@ -669,6 +790,9 @@ pub fn session_rows(report: &SessionReport) -> Vec<(String, String)> {
 pub fn session_groups(report: &SessionReport) -> Vec<(&'static str, Vec<(String, String)>)> {
     let mut groups: Vec<(&'static str, Vec<(String, String)>)> = Vec::new();
     groups.push(("Session", session_rows(report)));
+    if let Some(detection) = &report.detection {
+        groups.push(("Detected", detection_rows(detection)));
+    }
     if let Some(call) = report.last_call {
         let mut rows = call_measurements(&Timings::measured(&call));
         // Why the call ended is a fact of the call, not of the model: a reply
