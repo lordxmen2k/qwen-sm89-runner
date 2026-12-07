@@ -235,7 +235,7 @@ pub fn list_repo_files_with(
 /// The base is not a knob of the product: it exists so that a test can point
 /// the very same call at a listener on this machine and read back the request
 /// it made.
-fn list_repo_files_at(
+pub(crate) fn list_repo_files_at(
     repo: &str,
     curl: &str,
     token: Option<&Token>,
@@ -296,11 +296,89 @@ pub fn parse_siblings(text: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// The digests Hugging Face publishes for the files of a repository, by name.
+///
+/// Only a file that is stored as LFS carries one: the `oid` of its LFS entry
+/// is the SHA-256 of the file itself. A file that is not stored that way has
+/// no published digest, and nothing is claimed for it. A file in a
+/// subdirectory is not a root-level file and is left out; the product refuses
+/// such a reference anyway.
+///
+/// A text that is not a listing of a tree yields nothing at all, so a caller
+/// can never take a malformed answer for a repository without digests.
+pub fn parse_tree(text: &str) -> Option<BTreeMap<String, String>> {
+    let value = parse(text).ok()?;
+    let entries = value.as_array()?;
+    let mut digests = BTreeMap::new();
+    for entry in entries {
+        let Some(path) = entry.get("path").and_then(|path| path.as_str()) else {
+            continue;
+        };
+        if path.contains('/') {
+            continue;
+        }
+        let Some(oid) = entry
+            .get("lfs")
+            .and_then(|lfs| lfs.get("oid"))
+            .and_then(|oid| oid.as_str())
+        else {
+            continue;
+        };
+        digests.insert(path.to_string(), oid.to_string());
+    }
+    Some(digests)
+}
+
+/// The digests a repository publishes for its files, when they can be read.
+///
+/// A tree that cannot be read yields nothing at all: a caller then claims no
+/// digest rather than a check it did not make.
+pub fn repo_digests(
+    repo: &str,
+    curl: &str,
+    token: Option<&Token>,
+) -> Option<BTreeMap<String, String>> {
+    repo_digests_at(repo, curl, token, API_BASE)
+}
+
+/// The digests of a repository at a base of the caller's choosing.
+pub(crate) fn repo_digests_at(
+    repo: &str,
+    curl: &str,
+    token: Option<&Token>,
+    base: &str,
+) -> Option<BTreeMap<String, String>> {
+    if !is_usable_repo_id(repo) {
+        return None;
+    }
+    let url = format!("{base}/api/models/{repo}/tree/main");
+    let mut command = Command::new(curl);
+    command
+        .args([
+            "-L",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--no-progress-meter",
+        ])
+        .arg(&url);
+    let stdin = with_token(&mut command, token);
+    let output = run(&mut command, stdin).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_tree(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// The logical model a repository offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
     Single(String),
-    Split { base: String, shards: usize },
+    /// A model split into shards.
+    ///
+    /// The names are the ones the repository really uses, in the order of
+    /// their index: a split set is fetched whole, so every name matters.
+    Split { base: String, files: Vec<String> },
 }
 
 /// Why a repository could not be resolved to one model.
@@ -368,15 +446,18 @@ pub fn select_model(files: &[String]) -> Result<Selection, SelectionError> {
     for ((base, total, total_text), shards) in splits {
         let missing: Vec<usize> = (1..=total).filter(|i| !shards.contains_key(i)).collect();
         if missing.is_empty() {
-            let first = shards
-                .get(&1)
+            let files: Vec<String> = (1..=total)
+                .filter_map(|index| shards.get(&index).cloned())
+                .collect();
+            let first = files
+                .first()
                 .cloned()
                 .unwrap_or_else(|| format!("{base}-00001-of-{total_text}.gguf"));
             candidates.push(Candidate {
                 file: first,
                 selection: Selection::Split {
                     base: base.clone(),
-                    shards: total,
+                    files,
                 },
             });
         } else {
@@ -495,7 +576,40 @@ mod tests {
             "m-00002-of-00002.gguf".to_string(),
         ];
         let sel = select_model(&files).unwrap();
-        assert_eq!(sel, Selection::Split { base: "m".into(), shards: 2 });
+        assert_eq!(
+            sel,
+            Selection::Split {
+                base: "m".into(),
+                files: vec![
+                    "m-00001-of-00002.gguf".to_string(),
+                    "m-00002-of-00002.gguf".to_string()
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn a_complete_split_set_names_every_shard_in_order() {
+        // The names are the ones the repository really uses, in the order of
+        // their index: a shard set is fetched whole, so every name matters.
+        let files = vec![
+            "m-00002-of-00002.gguf".to_string(),
+            "m-00001-of-00002.gguf".to_string(),
+        ];
+        let sel = select_model(&files).unwrap();
+        match sel {
+            Selection::Split { base, files } => {
+                assert_eq!(base, "m");
+                assert_eq!(
+                    files,
+                    vec![
+                        "m-00001-of-00002.gguf".to_string(),
+                        "m-00002-of-00002.gguf".to_string()
+                    ]
+                );
+            }
+            other => panic!("expected a split set, got {other:?}"),
+        }
     }
 
     #[test]
@@ -766,5 +880,71 @@ mod tests {
             "no token was set, so none may be sent: {}",
             asked[0]
         );
+    }
+
+    // --- the digests a repository publishes --------------------------------
+
+    #[test]
+    fn the_published_digests_of_a_repository_are_read_from_its_tree() {
+        // The fixture is a real capture of the tree of the default repository.
+        let text = include_str!("fixtures/hf_tree_listing.json");
+        let digests = parse_tree(text).expect("the captured tree parses");
+        assert_eq!(
+            digests.get("Qwen3-0.6B-IQ4_XS.gguf").map(String::as_str),
+            Some(DEFAULT_SHA256),
+            "the digest Hugging Face publishes for the default model is the curated one"
+        );
+        assert!(digests.contains_key("Qwen3-0.6B-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_stored_as_lfs_has_no_published_digest() {
+        let tree = r#"[{"type":"file","path":"README.md","size":12,"oid":"abc"}]"#;
+        let digests = parse_tree(tree).expect("the tree parses");
+        assert!(digests.is_empty(), "unexpected: {digests:?}");
+    }
+
+    #[test]
+    fn a_tree_that_is_not_a_list_yields_no_digest_at_all() {
+        assert!(parse_tree("not json").is_none());
+        assert!(parse_tree("{\"siblings\":[]}").is_none());
+    }
+
+    #[test]
+    fn the_tree_of_a_repository_is_asked_with_the_token() {
+        let tree = r#"[{"type":"file","path":"model.gguf","size":10,"lfs":{"oid":"aa","size":10}}]"#;
+        let listener = crate::test_http::Listener::start(1, move |request| {
+            if request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer hf_tree")
+            {
+                crate::test_http::reply("200 OK", tree.as_bytes(), request)
+            } else {
+                crate::test_http::reply("401 Unauthorized", b"", request)
+            }
+        });
+        let token = Token::new("hf_tree").unwrap().expect("a token");
+        let digests = repo_digests_at("owner/name", "curl", Some(&token), &listener.base);
+        assert_eq!(
+            digests.and_then(|d| d.get("model.gguf").cloned()),
+            Some("aa".to_string())
+        );
+        let asked = listener.asked();
+        assert!(
+            asked[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer hf_tree"),
+            "the token must reach the wire: {}",
+            asked[0]
+        );
+    }
+
+    #[test]
+    fn a_tree_that_cannot_be_read_yields_no_digest_at_all() {
+        let listener = crate::test_http::Listener::start(1, |request| {
+            crate::test_http::reply("404 Not Found", b"", request)
+        });
+        assert!(repo_digests_at("owner/name", "curl", None, &listener.base).is_none());
+        listener.asked();
     }
 }

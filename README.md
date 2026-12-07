@@ -135,11 +135,12 @@ Things worth knowing before you call it:
 
 ## Models
 
-A model reference is one of three things:
+A model reference is one of four things:
 
 | Form | Example |
 |---|---|
 | a local path | `G:\models\Qwen3-0.6B-IQ4_XS.gguf` |
+| a file name | `Qwen3-0.6B-IQ4_XS.gguf` |
 | a repository id | `unsloth/Qwen3-0.6B-GGUF` |
 | a file in a repository | `unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf` |
 
@@ -148,8 +149,16 @@ Where models are kept, in order: `BARRACUDA_MODELS_DIR`, then
 directory for one call, and `fetch --sha256 <digest>` refuses a file whose
 digest is not the one named.
 
+A bare file name is looked for where it was written first and then in that
+directory, so a model that is already downloaded is found by its name alone. A
+reference that carries a directory is used exactly as it is, and a bare name
+that is nowhere says which two places were looked at.
+
 A file that is already in that directory is used as it is and never fetched
-again. A repository that is private or gated needs a token: see
+again, and no network call is made for it. A file that is fetched from a
+repository is checked against the digest Hugging Face publishes for it, and a
+model that is split into shards is fetched whole, because its shards are opened
+together. A repository that is private or gated needs a token: see
 [The Hugging Face token](#the-hugging-face-token).
 
 This build runs dense `qwen3`. A model of another architecture, or a

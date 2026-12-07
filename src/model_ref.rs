@@ -192,7 +192,12 @@ fn is_repo_segment(segment: &str) -> bool {
 
 /// The resolve URL for a Hugging Face repository file.
 pub fn hf_url(repo: &str, file: &str) -> String {
-    format!("https://huggingface.co/{repo}/resolve/main/{file}")
+    hf_url_at(repo, file, hf::API_BASE)
+}
+
+/// The resolve URL of a repository file at a base of the caller's choosing.
+pub(crate) fn hf_url_at(repo: &str, file: &str, base: &str) -> String {
+    format!("{base}/{repo}/resolve/main/{file}")
 }
 
 /// Resolve a reference to a local file, downloading it only if it is missing.
@@ -263,35 +268,39 @@ fn resolve_source(
     sink: &mut dyn ProgressSink,
     token: Option<&hf::Token>,
 ) -> Result<PathBuf, String> {
+    resolve_source_at(source, out_dir, expect_sha256, sink, token, hf::API_BASE)
+}
+
+/// Resolve a classified reference against a Hugging Face of the caller's
+/// choosing.
+///
+/// The base is not a knob of the product: it exists so that a test can point
+/// the very same resolution at a listener on this machine and read back what
+/// it asked for.
+fn resolve_source_at(
+    source: Source,
+    out_dir: &Path,
+    expect_sha256: Option<&str>,
+    sink: &mut dyn ProgressSink,
+    token: Option<&hf::Token>,
+    base: &str,
+) -> Result<PathBuf, String> {
     let token = token_for(&source, token);
     match source {
-        Source::Local(path) => {
-            if !path.is_file() {
-                let reason = format!(
-                    "no model file at {}; pass a path that exists, owner/name:file.gguf, \
-                     owner/name, or an https URL",
-                    path.display()
-                );
-                sink.on_failed(&reason);
-                return Err(reason);
-            }
-            if let Err(e) = verify_if_asked(&path, expect_sha256) {
-                sink.on_failed(&e);
-                return Err(e);
-            }
-            let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            sink.on_finished(&path, bytes, expect_sha256.is_some());
-            Ok(path)
+        Source::Local(path) => resolve_local(&path, out_dir, expect_sha256, sink),
+        Source::HuggingFace { repo, file } => {
+            let dest = out_dir.join(&file);
+            let digest = digest_to_check(&repo, &file, &dest, expect_sha256, token, base);
+            fetch_with_token(
+                &hf_url_at(&repo, &file, base),
+                &dest,
+                digest.as_deref(),
+                sink,
+                token,
+            )
         }
-        Source::HuggingFace { repo, file } => fetch_with_token(
-            &hf_url(&repo, &file),
-            &out_dir.join(&file),
-            expect_sha256,
-            sink,
-            token,
-        ),
         Source::HuggingFaceRepo { repo } => {
-            resolve_repository(&repo, out_dir, expect_sha256, sink, token)
+            resolve_repository(&repo, out_dir, expect_sha256, sink, token, base)
         }
         Source::Url { url, file } => {
             fetch_with_token(&url, &out_dir.join(&file), expect_sha256, sink, token)
@@ -299,21 +308,116 @@ fn resolve_source(
     }
 }
 
+/// Whether a reference names a file and nothing else.
+fn is_bare_name(path: &Path) -> bool {
+    path.parent()
+        .map(|parent| parent.as_os_str().is_empty())
+        .unwrap_or(false)
+}
+
+/// Resolve a reference that names a file of this machine.
+///
+/// A path that names a directory is used as it is. A bare file name is looked
+/// for where it was written first — the working directory — and then in the
+/// directory the models are kept in, so a model that is already downloaded is
+/// found by its name alone.
+fn resolve_local(
+    path: &Path,
+    out_dir: &Path,
+    expect_sha256: Option<&str>,
+    sink: &mut dyn ProgressSink,
+) -> Result<PathBuf, String> {
+    let bare = is_bare_name(path);
+    let in_models = out_dir.join(path);
+    let found = if path.is_file() {
+        Some(path.to_path_buf())
+    } else if bare && in_models.is_file() {
+        Some(in_models.clone())
+    } else {
+        None
+    };
+
+    let Some(found) = found else {
+        let reason = if bare {
+            format!(
+                "no model file at {}, and none at {}; pass a path that exists, \
+                 owner/name:file.gguf, owner/name, or an https URL",
+                path.display(),
+                in_models.display()
+            )
+        } else {
+            format!(
+                "no model file at {}; pass a path that exists, owner/name:file.gguf, \
+                 owner/name, or an https URL",
+                path.display()
+            )
+        };
+        sink.on_failed(&reason);
+        return Err(reason);
+    };
+
+    if let Err(e) = verify_if_asked(&found, expect_sha256) {
+        sink.on_failed(&e);
+        return Err(e);
+    }
+    let bytes = fs::metadata(&found).map(|m| m.len()).unwrap_or(0);
+    sink.on_finished(&found, bytes, expect_sha256.is_some());
+    Ok(found)
+}
+
+/// The digest a file of a repository is checked against.
+///
+/// The digest the caller gave wins. A file that is already on this machine is
+/// used without asking anything — no network call is made for a model that is
+/// there. A file that is about to be fetched is checked against the digest
+/// Hugging Face publishes for it, when the repository publishes one.
+fn digest_to_check(
+    repo: &str,
+    file: &str,
+    dest: &Path,
+    expect_sha256: Option<&str>,
+    token: Option<&hf::Token>,
+    base: &str,
+) -> Option<String> {
+    if let Some(digest) = expect_sha256 {
+        return Some(digest.to_string());
+    }
+    if dest.is_file() {
+        return None;
+    }
+    published_digest(repo, file, token, base)
+}
+
+/// The digest a repository publishes for one of its files, when it publishes
+/// one and the tree can be read.
+fn published_digest(
+    repo: &str,
+    file: &str,
+    token: Option<&hf::Token>,
+    base: &str,
+) -> Option<String> {
+    hf::repo_digests_at(repo, &curl_binary(), token, base)
+        .and_then(|digests| digests.get(file).cloned())
+}
+
 /// Resolve a bare repository id to one model file.
 ///
 /// The curated table comes first, so the default model resolves without a
 /// round trip. Every other id is listed, and the selection rule refuses
-/// anything but a single candidate.
+/// anything but a single candidate. A model that is split into shards is
+/// fetched whole: `crates/gguf` opens the first shard and reads the others
+/// beside it, so a set that is only half there cannot be opened.
 fn resolve_repository(
     repo: &str,
     out_dir: &Path,
     expect_sha256: Option<&str>,
     sink: &mut dyn ProgressSink,
     token: Option<&hf::Token>,
+    base: &str,
 ) -> Result<PathBuf, String> {
     if let Some((file, sha256)) = hf::curated(repo) {
         return fetch_with_token(
-            &hf_url(repo, file),
+            &hf_url_at(repo, file, base),
             &out_dir.join(file),
             Some(sha256),
             sink,
@@ -321,7 +425,7 @@ fn resolve_repository(
         );
     }
 
-    let files = match hf::list_repo_files_with(repo, &curl_binary(), token) {
+    let files = match hf::list_repo_files_at(repo, &curl_binary(), token, base) {
         Ok(files) => files,
         Err(reason) => {
             sink.on_failed(&reason);
@@ -329,12 +433,9 @@ fn resolve_repository(
         }
     };
 
-    let (file, digest) = match hf::select_model(&files) {
-        Ok(hf::Selection::Single(file)) => (file, expect_sha256),
-        Ok(hf::Selection::Split { base, shards }) => {
-            // The first shard is downloaded; `crates/gguf` finds the others.
-            (format!("{base}-00001-of-{shards:05}.gguf"), expect_sha256)
-        }
+    let chosen: Vec<String> = match hf::select_model(&files) {
+        Ok(hf::Selection::Single(file)) => vec![file],
+        Ok(hf::Selection::Split { files, .. }) => files,
         Err(err) => {
             let reason = selection_message(repo, &err);
             sink.on_failed(&reason);
@@ -342,13 +443,38 @@ fn resolve_repository(
         }
     };
 
-    fetch_with_token(
-        &hf_url(repo, &file),
-        &out_dir.join(&file),
-        digest,
-        sink,
-        token,
-    )
+    // The digests the repository publishes are read once, and only when
+    // something is missing: a set that is already on this machine costs no
+    // network call at all.
+    let digests = if chosen.iter().any(|file| !out_dir.join(file).is_file()) {
+        hf::repo_digests_at(repo, &curl_binary(), token, base)
+    } else {
+        None
+    };
+
+    let mut first: Option<PathBuf> = None;
+    for file in &chosen {
+        let dest = out_dir.join(file);
+        // The digest of the caller names one file, so it is used only when
+        // the repository offers exactly one.
+        let digest = match expect_sha256 {
+            Some(digest) if chosen.len() == 1 => Some(digest.to_string()),
+            _ if dest.is_file() => None,
+            _ => digests.as_ref().and_then(|digests| digests.get(file).cloned()),
+        };
+        let path = fetch_with_token(
+            &hf_url_at(repo, file, base),
+            &dest,
+            digest.as_deref(),
+            sink,
+            token,
+        )?;
+        if first.is_none() {
+            first = Some(path);
+        }
+    }
+
+    first.ok_or_else(|| format!("the repository {repo} names no file"))
 }
 
 /// The refusal message of a repository that offers no single candidate.
@@ -981,6 +1107,167 @@ mod tests {
                 "a host that is not Hugging Face must never be sent the token: {request}"
             );
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- what is already on this machine, and what is fetched ---------------
+
+    #[test]
+    fn a_bare_file_name_is_looked_for_in_the_models_directory() {
+        let dir = scratch("bare-name");
+        let path = dir.join("model.gguf");
+        fs::write(&path, b"weights").unwrap();
+        // The name alone names a model that is already downloaded.
+        assert_eq!(resolve("model.gguf", &dir, None).unwrap(), path);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bare_file_name_that_is_nowhere_names_both_places_it_was_looked_for() {
+        let dir = scratch("bare-missing");
+        let err = resolve("no-such-model.gguf", &dir, None).unwrap_err();
+        assert!(err.contains("no model file at"), "unexpected: {err}");
+        assert!(
+            err.contains(&dir.display().to_string()),
+            "the models directory must be named: {err}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_fetched_from_a_repository_is_checked_against_the_digest_it_publishes() {
+        if !curl_is_available() {
+            eprintln!("curl is not available here, so the published digest is not exercised");
+            return;
+        }
+        const BODY: &[u8] = b"0123456789";
+        let tree = format!(
+            r#"[{{"type":"file","path":"model.gguf","size":10,"lfs":{{"oid":"{}","size":10}}}}]"#,
+            sha256::to_hex(&sha256::sha256_bytes(BODY))
+        );
+        let listener = crate::test_http::Listener::start(3, move |request| {
+            let line = request.lines().next().unwrap_or_default();
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path.ends_with("/tree/main") {
+                crate::test_http::reply("200 OK", tree.as_bytes(), request)
+            } else {
+                crate::test_http::reply("200 OK", BODY, request)
+            }
+        });
+        let dir = scratch("published-digest");
+        let mut sink = RecordingSink::default();
+
+        let got = resolve_source_at(
+            parse("owner/name:model.gguf").unwrap(),
+            &dir,
+            None,
+            &mut sink,
+            None,
+            &listener.base,
+        )
+        .unwrap();
+
+        assert_eq!(got, dir.join("model.gguf"));
+        assert_eq!(sink.finished.len(), 1);
+        assert!(
+            sink.finished[0].2,
+            "the digest the repository publishes must be checked: {:?}",
+            sink.finished
+        );
+        listener.asked();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_digest_is_not_the_one_published_is_refused() {
+        if !curl_is_available() {
+            eprintln!("curl is not available here, so the refusal is not exercised");
+            return;
+        }
+        const BODY: &[u8] = b"0123456789";
+        let tree = format!(
+            r#"[{{"type":"file","path":"model.gguf","size":10,"lfs":{{"oid":"{}","size":10}}}}]"#,
+            "0".repeat(64)
+        );
+        let listener = crate::test_http::Listener::start(3, move |request| {
+            let line = request.lines().next().unwrap_or_default();
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path.ends_with("/tree/main") {
+                crate::test_http::reply("200 OK", tree.as_bytes(), request)
+            } else {
+                crate::test_http::reply("200 OK", BODY, request)
+            }
+        });
+        let dir = scratch("wrong-digest");
+        let mut sink = RecordingSink::default();
+
+        let err = resolve_source_at(
+            parse("owner/name:model.gguf").unwrap(),
+            &dir,
+            None,
+            &mut sink,
+            None,
+            &listener.base,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("sha256 mismatch"), "unexpected: {err}");
+        assert!(!dir.join("model.gguf").exists(), "no file may be left");
+        assert!(!dir.join("model.gguf.part").exists(), "no part may be left");
+        listener.asked();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_shard_of_a_split_set_is_fetched() {
+        if !curl_is_available() {
+            eprintln!("curl is not available here, so the split set is not fetched");
+            return;
+        }
+        const FIRST: &[u8] = b"shard-one";
+        const SECOND: &[u8] = b"shard-two";
+        let listing = r#"{"siblings":[{"rfilename":"m-00001-of-00002.gguf"},{"rfilename":"m-00002-of-00002.gguf"}]}"#;
+        let tree = format!(
+            r#"[{{"type":"file","path":"m-00001-of-00002.gguf","size":9,"lfs":{{"oid":"{}","size":9}}}},{{"type":"file","path":"m-00002-of-00002.gguf","size":9,"lfs":{{"oid":"{}","size":9}}}}]"#,
+            sha256::to_hex(&sha256::sha256_bytes(FIRST)),
+            sha256::to_hex(&sha256::sha256_bytes(SECOND)),
+        );
+        let listener = crate::test_http::Listener::start(6, move |request| {
+            let line = request.lines().next().unwrap_or_default();
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path.ends_with("/tree/main") {
+                crate::test_http::reply("200 OK", tree.as_bytes(), request)
+            } else if path.starts_with("/api/models/") {
+                crate::test_http::reply("200 OK", listing.as_bytes(), request)
+            } else if path.ends_with("m-00001-of-00002.gguf") {
+                crate::test_http::reply("200 OK", FIRST, request)
+            } else {
+                crate::test_http::reply("200 OK", SECOND, request)
+            }
+        });
+        let dir = scratch("split-set");
+        let mut sink = RecordingSink::default();
+
+        let got = resolve_source_at(
+            parse("owner/name").unwrap(),
+            &dir,
+            None,
+            &mut sink,
+            None,
+            &listener.base,
+        )
+        .unwrap();
+
+        assert_eq!(got, dir.join("m-00001-of-00002.gguf"));
+        assert_eq!(fs::read(dir.join("m-00001-of-00002.gguf")).unwrap(), FIRST);
+        assert_eq!(fs::read(dir.join("m-00002-of-00002.gguf")).unwrap(), SECOND);
+        assert_eq!(sink.finished.len(), 2, "both shards: {:?}", sink.finished);
+        assert!(
+            sink.finished.iter().all(|(_, _, checked)| *checked),
+            "both shards are checked against the digest the repository publishes: {:?}",
+            sink.finished
+        );
+        listener.asked();
         fs::remove_dir_all(&dir).unwrap();
     }
 }
