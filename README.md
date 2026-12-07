@@ -1,0 +1,239 @@
+# Barracuda AI Systems Accelerator
+
+A native Windows desktop application that loads a GGUF model on the local
+NVIDIA GPU, records every load and every call as a trace with a tab of its own,
+and serves an OpenAI-compatible endpoint from the same process.
+
+There is no browser, no webview and no llama.cpp in it: the product loads the
+model, runs the calls and serves the endpoint itself.
+
+Copyright (c) 2026 Tico Internet LLC. Licensed under the Apache License, 2.0.
+
+---
+
+## Requirements
+
+| Need | Why |
+|---|---|
+| Windows 11, x64 | the product is Windows-only |
+| Rust `stable-x86_64-pc-windows-msvc` | pinned by `rust-toolchain.toml`; do not override it |
+| An NVIDIA GPU and its driver | the measured path runs on CUDA. Without a card the CPU reference backend still runs, far slower |
+| A GGUF model this build runs | dense `qwen3`. Anything else is detected and refused with the reason |
+
+The built-in default model is `unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf`.
+
+---
+
+## Quick start
+
+```powershell
+# 1. Build the release binary.
+cargo build --release --locked -p barracuda
+
+# 2. Resolve the model. A model that is already on the machine is never
+#    downloaded a second time.
+.\target\release\barracuda.exe fetch --model unsloth/Qwen3-0.6B-GGUF
+
+# 3. Open the window. It loads the model, gives every load a tab of its own and
+#    starts the endpoint.
+.\target\release\barracuda.exe
+```
+
+The base URL of the endpoint is in the top bar of the window and in
+`%LOCALAPPDATA%\Barracuda\endpoint.txt`. Query it from anywhere on the machine:
+
+```powershell
+$base = (Get-Content "$env:LOCALAPPDATA\Barracuda\endpoint.txt" -Raw).Trim() -replace '/v1$',''
+$body = '{"model":"Qwen3-0.6B-IQ4_XS","messages":[{"role":"user","content":"Name three colours."}],"max_tokens":256}'
+Invoke-WebRequest -Uri "$base/v1/chat/completions" -Method POST -ContentType 'application/json' -Body $body -UseBasicParsing
+```
+
+Give `max_tokens` room. This model thinks before it answers, and a reply that
+uses its whole budget comes back with `"finish_reason": "length"` — cut off, not
+whole.
+
+---
+
+## The ways to run it
+
+| Command | What it does | Exit codes |
+|---|---|---|
+| `barracuda.exe` or `barracuda.exe gui` | The desktop window. Loads the model of the settings and starts the endpoint. | 0, or 4 when the window cannot be opened |
+| `barracuda.exe serve` | Headless. Loads the model and serves the endpoint until the process is interrupted. The base URL is the first line it prints. | 0, or 4 when the address cannot be bound |
+| `barracuda.exe fetch --model <ref> [--models-dir <dir>] [--sha256 <digest>]` | Resolves a model, downloads it only when it is missing, and prints its path. | 0, or 3 for a model, reference or download error |
+| `barracuda.exe probe` | Prints the hardware probe. It never fails: what it cannot read is printed as `unknown`. | 0, or 4 |
+| `barracuda.exe legal-check` | Prints the legal lines and the version line. | 0, or 6 while a line is still a placeholder |
+| `barracuda.exe version` | Prints the version line: version, build date and commit. | 0 |
+| `barracuda.exe --help` | The commands above. | 0 |
+
+Exit codes across the modes: **0** success, **2** a usage error, **3** a model,
+reference or download error, **4** a GPU or hardware error (including a window
+that cannot be opened and an address that cannot be bound), **5** a verification
+mismatch (no mode ends in 5 today), **6** the legal-line gate.
+
+---
+
+## Install, unattended
+
+```powershell
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1 -Model unsloth/Qwen3-0.6B-GGUF
+```
+
+The installer takes exactly one parameter and asks nothing. It checks the
+platform and PowerShell, builds the release binary, installs it, fetches the
+model, probes the hardware, prints the legal lines, writes a launcher and a
+Start-menu shortcut, and prints a summary.
+
+| It writes | Where |
+|---|---|
+| the binary | `%LOCALAPPDATA%\Programs\Barracuda\barracuda.exe` |
+| the launcher | `%LOCALAPPDATA%\Programs\Barracuda\barracuda.cmd` |
+| the log | `%LOCALAPPDATA%\Barracuda\install.log` |
+
+Its refusals: **2** wrong platform, PowerShell older than 5.1, or no
+`Cargo.toml` next to the script; **3** no cargo, or a toolchain that is not
+`x86_64-pc-windows-msvc`; **4** the build failed; **5** the model could not be
+resolved or transferred; **6** the hardware probe failed. A legal line that is
+still a placeholder does not fail the installation: the installer exits 0 and
+prints `RELEASE GATE: not passed`.
+
+---
+
+## The endpoint
+
+The endpoint speaks the dialect of the OpenAI API. It serves the session that
+is ready, and every answer comes from the runtime of the product.
+
+| Path | What it answers |
+|---|---|
+| `GET /health` | whether the endpoint is alive and whether a model is loaded |
+| `GET /v1/models` | the model the endpoint serves |
+| `POST /v1/chat/completions` | a chat completion; `stream: true` streams it |
+| `POST /v1/completions` | a completion of a prompt |
+| `GET /v1/stats`, `GET /stats` | the measurements of the session that is running |
+
+Things worth knowing before you call it:
+
+- **The model name.** Name the model `/v1/models` lists, or leave `model` out. A
+  name the endpoint does not serve is refused with 404 and the reason.
+- **The budget.** A `max_tokens` above the context that is left is refused with
+  400 and the reason, instead of being cut silently.
+- **Why a reply ended.** `finish_reason` is `stop` or `length`. `length` means
+  the reply was cut off by its budget or by the context.
+- **The numbers.** `usage` and `timings` carry the prompt tokens, the
+  completion tokens and the two phases of the call, prefill and decode, in
+  milliseconds and in tokens per second. A number that was not measured is
+  `null`, never a zero.
+- **A stream.** `stream: true` answers with `text/event-stream`; every chunk is
+  a `data:` line and the stream ends with `data: [DONE]`. The last chunk carries
+  the usage and the timings.
+- **No authentication.** The endpoint has none. It binds the loopback address by
+  default; binding it to an address other machines can reach puts an open model
+  server on your network.
+
+---
+
+## Models
+
+A model reference is one of three things:
+
+| Form | Example |
+|---|---|
+| a local path | `G:\models\Qwen3-0.6B-IQ4_XS.gguf` |
+| a repository id | `unsloth/Qwen3-0.6B-GGUF` |
+| a file in a repository | `unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf` |
+
+Where models are kept, in order: `BARRACUDA_MODELS_DIR`, then
+`QWEN_SM89_MODELS`, then `G:\models`. `fetch --models-dir <dir>` names a
+directory for one call, and `fetch --sha256 <digest>` refuses a file whose
+digest is not the one named.
+
+This build runs dense `qwen3`. A model of another architecture, or a
+mixture-of-experts model, is detected from the header of its file and refused
+before anything is planned, with the reason: what the model is, and what this
+build runs.
+
+---
+
+## Environment variables
+
+| Variable | What it names |
+|---|---|
+| `BARRACUDA_PORT` | the port the endpoint binds. It is bound exactly: a port that is taken is an error, never a silent fall back |
+| `BARRACUDA_BIND` | the address the endpoint binds. The loopback address is the default |
+| `BARRACUDA_MODELS_DIR` | the directory the models are kept in |
+| `QWEN_SM89_MODELS` | the runner's own models directory, used when `BARRACUDA_MODELS_DIR` is not set |
+| `BARRACUDA_HOME` | the install directory, read by `install.ps1` only |
+
+There is no variable that points the product at another server. The window asks
+the endpoint the product itself serves.
+
+Without `BARRACUDA_PORT` the operating system chooses a free port, so a machine
+whose usual ports are taken still gets an endpoint. The port the listener really
+bound is what the window shows, what `endpoint.txt` holds and what `serve`
+prints.
+
+---
+
+## Files on disk
+
+| File | Path |
+|---|---|
+| settings | `%APPDATA%\Barracuda\settings.json` |
+| the base URL of the endpoint | `%LOCALAPPDATA%\Barracuda\endpoint.txt` |
+| traces | `%LOCALAPPDATA%\Barracuda\traces` |
+| install log | `%LOCALAPPDATA%\Barracuda\install.log` |
+
+The settings hold the theme, the models that were loaded last, the size of the
+window, the models directory and the calibration.
+
+---
+
+## What the window shows
+
+- **The top bar**: the product, the state of the session, the model that is
+  ready, the base URL of the endpoint and the model to load.
+- **The sidebar**: one row per trace, newest first.
+- **One tab per load**: the facts of the session, what the detector found, the
+  numbers of the last call, the log that follows the newest line, a prompt for
+  a single call and a conversation.
+- **Endpoints**: the base URL and every path, with a button to copy each.
+- **Endpoint client**: the window asking the endpoint of the product over HTTP,
+  the way any other client would, so the endpoint is exercised from inside the
+  product.
+- **About**: the version line and the legal lines.
+
+---
+
+## Tests
+
+```powershell
+cargo test --workspace
+```
+
+380 passed, 0 failed, 28 ignored at the last code change, commit `bcd24a0`. The
+ignored tests need a card and the NVIDIA driver, or the real 35B model. One of
+them can be run on purpose:
+
+```powershell
+cargo test -p model --test detect -- --ignored
+```
+
+---
+
+## Known limits
+
+- **The division line is still a placeholder**, so `legal-check` exits 6 and a
+  release may not be packaged. No substitute was invented.
+- **Only dense `qwen3` runs.** Two real models were exercised: the dense
+  Qwen3-0.6B, which runs, and a 35B hybrid mixture-of-experts, which is detected
+  and refused.
+- **A process that is killed leaves `endpoint.txt` behind**, naming a port
+  nothing serves. A clean exit removes it; a hard kill cannot.
+- **The conversation panels do not paint the numbers of a reply.** They are the
+  facts of the trace the call belongs to, in the tab of that trace. A reply that
+  was cut short says so in the conversation; a whole one has no line under it.
+- **The endpoint has no authentication**, as written above.
+
+Deeper notes — the acceptance run, the installer run, the measurements on real
+models — are in `docs/superpowers/notes/`.
