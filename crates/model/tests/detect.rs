@@ -239,7 +239,7 @@ fn refuses_a_model_whose_tensor_types_this_build_cannot_decode() {
     // load fails later, inside the mapping, with an id nobody can read.
     let mut tensors = dense_tensors();
     for tensor in tensors.iter_mut() {
-        tensor.ty = 20; // IQ4_NL
+        tensor.ty = 29; // IQ1_M, which this build does not decode
     }
     let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
 
@@ -252,12 +252,35 @@ fn refuses_a_model_whose_tensor_types_this_build_cannot_decode() {
 
     let reason = detection.refusal_reason().expect("a refusal reason");
     assert!(
-        reason.contains("IQ4_NL"),
+        reason.contains("IQ1_M"),
         "the reason names the quantisation: {reason}"
     );
     assert!(
-        reason.contains("IQ4_XS"),
+        reason.contains("Q8_0"),
         "the reason names what this build decodes: {reason}"
+    );
+}
+
+/// A type this build decodes is named as ggml names it, on the path that
+/// accepts it: the refusal of a model that mixes it with a type this build
+/// cannot decode lists it among the decodable ones.
+#[test]
+fn a_decoded_type_is_named_as_ggml_names_it() {
+    let mut tensors = dense_tensors();
+    for (at, tensor) in tensors.iter_mut().enumerate() {
+        tensor.ty = if at == 0 { 29 } else { 30 }; // one IQ1_M, the rest BF16
+    }
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert!(!detection.can_run());
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("IQ1_M"),
+        "the undecodable type is named: {reason}"
+    );
+    assert!(
+        reason.contains("BF16"),
+        "ggml type 30 is named BF16, and the reason says: {reason}"
     );
 }
 
@@ -284,6 +307,10 @@ fn every_tensor_type_of_ggml_is_named_as_ggml_names_it() {
     // integers and the double of ggml, then IQ1_M and BF16: a table that says
     // otherwise names a type that is not in the file, and a reader who looks it
     // up finds something else.
+    //
+    // Every id here is one this build does not decode. A type it does decode
+    // is named on the accepting path instead, which
+    // `a_decoded_type_is_named_as_ggml_names_it` covers.
     for (id, name) in [
         (24u32, "I8"),
         (25, "I16"),
@@ -291,7 +318,6 @@ fn every_tensor_type_of_ggml_is_named_as_ggml_names_it() {
         (27, "I64"),
         (28, "F64"),
         (29, "IQ1_M"),
-        (30, "BF16"),
         (34, "TQ1_0"),
         (35, "TQ2_0"),
         (39, "MXFP4"),

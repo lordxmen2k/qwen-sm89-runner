@@ -404,6 +404,16 @@ fn gather_row_matches_the_cpu_reference_for_every_type() {
         (GgmlType::Q4K, random_blocks(144, rows * cols / 256, &[0, 2], 403)),
         (GgmlType::Q6K, random_blocks(210, rows * cols / 256, &[208], 404)),
         (GgmlType::Iq4Xs, random_blocks(136, rows * cols / 256, &[0], 405)),
+        (GgmlType::Q4_0, random_blocks(18, rows * cols / 32, &[0], 421)),
+        (GgmlType::Q4_1, random_blocks(20, rows * cols / 32, &[0, 2], 422)),
+        (GgmlType::Q5_0, random_blocks(22, rows * cols / 32, &[0], 423)),
+        (GgmlType::Q5_1, random_blocks(24, rows * cols / 32, &[0, 2], 424)),
+        (GgmlType::Q8_0, random_blocks(34, rows * cols / 32, &[0], 425)),
+        (GgmlType::Iq4Nl, random_blocks(18, rows * cols / 32, &[0], 426)),
+        (GgmlType::Q2K, random_blocks(84, rows * cols / 256, &[80, 82], 427)),
+        (GgmlType::Q3K, random_blocks(110, rows * cols / 256, &[108], 428)),
+        (GgmlType::Q5K, random_blocks(176, rows * cols / 256, &[0, 2], 429)),
+        (GgmlType::Bf16, random_bf16(rows * cols, 430)),
     ];
 
     for (ty, bytes) in cases {
@@ -454,6 +464,16 @@ fn gather_row_is_bit_identical_to_the_cpu_reference() {
         (GgmlType::Q4K, random_blocks(144, rows, &[0, 2], 413)),
         (GgmlType::Q6K, random_blocks(210, rows, &[208], 414)),
         (GgmlType::Iq4Xs, random_blocks(136, rows, &[0], 415)),
+        (GgmlType::Q4_0, random_blocks(18, rows * cols / 32, &[0], 441)),
+        (GgmlType::Q4_1, random_blocks(20, rows * cols / 32, &[0, 2], 442)),
+        (GgmlType::Q5_0, random_blocks(22, rows * cols / 32, &[0], 443)),
+        (GgmlType::Q5_1, random_blocks(24, rows * cols / 32, &[0, 2], 444)),
+        (GgmlType::Q8_0, random_blocks(34, rows * cols / 32, &[0], 445)),
+        (GgmlType::Iq4Nl, random_blocks(18, rows * cols / 32, &[0], 446)),
+        (GgmlType::Q2K, random_blocks(84, rows, &[80, 82], 447)),
+        (GgmlType::Q3K, random_blocks(110, rows, &[108], 448)),
+        (GgmlType::Q5K, random_blocks(176, rows, &[0, 2], 449)),
+        (GgmlType::Bf16, random_bf16(rows * cols, 450)),
     ];
 
     for (ty, bytes) in cases {
@@ -665,6 +685,22 @@ fn random_blocks(bytes_per_block: usize, nblocks: usize, fp16_at: &[usize], seed
         for off in fp16_at {
             out[at + off..at + off + 2].copy_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
         }
+    }
+    out
+}
+
+/// `n` random bfloat16 values that are all finite. A bfloat16 whose exponent
+/// is all ones is an infinity or a NaN, and a NaN would compare unequal to
+/// itself in the tolerance test.
+fn random_bf16(n: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        let mut bits = xorshift(&mut state) as u16;
+        if bits & 0x7F80 == 0x7F80 {
+            bits &= 0xBFFF;
+        }
+        out.extend_from_slice(&bits.to_le_bytes());
     }
     out
 }

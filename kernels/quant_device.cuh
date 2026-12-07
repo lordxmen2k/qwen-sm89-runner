@@ -118,4 +118,157 @@ __device__ __forceinline__ float iq4xs_elem(const unsigned char* blk, int j) {
     return dl * (float)kvalues_iq4nl[code];
 }
 
+// block_q8_0: { fp16 d; i8 qs[32] } = 34 bytes.
+__device__ __forceinline__ float q8_0_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    return d * (float)(signed char)blk[2 + j];
+}
+
+// block_q4_0: { fp16 d; u8 qs[16] } = 18 bytes.
+__device__ __forceinline__ float q4_0_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const unsigned char q = blk[2 + (j & 15)];
+    const int nib = (j < 16) ? (q & 0xF) : (q >> 4);
+    return d * (float)(nib - 8);
+}
+
+// block_q4_1: { fp16 d; fp16 m; u8 qs[16] } = 20 bytes.
+__device__ __forceinline__ float q4_1_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const float m = fp16_to_f32(blk + 2);
+    const unsigned char q = blk[4 + (j & 15)];
+    const int nib = (j < 16) ? (q & 0xF) : (q >> 4);
+    return (float)nib * d + m;
+}
+
+// The fifth bit of a q5_0 / q5_1 quant. The low half of the block takes bit
+// `l` of qh, and the high half bit `l + 16`: `dequantize_row_q5_0` masks the
+// shifted word with 0x10, which selects bit 4 of `qh >> (l + 12)`, and that is
+// bit `l + 16` of qh.
+__device__ __forceinline__ int q5_high_bit(unsigned int qh, int j) {
+    const int l = j & 15;
+    const int bit = (j < 16) ? l : (l + 16);
+    return (int)((qh >> bit) & 1u);
+}
+
+// block_q5_0: { fp16 d; u8 qh[4]; u8 qs[16] } = 22 bytes.
+__device__ __forceinline__ float q5_0_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const unsigned int qh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8)
+                          | ((unsigned int)blk[4] << 16) | ((unsigned int)blk[5] << 24);
+    const unsigned char q = blk[6 + (j & 15)];
+    const int nib = (j < 16) ? (q & 0xF) : (q >> 4);
+    const int value = (nib | (q5_high_bit(qh, j) << 4)) - 16;
+    return d * (float)value;
+}
+
+// block_q5_1: { fp16 d; fp16 m; u8 qh[4]; u8 qs[16] } = 24 bytes.
+__device__ __forceinline__ float q5_1_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const float m = fp16_to_f32(blk + 2);
+    const unsigned int qh = (unsigned int)blk[4] | ((unsigned int)blk[5] << 8)
+                          | ((unsigned int)blk[6] << 16) | ((unsigned int)blk[7] << 24);
+    const unsigned char q = blk[8 + (j & 15)];
+    const int nib = (j < 16) ? (q & 0xF) : (q >> 4);
+    const int value = nib | (q5_high_bit(qh, j) << 4);
+    return (float)value * d + m;
+}
+
+// block_q2_K: { u8 scales[16]; u8 qs[64]; fp16 d; fp16 dmin } = 84 bytes.
+// One block is eight runs of 32 values; a run takes its own scale byte, and
+// the two halves of a run take the two halves of the 32-byte quant window.
+__device__ __forceinline__ float q2k_elem(const unsigned char* blk, int j) {
+    const unsigned char* scales = blk;
+    const unsigned char* qs = blk + 16;
+    const float d = fp16_to_f32(blk + 80);
+    const float min = fp16_to_f32(blk + 82);
+
+    const int run = j >> 5;          // 0..7
+    const int l = j & 31;
+    const int shift = 2 * (run & 3);
+    const unsigned char sc = scales[run * 2 + ((l >= 16) ? 1 : 0)];
+    const float dl = d * (float)(sc & 0xF);
+    const float ml = min * (float)(sc >> 4);
+    const int q = (qs[(j >> 7) * 32 + l] >> shift) & 3;
+    return dl * (float)q - ml;
+}
+
+// The sixteen 6-bit scales of a block_q3_K, in the order its quants use them.
+// Mirrors the `aux` shuffle of dequantize_row_q3_K.
+__device__ __forceinline__ void q3k_scales(const unsigned char* sc, signed char* out) {
+    const unsigned int kmask1 = 0x03030303u;
+    const unsigned int kmask2 = 0x0f0f0f0fu;
+    unsigned int aux[4];
+    aux[0] = (unsigned int)sc[0] | ((unsigned int)sc[1] << 8) | ((unsigned int)sc[2] << 16) | ((unsigned int)sc[3] << 24);
+    aux[1] = (unsigned int)sc[4] | ((unsigned int)sc[5] << 8) | ((unsigned int)sc[6] << 16) | ((unsigned int)sc[7] << 24);
+    aux[2] = (unsigned int)sc[8] | ((unsigned int)sc[9] << 8) | ((unsigned int)sc[10] << 16) | ((unsigned int)sc[11] << 24);
+    aux[3] = 0u;
+    const unsigned int tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    for (int i = 0; i < 4; ++i) {
+        out[i * 4 + 0] = (signed char)(aux[i] & 0xFF);
+        out[i * 4 + 1] = (signed char)((aux[i] >> 8) & 0xFF);
+        out[i * 4 + 2] = (signed char)((aux[i] >> 16) & 0xFF);
+        out[i * 4 + 3] = (signed char)((aux[i] >> 24) & 0xFF);
+    }
+}
+
+// block_q3_K: { u8 hmask[32]; u8 qs[64]; u8 scales[12]; fp16 d } = 110 bytes.
+__device__ __forceinline__ float q3k_elem(const unsigned char* blk, int j) {
+    const unsigned char* hmask = blk;
+    const unsigned char* qs = blk + 32;
+    const float d_all = fp16_to_f32(blk + 108);
+
+    signed char scales[16];
+    q3k_scales(blk + 96, scales);
+
+    const int run = j >> 5;          // 0..7
+    const int l = j & 31;
+    const int shift = 2 * (run & 3);
+    const unsigned char m = (unsigned char)(1u << run);
+    const float dl = d_all * (float)((int)scales[run * 2 + ((l >= 16) ? 1 : 0)] - 32);
+    const int q = (qs[(j >> 7) * 32 + l] >> shift) & 3;
+    const int high = (hmask[l] & m) ? 0 : 4;
+    return dl * (float)(q - high);
+}
+
+// block_q5_K: { fp16 d; fp16 dmin; u8 scales[12]; u8 qh[32]; u8 qs[128] } = 176 bytes.
+__device__ __forceinline__ float q5k_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const float dmin = fp16_to_f32(blk + 2);
+    const unsigned char* scales = blk + 4;
+    const unsigned char* qh = blk + 16;
+    const unsigned char* qs = blk + 48;
+
+    const int group = j >> 6;        // 0..3, one per 64 weights
+    const int sub = (j >> 5) & 1;    // 0 or 1, one per 32 weights
+    const int l = j & 31;
+
+    int sc, m;
+    q4k_scale_min(scales, group * 2 + sub, &sc, &m);
+
+    const unsigned char q = qs[group * 32 + l];
+    const int nib = (sub == 0) ? (q & 0xF) : (q >> 4);
+    const unsigned int mask = 1u << (2 * group + sub);
+    const int high = (qh[l] & mask) ? 16 : 0;
+    return d * (float)sc * (float)(nib + high) - dmin * (float)m;
+}
+
+// block_iq4_nl: { fp16 d; u8 qs[16] } = 18 bytes.
+__device__ __forceinline__ float iq4nl_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const unsigned char q = blk[2 + (j & 15)];
+    const int code = (j < 16) ? (q & 0xF) : (q >> 4);
+    return d * (float)kvalues_iq4nl[code];
+}
+
+// A bfloat16 is the top half of an f32. Mirrors ggml_bf16_to_fp32.
+__device__ __forceinline__ float bf16_elem(const unsigned char* p) {
+    const unsigned int bits = ((unsigned int)p[0] | ((unsigned int)p[1] << 8)) << 16;
+    return __int_as_float((int)bits);
+}
+
 #endif

@@ -47,6 +47,22 @@ fn random_f32(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// `n` random bfloat16 values that are all finite. A bfloat16 whose exponent
+/// is all ones is an infinity or a NaN, and a NaN would compare unequal to
+/// itself in the tolerance test.
+fn random_bf16(n: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        let mut bits = xorshift(&mut state) as u16;
+        if bits & 0x7F80 == 0x7F80 {
+            bits &= 0xBFFF;
+        }
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
+
 fn cpu_gemv(ty: GgmlType, w: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     let b = CpuRefBackend::new();
     let mut wb: CpuBuf = b.alloc(w.len()).unwrap();
@@ -152,6 +168,45 @@ fn gemv_iq4_xs_matches_the_cpu_reference() {
     assert_close("gemv_iq4_xs", &got, &want);
 }
 
+/// Every block type the product decodes, on a matrix that is not a multiple of
+/// the launch width, so a kernel that walks off the end of a row is caught.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gemv_of_every_block_type_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let (rows, cols) = (33usize, 512usize);
+
+    for (label, ty, block, bytes, fp16_at, seed) in [
+        ("q4_0", GgmlType::Q4_0, 32usize, 18usize, &[0usize][..], 71u64),
+        ("q4_1", GgmlType::Q4_1, 32, 20, &[0, 2][..], 72),
+        ("q5_0", GgmlType::Q5_0, 32, 22, &[0][..], 73),
+        ("q5_1", GgmlType::Q5_1, 32, 24, &[0, 2][..], 74),
+        ("q8_0", GgmlType::Q8_0, 32, 34, &[0][..], 75),
+        ("iq4_nl", GgmlType::Iq4Nl, 32, 18, &[0][..], 76),
+        ("q2_k", GgmlType::Q2K, 256, 84, &[80, 82][..], 77),
+        ("q3_k", GgmlType::Q3K, 256, 110, &[108][..], 78),
+        ("q5_k", GgmlType::Q5K, 256, 176, &[0, 2][..], 79),
+    ] {
+        let w = random_blocks(bytes, rows * cols / block, fp16_at, seed);
+        let x = random_f32(cols, seed + 1);
+        let want = cpu_gemv(ty, &w, rows, cols, &x);
+        let got = cuda_gemv(&g, ty, &w, rows, cols, &x);
+        assert_close(label, &got, &want);
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gemv_bf16_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let (rows, cols) = (19usize, 64usize);
+    let w = random_bf16(rows * cols, 81);
+    let x = random_f32(cols, 82);
+    let want = cpu_gemv(GgmlType::Bf16, &w, rows, cols, &x);
+    let got = cuda_gemv(&g, GgmlType::Bf16, &w, rows, cols, &x);
+    assert_close("gemv_bf16", &got, &want);
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
 fn argmax_matches_the_cpu_reference() {
@@ -212,14 +267,23 @@ fn quantized_elements_match_the_cpu_reference_bit_for_bit() {
     let b = CpuRefBackend::new();
     let cols = 256usize;
 
-    for (label, ty, bytes, fp16_at, seed) in [
-        ("q4_k", GgmlType::Q4K, 144usize, &[0usize, 2][..], 31u64),
-        ("q6_k", GgmlType::Q6K, 210, &[208][..], 41),
-        ("iq4_xs", GgmlType::Iq4Xs, 136, &[0][..], 51),
+    for (label, ty, block_bytes, nblocks, fp16_at, seed) in [
+        ("q4_k", GgmlType::Q4K, 144usize, 1usize, &[0usize, 2][..], 31u64),
+        ("q6_k", GgmlType::Q6K, 210, 1, &[208][..], 41),
+        ("iq4_xs", GgmlType::Iq4Xs, 136, 1, &[0][..], 51),
+        ("q4_0", GgmlType::Q4_0, 18, 8, &[0][..], 91),
+        ("q4_1", GgmlType::Q4_1, 20, 8, &[0, 2][..], 92),
+        ("q5_0", GgmlType::Q5_0, 22, 8, &[0][..], 93),
+        ("q5_1", GgmlType::Q5_1, 24, 8, &[0, 2][..], 94),
+        ("q8_0", GgmlType::Q8_0, 34, 8, &[0][..], 95),
+        ("iq4_nl", GgmlType::Iq4Nl, 18, 8, &[0][..], 96),
+        ("q2_k", GgmlType::Q2K, 84, 1, &[80, 82][..], 97),
+        ("q3_k", GgmlType::Q3K, 110, 1, &[108][..], 98),
+        ("q5_k", GgmlType::Q5K, 176, 1, &[0, 2][..], 99),
     ] {
-        let block = random_blocks(bytes, 1, fp16_at, seed);
+        let block = random_blocks(block_bytes, nblocks, fp16_at, seed);
 
-        let mut wb: CpuBuf = b.alloc(bytes).unwrap();
+        let mut wb: CpuBuf = b.alloc(block.len()).unwrap();
         b.upload(&mut wb, &block).unwrap();
         let gw = g.upload_bytes(&block).unwrap();
 

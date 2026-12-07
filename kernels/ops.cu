@@ -86,6 +86,47 @@ extern "C" __global__ void gather_iq4_xs(
     out[j] = iq4xs_elem(blk, (int)(j % QK_K));
 }
 
+// One thread per column of the row, decoding the block that column lives in.
+#define BARRACUDA_GATHER(NAME, ELEM, BLOCK, TYPESIZE)                      \
+extern "C" __global__ void NAME(                                          \
+    const unsigned char* __restrict__ table,                              \
+    float* __restrict__ out,                                              \
+    unsigned int cols,                                                    \
+    unsigned int row)                                                     \
+{                                                                         \
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;         \
+    if (j >= cols) {                                                      \
+        return;                                                           \
+    }                                                                     \
+    const unsigned int nblocks = cols / BLOCK;                            \
+    const unsigned char* blk = table + (size_t)row * nblocks * TYPESIZE   \
+                              + (size_t)(j / BLOCK) * TYPESIZE;           \
+    out[j] = ELEM(blk, (int)(j % BLOCK));                                 \
+}
+
+BARRACUDA_GATHER(gather_q4_0, q4_0_elem, 32, 18)
+BARRACUDA_GATHER(gather_q4_1, q4_1_elem, 32, 20)
+BARRACUDA_GATHER(gather_q5_0, q5_0_elem, 32, 22)
+BARRACUDA_GATHER(gather_q5_1, q5_1_elem, 32, 24)
+BARRACUDA_GATHER(gather_q8_0, q8_0_elem, 32, 34)
+BARRACUDA_GATHER(gather_iq4_nl, iq4nl_elem, 32, 18)
+BARRACUDA_GATHER(gather_q2_k, q2k_elem, QK_K, 84)
+BARRACUDA_GATHER(gather_q3_k, q3k_elem, QK_K, 110)
+BARRACUDA_GATHER(gather_q5_k, q5k_elem, QK_K, 176)
+
+extern "C" __global__ void gather_bf16(
+    const unsigned char* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int cols,
+    unsigned int row)
+{
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    out[j] = bf16_elem(table + ((size_t)row * cols + j) * 2);
+}
+
 // ------------------------------------------------------------------ rmsnorm
 
 // One block, 256 threads, tree reduction in shared memory. blockDim must be a

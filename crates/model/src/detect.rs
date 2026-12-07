@@ -627,9 +627,19 @@ fn ggml_type_name(id: u32) -> String {
         return match ty {
             GgmlType::F32 => "F32".to_owned(),
             GgmlType::F16 => "F16".to_owned(),
+            GgmlType::Q4_0 => "Q4_0".to_owned(),
+            GgmlType::Q4_1 => "Q4_1".to_owned(),
+            GgmlType::Q5_0 => "Q5_0".to_owned(),
+            GgmlType::Q5_1 => "Q5_1".to_owned(),
+            GgmlType::Q8_0 => "Q8_0".to_owned(),
+            GgmlType::Q2K => "Q2_K".to_owned(),
+            GgmlType::Q3K => "Q3_K".to_owned(),
             GgmlType::Q4K => "Q4_K".to_owned(),
+            GgmlType::Q5K => "Q5_K".to_owned(),
             GgmlType::Q6K => "Q6_K".to_owned(),
+            GgmlType::Iq4Nl => "IQ4_NL".to_owned(),
             GgmlType::Iq4Xs => "IQ4_XS".to_owned(),
+            GgmlType::Bf16 => "BF16".to_owned(),
         };
     }
     match id {

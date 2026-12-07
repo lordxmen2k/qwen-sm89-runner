@@ -117,3 +117,63 @@ extern "C" __global__ void gemv_iq4_xs(
     }
     y[r] = acc;
 }
+
+// One thread per output row, one block of the weight's type at a time. The
+// block size and the block byte size are the ones of ggml-common.h, and the
+// host refuses a column count that is not a whole number of blocks before it
+// launches anything.
+#define BARRACUDA_GEMV(NAME, ELEM, BLOCK, TYPESIZE)                        \
+extern "C" __global__ void NAME(                                          \
+    const unsigned char* __restrict__ w,                                  \
+    const float* __restrict__ x,                                          \
+    float* __restrict__ y,                                                \
+    unsigned int rows,                                                    \
+    unsigned int cols)                                                    \
+{                                                                         \
+    const unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;         \
+    if (r >= rows) {                                                      \
+        return;                                                           \
+    }                                                                     \
+    const unsigned int nblocks = cols / BLOCK;                            \
+    const unsigned char* row = w + (size_t)r * nblocks * TYPESIZE;        \
+    float acc = 0.0f;                                                     \
+    for (unsigned int b = 0; b < nblocks; ++b) {                          \
+        const unsigned char* blk = row + (size_t)b * TYPESIZE;            \
+        const unsigned int base = b * BLOCK;                              \
+        for (int j = 0; j < BLOCK; ++j) {                                 \
+            acc += ELEM(blk, j) * x[base + j];                            \
+        }                                                                 \
+    }                                                                     \
+    y[r] = acc;                                                           \
+}
+
+BARRACUDA_GEMV(gemv_q4_0, q4_0_elem, 32, 18)
+BARRACUDA_GEMV(gemv_q4_1, q4_1_elem, 32, 20)
+BARRACUDA_GEMV(gemv_q5_0, q5_0_elem, 32, 22)
+BARRACUDA_GEMV(gemv_q5_1, q5_1_elem, 32, 24)
+BARRACUDA_GEMV(gemv_q8_0, q8_0_elem, 32, 34)
+BARRACUDA_GEMV(gemv_iq4_nl, iq4nl_elem, 32, 18)
+BARRACUDA_GEMV(gemv_q2_k, q2k_elem, QK_K, 84)
+BARRACUDA_GEMV(gemv_q3_k, q3k_elem, QK_K, 110)
+BARRACUDA_GEMV(gemv_q5_k, q5k_elem, QK_K, 176)
+
+// A bfloat16 row is `cols` two-byte values, so it is read element by element
+// rather than block by block.
+extern "C" __global__ void gemv_bf16(
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned int rows,
+    unsigned int cols)
+{
+    const unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) {
+        return;
+    }
+    const unsigned char* row = w + (size_t)r * cols * 2;
+    float acc = 0.0f;
+    for (unsigned int c = 0; c < cols; ++c) {
+        acc += bf16_elem(row + (size_t)c * 2) * x[c];
+    }
+    y[r] = acc;
+}

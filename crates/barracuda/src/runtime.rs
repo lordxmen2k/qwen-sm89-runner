@@ -1173,9 +1173,19 @@ fn dominant_quantisation(model: &GgufModel) -> String {
     match GgmlType::from_id(ty) {
         Ok(GgmlType::F32) => "f32".to_string(),
         Ok(GgmlType::F16) => "f16".to_string(),
+        Ok(GgmlType::Q4_0) => "q4_0".to_string(),
+        Ok(GgmlType::Q4_1) => "q4_1".to_string(),
+        Ok(GgmlType::Q5_0) => "q5_0".to_string(),
+        Ok(GgmlType::Q5_1) => "q5_1".to_string(),
+        Ok(GgmlType::Q8_0) => "q8_0".to_string(),
+        Ok(GgmlType::Q2K) => "q2_k".to_string(),
+        Ok(GgmlType::Q3K) => "q3_k".to_string(),
         Ok(GgmlType::Q4K) => "q4_k".to_string(),
+        Ok(GgmlType::Q5K) => "q5_k".to_string(),
         Ok(GgmlType::Q6K) => "q6_k".to_string(),
+        Ok(GgmlType::Iq4Nl) => "iq4_nl".to_string(),
         Ok(GgmlType::Iq4Xs) => "iq4_xs".to_string(),
+        Ok(GgmlType::Bf16) => "bf16".to_string(),
         Err(_) => format!("ggml type {ty}"),
     }
 }

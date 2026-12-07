@@ -7,8 +7,18 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
     match ty {
         GgmlType::F32 => dequant_f32(src, dst),
         GgmlType::F16 => dequant_f16(src, dst),
+        GgmlType::Bf16 => dequant_bf16(src, dst),
+        GgmlType::Q4_0 => dequant_q4_0(src, dst),
+        GgmlType::Q4_1 => dequant_q4_1(src, dst),
+        GgmlType::Q5_0 => dequant_q5_0(src, dst),
+        GgmlType::Q5_1 => dequant_q5_1(src, dst),
+        GgmlType::Q8_0 => dequant_q8_0(src, dst),
+        GgmlType::Q2K => dequant_q2k(src, dst),
+        GgmlType::Q3K => dequant_q3k(src, dst),
         GgmlType::Q4K => dequant_q4k(src, dst),
+        GgmlType::Q5K => dequant_q5k(src, dst),
         GgmlType::Q6K => dequant_q6k(src, dst),
+        GgmlType::Iq4Nl => dequant_iq4nl(src, dst),
         GgmlType::Iq4Xs => dequant_iq4xs(src, dst),
     }
 }
@@ -26,6 +36,11 @@ fn check(ty: GgmlType, src: &[u8], dst: &[f32]) -> Result<usize, QuantError> {
     Ok(blocks)
 }
 
+/// A little-endian half at `at`.
+fn half_at(src: &[u8], at: usize) -> f32 {
+    f16::from_le_bytes([src[at], src[at + 1]]).to_f32()
+}
+
 fn dequant_f32(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     for (i, chunk) in src.chunks_exact(4).enumerate() {
         dst[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -36,6 +51,101 @@ fn dequant_f32(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
 fn dequant_f16(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     for (i, chunk) in src.chunks_exact(2).enumerate() {
         dst[i] = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+    }
+    Ok(())
+}
+
+/// A bfloat16 is the top half of an f32: the value is its bits moved up by
+/// sixteen. Mirrors `ggml_bf16_to_fp32`.
+fn dequant_bf16(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (i, chunk) in src.chunks_exact(2).enumerate() {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
+        dst[i] = f32::from_bits(bits << 16);
+    }
+    Ok(())
+}
+
+// Mirrors dequantize_row_q4_0 in ggml/src/ggml-quants.c.
+fn dequant_q4_0(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(32).enumerate() {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = half_at(blk, 0);
+        let qs = &blk[2..18];
+        for j in 0..16 {
+            let x0 = (qs[j] & 0x0F) as i32 - 8;
+            let x1 = (qs[j] >> 4) as i32 - 8;
+            out[j] = x0 as f32 * d;
+            out[j + 16] = x1 as f32 * d;
+        }
+    }
+    Ok(())
+}
+
+// Mirrors dequantize_row_q4_1 in ggml/src/ggml-quants.c.
+fn dequant_q4_1(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(32).enumerate() {
+        let blk = &src[b * 20..(b + 1) * 20];
+        let d = half_at(blk, 0);
+        let m = half_at(blk, 2);
+        let qs = &blk[4..20];
+        for j in 0..16 {
+            let x0 = (qs[j] & 0x0F) as f32;
+            let x1 = (qs[j] >> 4) as f32;
+            out[j] = x0 * d + m;
+            out[j + 16] = x1 * d + m;
+        }
+    }
+    Ok(())
+}
+
+// Mirrors dequantize_row_q5_0 in ggml/src/ggml-quants.c.
+fn dequant_q5_0(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(32).enumerate() {
+        let blk = &src[b * 22..(b + 1) * 22];
+        let d = half_at(blk, 0);
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        for j in 0..16 {
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let x0 = ((qs[j] & 0x0F) as u32 | xh_0) as i32 - 16;
+            let x1 = ((qs[j] >> 4) as u32 | xh_1) as i32 - 16;
+            out[j] = x0 as f32 * d;
+            out[j + 16] = x1 as f32 * d;
+        }
+    }
+    Ok(())
+}
+
+// Mirrors dequantize_row_q5_1 in ggml/src/ggml-quants.c.
+fn dequant_q5_1(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(32).enumerate() {
+        let blk = &src[b * 24..(b + 1) * 24];
+        let d = half_at(blk, 0);
+        let m = half_at(blk, 2);
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..24];
+        for j in 0..16 {
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let x0 = ((qs[j] & 0x0F) as u32 | xh_0) as f32;
+            let x1 = ((qs[j] >> 4) as u32 | xh_1) as f32;
+            out[j] = x0 * d + m;
+            out[j + 16] = x1 * d + m;
+        }
+    }
+    Ok(())
+}
+
+// Mirrors dequantize_row_q8_0 in ggml/src/ggml-quants.c.
+fn dequant_q8_0(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(32).enumerate() {
+        let blk = &src[b * 34..(b + 1) * 34];
+        let d = half_at(blk, 0);
+        let qs = &blk[2..34];
+        for j in 0..32 {
+            out[j] = qs[j] as i8 as f32 * d;
+        }
     }
     Ok(())
 }
@@ -51,13 +161,119 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+// Mirrors dequantize_row_q2_K in ggml/src/ggml-quants.c.
+fn dequant_q2k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(256).enumerate() {
+        let blk = &src[b * 84..(b + 1) * 84];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = half_at(blk, 80);
+        let min = half_at(blk, 82);
+
+        let mut y = 0usize;
+        let mut is = 0usize;
+        for n in 0..2 {
+            let q = &qs[n * 32..(n + 1) * 32];
+            let mut shift = 0u32;
+            for _ in 0..4 {
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0F) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for byte in q.iter().take(16) {
+                    out[y] = dl * ((byte >> shift) & 3) as f32 - ml;
+                    y += 1;
+                }
+
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0F) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for byte in q.iter().skip(16) {
+                    out[y] = dl * ((byte >> shift) & 3) as f32 - ml;
+                    y += 1;
+                }
+
+                shift += 2;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sixteen 6-bit scales of a `block_q3_K`, in the order the block's
+/// quants use them. Mirrors the `aux` shuffle of `dequantize_row_q3_K`.
+fn q3k_scales(scales: &[u8]) -> [i8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+
+    let mut aux = [0u32; 4];
+    for (i, word) in aux.iter_mut().enumerate().take(3) {
+        let at = i * 4;
+        *word = u32::from_le_bytes([scales[at], scales[at + 1], scales[at + 2], scales[at + 3]]);
+    }
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | (((tmp) & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+
+    let mut out = [0i8; 16];
+    for (i, word) in aux.iter().enumerate() {
+        for (k, byte) in word.to_le_bytes().iter().enumerate() {
+            out[i * 4 + k] = *byte as i8;
+        }
+    }
+    out
+}
+
+// Mirrors dequantize_row_q3_K in ggml/src/ggml-quants.c.
+fn dequant_q3k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(256).enumerate() {
+        let blk = &src[b * 110..(b + 1) * 110];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let scales = q3k_scales(&blk[96..108]);
+        let d_all = half_at(blk, 108);
+
+        let mut y = 0usize;
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for n in 0..2 {
+            let q = &qs[n * 32..(n + 1) * 32];
+            let mut shift = 0u32;
+            for _ in 0..4 {
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let high = if hmask[l] & m != 0 { 0 } else { 4 };
+                    out[y] = dl * (((q[l] >> shift) & 3) as i32 - high) as f32;
+                    y += 1;
+                }
+
+                let dl = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let high = if hmask[l + 16] & m != 0 { 0 } else { 4 };
+                    out[y] = dl * (((q[l + 16] >> shift) & 3) as i32 - high) as f32;
+                    y += 1;
+                }
+
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 // Mirrors dequantize_row_q4_K in ggml/src/ggml-quants.c.
 fn dequant_q4k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     let blocks = dst.len() / 256;
     for b in 0..blocks {
         let blk = &src[b * 144..(b + 1) * 144];
-        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-        let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+        let d = half_at(blk, 0);
+        let dmin = half_at(blk, 2);
         let scales = &blk[4..16];
         let qs = &blk[16..144];
         let out = &mut dst[b * 256..(b + 1) * 256];
@@ -84,6 +300,45 @@ fn dequant_q4k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     Ok(())
 }
 
+// Mirrors dequantize_row_q5_K in ggml/src/ggml-quants.c.
+fn dequant_q5k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(256).enumerate() {
+        let blk = &src[b * 176..(b + 1) * 176];
+        let d = half_at(blk, 0);
+        let min = half_at(blk, 2);
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+
+        let mut y = 0usize;
+        let mut is = 0usize;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        for _ in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * sc1 as f32;
+            let m1 = min * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let m2 = min * m2 as f32;
+            let ql = &qs[(y / 2)..(y / 2) + 32];
+            for l in 0..32 {
+                let q = (ql[l] & 0x0F) as f32 + if qh[l] & u1 != 0 { 16.0 } else { 0.0 };
+                out[y + l] = d1 * q - m1;
+            }
+            for l in 0..32 {
+                let q = (ql[l] >> 4) as f32 + if qh[l] & u2 != 0 { 16.0 } else { 0.0 };
+                out[y + 32 + l] = d2 * q - m2;
+            }
+            y += 64;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    Ok(())
+}
+
 // Mirrors dequantize_row_q6_K in ggml/src/ggml-quants.c.
 fn dequant_q6k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     let blocks = dst.len() / 256;
@@ -92,7 +347,7 @@ fn dequant_q6k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
         let ql = &blk[0..128];
         let qh = &blk[128..192];
         let sc = &blk[192..208];
-        let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+        let d = half_at(blk, 208);
         let out = &mut dst[b * 256..(b + 1) * 256];
 
         for n in (0..256).step_by(128) {
@@ -121,12 +376,26 @@ const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
+// Mirrors dequantize_row_iq4_nl in ggml/src/ggml-quants.c.
+fn dequant_iq4nl(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(32).enumerate() {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = half_at(blk, 0);
+        let qs = &blk[2..18];
+        for j in 0..16 {
+            out[j] = d * KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32;
+            out[j + 16] = d * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+        }
+    }
+    Ok(())
+}
+
 // Mirrors dequantize_row_iq4_xs in ggml/src/ggml-quants.c.
 fn dequant_iq4xs(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
     let blocks = dst.len() / 256;
     for b in 0..blocks {
         let blk = &src[b * 136..(b + 1) * 136];
-        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let d = half_at(blk, 0);
         let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
         let scales_l = &blk[4..8];
         let qs = &blk[8..136];

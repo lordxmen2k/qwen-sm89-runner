@@ -161,13 +161,20 @@ model that is split into shards is fetched whole, because its shards are opened
 together. A repository that is private or gated needs a token: see
 [The Hugging Face token](#the-hugging-face-token).
 
-This build runs dense `qwen3` whose tensors use `F32`, `F16`, `Q4_K`, `Q6_K` or
-`IQ4_XS`. A model of another architecture, a mixture-of-experts model, or a
-model whose tensors use another quantisation is detected from the header of its
-file and refused before anything is opened, planned or moved onto the card,
-with the reason: what the model is, what it uses, and what this build runs. A
-quantisation this build does not decode is named — `IQ4_NL`, `IQ3_S` — and
-never reported as a bare id.
+This build runs dense `qwen3` whose tensors use `F32`, `F16`, `BF16`, `Q4_0`,
+`Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
+`IQ4_NL` or `IQ4_XS`. A model of another architecture, a mixture-of-experts
+model, or a model whose tensors use another quantisation is detected from the
+header of its file and refused before anything is opened, planned or moved onto
+the card, with the reason: what the model is, what it uses, and what this build
+runs. A quantisation this build does not decode is named — `IQ3_S`, `IQ1_M` —
+and never reported as a bare id.
+
+Every one of those decoders is checked against golden vectors produced by
+ggml's own NumPy implementation (`gguf-py/gguf/quants.py`), which shares no code
+with this repository, and every device kernel is checked bit for bit against the
+CPU reference on a real card. `tools/verify/quant_golden.py` regenerates the
+vectors.
 
 ---
 
@@ -289,7 +296,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-438 passed, 0 failed, 28 ignored at the last code change. The ignored tests need
+445 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 
