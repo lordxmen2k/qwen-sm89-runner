@@ -25,7 +25,7 @@ use crate::branding;
 use crate::chat;
 use crate::persist::{Settings, WindowGeometry};
 use crate::remote;
-use crate::runtime::{CallEvent, CallParams, Runtime};
+use crate::runtime::{CallEvent, CallParams, Runtime, StopReason};
 use crate::server::{self, Server};
 use crate::ui::about;
 use crate::ui::theme::{self, ThemeChoice};
@@ -35,6 +35,28 @@ use crate::ui::view_model::{self, TraceDetail, TraceState, TraceSummary};
 /// How often the interface looks for work while a load or a call is running.
 const BUSY_POLL: Duration = Duration::from_millis(100);
 
+/// How often the interface looks for work while nothing is running.
+///
+/// A frame every second costs next to nothing and it means the window can
+/// never be further behind its own endpoint than that.
+const IDLE_POLL: Duration = Duration::from_millis(1000);
+
+/// How many tokens a call of the window may produce.
+///
+/// The window asks for a budget that fits: the context of the session cuts the
+/// reply down when the conversation outgrows it, instead of refusing the turn.
+/// A reply that is cut says so, so a short reply is never read as a whole one.
+const WINDOW_MAX_TOKENS: usize = 512;
+
+/// The parameters of a call the window starts.
+fn window_params() -> CallParams {
+    CallParams {
+        max_tokens: WINDOW_MAX_TOKENS,
+        fit_to_context: true,
+        ..CallParams::default()
+    }
+}
+
 /// The width of the sidebar.
 const SIDEBAR_WIDTH: f32 = 240.0;
 
@@ -42,7 +64,14 @@ const SIDEBAR_WIDTH: f32 = 240.0;
 pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 720.0);
 
 /// The smallest the window may be.
-pub const MIN_WINDOW: (f32, f32) = (640.0, 480.0);
+///
+/// The size is the smallest one at which the log and the conversation still
+/// sit side by side and the facts still fit above them. A smaller window would
+/// stack the two panels and push the field a message is typed in off the
+/// bottom, so the product says what it needs instead of showing a window whose
+/// chat cannot be reached. `the_smallest_window_shows_both_panels` keeps the
+/// arithmetic honest.
+pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
 
 /// The settings the product starts with, and the problem with them.
 pub struct Startup {
@@ -187,6 +216,8 @@ pub struct BarracudaApp {
     notice: Option<String>,
     /// The size of the window, as it was last painted.
     window: Option<WindowGeometry>,
+    /// Whether the thread that wakes the window for new events was started.
+    notifier: bool,
 }
 
 impl BarracudaApp {
@@ -247,9 +278,12 @@ impl BarracudaApp {
             model_input,
             prompt: String::new(),
             started: false,
-            about_open: true,
+            // The About panel is opened by the button of the top bar: a
+            // window that opens on every start covers the work.
+            about_open: false,
             notice: None,
             window: None,
+            notifier: false,
         };
         app.tabs.push(Tab::new(TabKind::Endpoints, TraceId(0)));
         app.tabs.push(Tab::new(TabKind::Remote, TraceId(0)));
@@ -271,6 +305,31 @@ impl BarracudaApp {
         }
         self.remember_model(spec);
         self.notice = None;
+    }
+
+    /// Starts the thread that wakes the window when a trace has new events.
+    ///
+    /// A call that the endpoint of the product serves produces events while
+    /// nothing in the window moves, and a window that is not asked to paint
+    /// never reads them. The thread holds a handle of the context and asks for
+    /// a frame for every notification; the slow poll of the window is the net
+    /// under it.
+    fn wake_on_new_events(&mut self, ctx: &egui::Context) {
+        if self.notifier {
+            return;
+        }
+        self.notifier = true;
+        let updates = self.runtime.registry().subscribe();
+        let context = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("barracuda-notify".to_string())
+            .spawn(move || {
+                // The thread ends when the registry is dropped, which is when
+                // the product shuts down.
+                while updates.recv().is_ok() {
+                    context.request_repaint();
+                }
+            });
     }
 
     /// The first frame loads the model of the settings, or the built-in
@@ -499,8 +558,14 @@ impl BarracudaApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(branding::PRODUCT_NAME).strong());
                 ui.add_space(10.0);
-                // The status of the session, as a pill.
-                ui.colored_label(state_colour, format!("● {state}"));
+                // The status of the session, as a pill. The dot is painted
+                // and not written: the font of the product carries no bullet
+                // of that size, and a glyph it does not carry shows as a box.
+                let (dot, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, state_colour);
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(state).color(state_colour));
                 ui.add_space(10.0);
                 // The model that is ready: it is named once, here.
                 ui.label(egui::RichText::new(model).strong());
@@ -570,7 +635,9 @@ impl BarracudaApp {
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("Traces").strong());
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("side-traces")
+                    .show(ui, |ui| {
                     for (index, text) in &rows {
                         if ui
                             .selectable_label(*index == selected, text.as_str())
@@ -634,6 +701,7 @@ impl BarracudaApp {
                 &mut chat.conversation,
                 &mut chat.input,
                 follow,
+                id,
             );
         });
 
@@ -755,8 +823,9 @@ impl BarracudaApp {
             });
             ui.add_space(6.0);
 
-            let height = ui.available_height().max(MIN_REMOTE_CHAT);
-            if let Some(sent) = trace_tab::paint_chat(ui, &palette, conversation, input, height) {
+            if let Some(sent) =
+                trace_tab::paint_chat(ui, &palette, conversation, input, "remote-chat")
+            {
                 action = Some(sent);
             }
         });
@@ -770,7 +839,7 @@ impl BarracudaApp {
     fn apply(&mut self, action: Action, id: TraceId) {
         match action {
             Action::Call(prompt) => {
-                match self.runtime.call(id, &prompt, CallParams::default()) {
+                match self.runtime.call(id, &prompt, window_params()) {
                     Ok(()) => self.notice = None,
                     Err(e) => self.notice = Some(e.to_string()),
                 }
@@ -814,13 +883,20 @@ impl BarracudaApp {
         let (sender, receiver) = channel();
         match self
             .runtime
-            .call_streaming(id, &prompt, CallParams::default(), sender)
+            .call_streaming(id, &prompt, window_params(), sender)
         {
             Ok(()) => {
                 self.tabs[index].chat.turn = Some(Turn::Local(receiver));
+                // The message was sent, so the field it was typed in is empty
+                // again. A message that was refused stays where it was typed.
+                self.tabs[index].chat.input.clear();
                 self.notice = None;
             }
             Err(e) => {
+                // The turn never ran, so the message that was just added is
+                // taken back: it is still in the field, and sending it again
+                // must send it once.
+                self.tabs[index].chat.conversation.retract_user();
                 self.tabs[index].chat.conversation.fail(&e.to_string());
                 self.notice = Some(e.to_string());
             }
@@ -849,6 +925,8 @@ impl BarracudaApp {
                 let _ = sender.send(RemoteTurn::Done(result));
             });
         self.remote.chat.turn = Some(Turn::Remote(receiver));
+        // The message was sent, so the field it was typed in is empty again.
+        self.remote.chat.input.clear();
         self.notice = None;
     }
 
@@ -872,9 +950,6 @@ impl BarracudaApp {
         self.remote.probe = Some(receiver);
     }
 }
-
-/// The smallest height of the conversation of the remote endpoint.
-const MIN_REMOTE_CHAT: f32 = 160.0;
 
 /// How many tokens a reply of the remote endpoint may hold.
 const REMOTE_MAX_TOKENS: usize = 256;
@@ -940,8 +1015,8 @@ fn apply_local(conversation: &mut chat::Conversation, event: CallEvent) -> bool 
             conversation.push_token(&text);
             false
         }
-        CallEvent::Finished { timings, .. } => {
-            conversation.finish(chat::Timings::measured(&timings));
+        CallEvent::Finished { timings, stop, .. } => {
+            conversation.finish(chat::Timings::measured(&timings), Some(stop));
             true
         }
         CallEvent::Refused(reason) | CallEvent::Failed(reason) => {
@@ -961,7 +1036,13 @@ fn apply_remote_turn(conversation: &mut chat::Conversation, event: RemoteTurn) -
             false
         }
         RemoteTurn::Done(Ok(reply)) => {
-            conversation.finish(reply.timings());
+            // The reason is the one the server reported, and a reason the
+            // product does not know stays unknown.
+            let stop = reply
+                .finish_reason
+                .as_deref()
+                .and_then(StopReason::parse);
+            conversation.finish(reply.timings(), stop);
             true
         }
         RemoteTurn::Done(Err(e)) => {
@@ -1005,7 +1086,14 @@ fn drain_one(turn: &mut Turn, conversation: &mut chat::Conversation) -> (bool, b
 
 /// The row of a trace in the side list: its label, its state and its elapsed
 /// time.
+///
+/// The tabs that are not traces — the endpoints and the remote endpoint —
+/// have no trace of their own, so they are named and nothing else: a state
+/// that belongs to no trace would be a word without a meaning.
 fn side_row(tab: &Tab) -> String {
+    if !matches!(tab.kind, TabKind::Trace(_)) {
+        return summary_title(tab);
+    }
     let mut row = format!(
         "{}  [{}]",
         trace_tab::short_label(&summary_title(tab)),
@@ -1039,6 +1127,7 @@ impl eframe::App for BarracudaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::apply(ctx, self.theme);
         self.remember_window(ctx);
+        self.wake_on_new_events(ctx);
 
         let changed = self.poll();
         if !self.started {
@@ -1061,6 +1150,12 @@ impl eframe::App for BarracudaApp {
             // A load or a call is running, so the interface keeps looking.
             ctx.request_repaint_after(BUSY_POLL);
         }
+        // A window that shows the work of an endpoint must never fall behind
+        // it: the endpoint serves calls while nothing in the window moves, and
+        // a frame that is never asked for would never show them. The notifier
+        // wakes the window for every new event; this is the net under it, for
+        // a notification that was dropped or a thread that could not start.
+        ctx.request_repaint_after(IDLE_POLL);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1077,14 +1172,34 @@ fn startup_model(settings: &Settings) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_one, remote_request, startup_model, BarracudaApp, RemoteTurn, Turn};
+    use super::{
+        drain_one, remote_request, startup_model, BarracudaApp, RemoteTurn, Turn, DEFAULT_WINDOW,
+        MIN_WINDOW, SIDEBAR_WIDTH,
+    };
     use crate::chat;
     use crate::persist::Settings;
     use crate::remote;
-    use crate::runtime::{CallEvent, Runtime};
+    use crate::runtime::{CallEvent, Runtime, StopReason};
+    use crate::ui::trace_tab;
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
     use std::sync::Arc;
+
+    #[test]
+    fn the_smallest_window_shows_both_panels_side_by_side() {
+        // The area of the tabs is the window minus the sidebar and the margin
+        // of the central panel, and the log and the conversation need their own
+        // smallest widths and the gap between them. A window smaller than this
+        // stacks the two panels, which pushes the field a message is typed in
+        // off the bottom of a short window.
+        let central = MIN_WINDOW.0 - SIDEBAR_WIDTH - 16.0;
+        assert!(
+            central >= trace_tab::MIN_CHAT_WIDTH + trace_tab::MIN_LOG_WIDTH + trace_tab::PANEL_GAP,
+            "the smallest window leaves {central} px for the log and the conversation"
+        );
+        assert!(DEFAULT_WINDOW.0 >= MIN_WINDOW.0);
+        assert!(DEFAULT_WINDOW.1 >= MIN_WINDOW.1);
+    }
 
     #[test]
     fn a_finished_call_is_not_failed_when_its_sender_goes_away() {
@@ -1101,6 +1216,7 @@ mod tests {
             .send(CallEvent::Finished {
                 tokens: 1,
                 timings: trace::CallTimings::default(),
+                stop: crate::runtime::StopReason::EndOfText,
             })
             .unwrap();
         // The worker drops the sink as soon as the call is over.
@@ -1228,7 +1344,7 @@ mod tests {
         let mut conversation = chat::Conversation::new();
         conversation.push_user("first");
         conversation.push_token("answer");
-        conversation.finish(chat::Timings::default());
+        conversation.finish(chat::Timings::default(), Some(StopReason::EndOfText));
         let request = remote_request(&mut conversation, "second", None);
         assert_eq!(request.messages.len(), 3);
         assert_eq!(request.messages[0].content, "first");

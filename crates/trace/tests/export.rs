@@ -1,5 +1,5 @@
 use trace::export::{to_jsonl, to_jsonl_line};
-use trace::{Event, EventKind, Level};
+use trace::{Event, EventKind, Level, StopReason};
 
 fn ev(seq: u64, kind: EventKind) -> Event {
     Event { seq, at: std::time::UNIX_EPOCH, level: Level::Info, kind }
@@ -74,8 +74,24 @@ fn a_whole_number_keeps_its_fractional_part() {
         tokens: 10,
         elapsed_ms: 1000,
         tokens_per_second: Some(10.0),
+        stop: StopReason::EndOfText,
     }));
     assert!(line.contains("\"tokens_per_second\":10.0"), "bad line: {line}");
+}
+
+#[test]
+fn the_reason_a_call_ended_is_written_as_the_api_names_it() {
+    let line = to_jsonl_line(&ev(1, EventKind::CallFinished {
+        call_id: 1,
+        tokens: 10,
+        elapsed_ms: 1000,
+        tokens_per_second: Some(10.0),
+        stop: StopReason::Length,
+    }));
+    assert!(line.contains("\"stop\":\"length\""), "bad line: {line}");
+    assert_eq!(StopReason::parse("length"), Some(StopReason::Length));
+    assert_eq!(StopReason::parse("stop"), Some(StopReason::EndOfText));
+    assert_eq!(StopReason::parse("content_filter"), None);
 }
 
 #[test]

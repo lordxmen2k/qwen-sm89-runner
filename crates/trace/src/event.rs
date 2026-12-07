@@ -53,6 +53,44 @@ pub struct CallTimings {
     pub total_ms: f64,
 }
 
+/// Why a call stopped producing tokens.
+///
+/// The product reports it as the OpenAI API names it: a reader that is told
+/// `stop` believes the reply is whole, and a reply that was cut off by the
+/// number of tokens it was allowed — or by the end of the context — must say
+/// so. It lives here because a trace that cannot say why a call ended cannot
+/// be read back honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model produced the token that ends a reply.
+    EndOfText,
+    /// The call reached the number of tokens it was allowed to produce, or
+    /// the end of the context.
+    Length,
+}
+
+impl StopReason {
+    /// The reason as the OpenAI API names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::EndOfText => "stop",
+            StopReason::Length => "length",
+        }
+    }
+
+    /// The reason a name stands for, when the name is one the product knows.
+    ///
+    /// A name the product does not know — the OpenAI API has more than two —
+    /// is not read as one of the two: it stays unknown.
+    pub fn parse(name: &str) -> Option<StopReason> {
+        match name {
+            "stop" => Some(StopReason::EndOfText),
+            "length" => Some(StopReason::Length),
+            _ => None,
+        }
+    }
+}
+
 /// One event in a trace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -86,11 +124,15 @@ pub enum EventKind {
     /// The rate is `None` when it was not measured: a call that produced no
     /// token, or that took no time at all, has no rate, and the product never
     /// reports a zero that pretends to be a measurement.
+    ///
+    /// `stop` says why the call ended, so a reply that was cut off is never
+    /// read as a whole one.
     CallFinished {
         call_id: u64,
         tokens: u32,
         elapsed_ms: u64,
         tokens_per_second: Option<f64>,
+        stop: StopReason,
     },
     CallTimed { call_id: u64, timings: CallTimings },
     CallFailed { call_id: u64, reason: String },

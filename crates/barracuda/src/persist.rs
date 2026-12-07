@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qwen_sm89_runner::json::{self, JsonValue};
 use thiserror::Error;
-use trace::{CallTimings, Event, EventKind, Level, SourceKind, TuneCandidate};
+use trace::{CallTimings, Event, EventKind, Level, SourceKind, StopReason, TuneCandidate};
 
 /// The settings of the product.
 #[derive(Debug, Clone, PartialEq)]
@@ -507,6 +507,10 @@ fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
             tokens: required_number(value, "tokens")? as u32,
             elapsed_ms: required_number(value, "elapsed_ms")? as u64,
             tokens_per_second: optional_number(value, "tokens_per_second")?,
+            // The reason has to be there and has to be one the product
+            // knows: a line that cannot say why the call ended is not read
+            // back as a call that ended on its own.
+            stop: required_stop(value)?,
         },
         "call_timed" => EventKind::CallTimed {
             call_id: required_number(value, "call_id")? as u64,
@@ -614,6 +618,16 @@ fn optional_bool(value: &JsonValue, key: &str) -> Result<Option<bool>, PersistEr
 fn required_string(value: &JsonValue, key: &str) -> Result<String, PersistError> {
     optional_string(value, key)?
         .ok_or_else(|| PersistError::new(format!("the member {key:?} is missing")))
+}
+
+/// The reason a call ended, read back from a line of a trace.
+fn required_stop(value: &JsonValue) -> Result<StopReason, PersistError> {
+    let name = required_string(value, "stop")?;
+    StopReason::parse(&name).ok_or_else(|| {
+        PersistError::new(format!(
+            "the member \"stop\" holds {name:?}, which is not a reason this product knows"
+        ))
+    })
 }
 
 /// A number member of an object that has to be there.

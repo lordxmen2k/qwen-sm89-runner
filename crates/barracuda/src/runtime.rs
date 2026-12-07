@@ -43,6 +43,14 @@ pub struct CallParams {
     pub top_p: f32,
     /// How many tokens the call may produce.
     pub max_tokens: usize,
+    /// Whether the number of tokens may be cut down to what the context
+    /// allows.
+    ///
+    /// A caller that names a budget is refused when the budget does not fit,
+    /// so it can see what the session allows. The window of the product asks
+    /// for a budget that fits: a conversation that outgrows its context gets a
+    /// shorter reply instead of a refusal.
+    pub fit_to_context: bool,
     /// The seed of the sampler. A seed is drawn when this is `None`.
     pub seed: Option<u64>,
 }
@@ -56,6 +64,7 @@ impl Default for CallParams {
             top_k: 0,
             top_p: 1.0,
             max_tokens: 64,
+            fit_to_context: false,
             seed: None,
         }
     }
@@ -106,12 +115,23 @@ pub enum CallEvent {
     /// A token, as it was produced.
     Token { index: u32, text: String },
     /// The call finished, with the measurements it took.
-    Finished { tokens: u32, timings: CallTimings },
+    Finished {
+        tokens: u32,
+        timings: CallTimings,
+        stop: StopReason,
+    },
     /// The call was refused before it ran: the request does not fit.
     Refused(String),
     /// The call failed while it ran.
     Failed(String),
 }
+
+/// Why a call stopped producing tokens.
+///
+/// The reason belongs to the trace: a trace that cannot say why a call ended
+/// cannot be read back honestly, so the type lives in `trace` and is re-exported
+/// here for the callers that build a call.
+pub use trace::StopReason;
 
 /// The decision of the tuner, as it was measured.
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +185,8 @@ pub struct SessionReport {
     pub generated_tokens: u64,
     /// The measurements of the last call.
     pub last_call: Option<CallTimings>,
+    /// Why the last call ended, when it ran.
+    pub last_stop: Option<StopReason>,
 }
 
 impl SessionReport {
@@ -188,6 +210,7 @@ impl SessionReport {
             prompt_tokens: 0,
             generated_tokens: 0,
             last_call: None,
+            last_stop: None,
         }
     }
 
@@ -476,6 +499,7 @@ struct CallResult {
     elapsed_ms: u64,
     tokens_per_second: Option<f64>,
     timings: CallTimings,
+    stop: StopReason,
 }
 
 /// Why a call did not produce tokens.
@@ -724,6 +748,7 @@ impl Worker {
                     tokens: result.tokens,
                     elapsed_ms: result.elapsed_ms,
                     tokens_per_second: result.tokens_per_second,
+                    stop: result.stop,
                 });
                 // The measurements of the call are reported apart: the prefill
                 // and the decode are timed on their own.
@@ -733,11 +758,13 @@ impl Worker {
                 });
                 self.record(|report| {
                     report.last_call = Some(result.timings);
+                    report.last_stop = Some(result.stop);
                 });
                 if let Some(sink) = sink {
                     let _ = sink.send(CallEvent::Finished {
                         tokens: result.tokens,
                         timings: result.timings,
+                        stop: result.stop,
                     });
                 }
             }
@@ -797,7 +824,7 @@ impl Worker {
             )));
         }
         let remaining = ctx - ids.len();
-        if params.max_tokens > remaining {
+        if params.max_tokens > remaining && !params.fit_to_context {
             // The limit is named, so the caller can see what the session
             // allows.
             return Err(CallFailure::Refused(format!(
@@ -837,6 +864,9 @@ impl Worker {
         let mut printed = 0usize;
         let mut pos = ids.len();
         let start = Instant::now();
+        // The call is cut off by its budget unless the model ends the reply
+        // first, and the endpoint says which of the two happened.
+        let mut stop = StopReason::Length;
 
         while generated.len() < budget {
             let next = if params.temperature <= 0.0 {
@@ -851,6 +881,7 @@ impl Worker {
                 )
             };
             if Some(next) == eos {
+                stop = StopReason::EndOfText;
                 break;
             }
             generated.push(next);
@@ -899,6 +930,7 @@ impl Worker {
             // is `None`: never a zero that pretends to be a measurement.
             tokens_per_second: rate_of(generated.len(), seconds),
             timings,
+            stop,
         })
     }
 }
@@ -992,9 +1024,10 @@ fn measure_candidate(
     handle.emit(EventKind::Note {
         text: match candidate.measured_tps {
             Some(tps) => format!(
-                "measured {}: {tps:.2} tok/s over {} calibration tokens in {took:.1} s",
+                "measured {}: {tps:.2} tok/s over {} calibration tokens in {took:.1} s ({})",
                 candidate.name,
-                tuning::CALIBRATION_TOKENS
+                tuning::CALIBRATION_TOKENS,
+                build_profile()
             ),
             None => format!(
                 "{} could not be built or measured ({took:.1} s)",
@@ -1004,6 +1037,20 @@ fn measure_candidate(
     });
     if candidate.measured_tps.is_none() {
         candidate.fits = false;
+    }
+}
+
+/// The profile the binary was built with.
+///
+/// A measurement taken by a debug build says nothing about the speed of the
+/// product: the same backend measured twenty times slower in a debug build
+/// than in a release one. The trace names the profile, so a slow number is
+/// never read as a slow backend.
+fn build_profile() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug build"
+    } else {
+        "release build"
     }
 }
 
@@ -1106,12 +1153,17 @@ fn describe(params: &CallParams) -> String {
         )
     };
     format!(
-        "ctx {}, {sampling}, {} tokens, seed {}",
+        "ctx {}, {sampling}, {} tokens{}, seed {}",
         params
             .ctx
             .map(|ctx| ctx.to_string())
             .unwrap_or_else(|| "from the configuration".to_string()),
         params.max_tokens,
+        if params.fit_to_context {
+            " or the context"
+        } else {
+            ""
+        },
         params
             .seed
             .map(|seed| seed.to_string())
@@ -1125,4 +1177,45 @@ fn draw_seed() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{describe, CallParams, StopReason};
+
+    #[test]
+    fn a_reason_the_api_names_is_read_back() {
+        assert_eq!(StopReason::parse("stop"), Some(StopReason::EndOfText));
+        assert_eq!(StopReason::parse("length"), Some(StopReason::Length));
+        assert_eq!(StopReason::EndOfText.as_str(), "stop");
+        assert_eq!(StopReason::Length.as_str(), "length");
+    }
+
+    #[test]
+    fn a_reason_the_product_does_not_know_is_not_one_it_knows() {
+        assert_eq!(StopReason::parse("content_filter"), None);
+        assert_eq!(StopReason::parse(""), None);
+        assert_eq!(StopReason::parse("STOP"), None);
+    }
+
+    #[test]
+    fn a_call_whose_budget_may_be_cut_says_so_in_the_trace() {
+        let params = CallParams {
+            max_tokens: 512,
+            fit_to_context: true,
+            ..CallParams::default()
+        };
+        assert_eq!(
+            describe(&params),
+            "ctx from the configuration, greedy, 512 tokens or the context, seed drawn"
+        );
+    }
+
+    #[test]
+    fn a_call_that_names_its_budget_says_nothing_else() {
+        assert_eq!(
+            describe(&CallParams::default()),
+            "ctx from the configuration, greedy, 64 tokens, seed drawn"
+        );
+    }
 }

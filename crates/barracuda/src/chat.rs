@@ -15,6 +15,8 @@
 use qwen_sm89_runner::chat::build_prompt;
 use trace::CallTimings;
 
+use crate::runtime::StopReason;
+
 /// The role of a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -123,6 +125,11 @@ pub struct Conversation {
     reply: Option<Message>,
     /// The measurements of the last reply.
     timings: Option<Timings>,
+    /// Why the last reply ended, when the product knows.
+    ///
+    /// A reply that was cut off by the number of tokens it was allowed looks
+    /// like a whole reply, so the reason is kept and the window says so.
+    stop: Option<StopReason>,
     /// Why the last turn failed, when it did.
     error: Option<String>,
 }
@@ -153,6 +160,16 @@ impl Conversation {
         self.timings.as_ref()
     }
 
+    /// Why the last reply ended, when the product knows.
+    pub fn stop(&self) -> Option<StopReason> {
+        self.stop
+    }
+
+    /// Whether the last reply was cut off before the model ended it.
+    pub fn cut_short(&self) -> bool {
+        self.stop == Some(StopReason::Length)
+    }
+
     /// Why the last turn failed, when it did.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -172,6 +189,7 @@ impl Conversation {
         self.messages.push(Message::new(Role::User, content));
         self.reply = Some(Message::new(Role::Assistant, String::new()));
         self.timings = None;
+        self.stop = None;
         self.error = None;
         self.prompt()
     }
@@ -191,17 +209,34 @@ impl Conversation {
 
     /// The reply is finished: it joins the history and its measurements are
     /// kept.
-    pub fn finish(&mut self, timings: Timings) {
+    ///
+    /// `stop` is why the reply ended, when the product knows. A reason it does
+    /// not know is `None`: it is never read as one of the reasons it knows.
+    pub fn finish(&mut self, timings: Timings, stop: Option<StopReason>) {
         if let Some(reply) = self.reply.take() {
             self.messages.push(reply);
         }
         self.timings = Some(timings);
+        self.stop = stop;
+    }
+
+    /// Takes back the message of the user that was just added and was not sent.
+    ///
+    /// A turn that is refused before it runs leaves nothing behind: the message
+    /// is not in the history, so sending it again sends it once.
+    pub fn retract_user(&mut self) {
+        if matches!(self.messages.last(), Some(Message { role: Role::User, .. })) {
+            self.messages.pop();
+        }
+        self.reply = None;
+        self.stop = None;
     }
 
     /// The turn failed: the reason is kept and the half-written reply stays
     /// out of the history.
     pub fn fail(&mut self, reason: &str) {
         self.reply = None;
+        self.stop = None;
         self.error = Some(reason.to_string());
     }
 
@@ -211,6 +246,7 @@ impl Conversation {
         self.messages.clear();
         self.reply = None;
         self.timings = None;
+        self.stop = None;
         self.error = None;
     }
 }
@@ -236,8 +272,58 @@ mod tests {
         let mut conversation = Conversation::new();
         conversation.push_user("the first question");
         conversation.push_token("the first answer");
-        conversation.finish(Timings::default());
+        conversation.finish(Timings::default(), Some(StopReason::EndOfText));
         conversation
+    }
+
+    #[test]
+    fn a_reply_that_was_cut_short_says_so() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("a question");
+        conversation.push_token("half an answer");
+        conversation.finish(Timings::default(), Some(StopReason::Length));
+        assert_eq!(conversation.stop(), Some(StopReason::Length));
+        assert!(conversation.cut_short());
+    }
+
+    #[test]
+    fn a_reply_the_model_ended_is_not_cut_short() {
+        let conversation = two_turns();
+        assert_eq!(conversation.stop(), Some(StopReason::EndOfText));
+        assert!(!conversation.cut_short());
+    }
+
+    #[test]
+    fn a_reason_the_product_does_not_know_is_not_one_it_knows() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("a question");
+        conversation.push_token("an answer");
+        conversation.finish(Timings::default(), None);
+        assert_eq!(conversation.stop(), None);
+        assert!(!conversation.cut_short());
+    }
+
+    #[test]
+    fn a_new_turn_drops_the_reason_of_the_turn_before_it() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("a question");
+        conversation.push_token("half an answer");
+        conversation.finish(Timings::default(), Some(StopReason::Length));
+        conversation.push_user("another question");
+        assert_eq!(conversation.stop(), None);
+        assert!(!conversation.cut_short());
+    }
+
+    #[test]
+    fn a_failed_turn_drops_the_reason_of_the_turn_before_it() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("a question");
+        conversation.push_token("half an answer");
+        conversation.finish(Timings::default(), Some(StopReason::Length));
+        conversation.push_user("another question");
+        conversation.fail("the session is busy");
+        assert_eq!(conversation.stop(), None);
+        assert!(!conversation.cut_short());
     }
 
     #[test]
@@ -296,6 +382,25 @@ mod tests {
         assert_eq!(conversation.messages()[1].role, Role::Assistant);
         assert_eq!(conversation.messages()[1].content, "the first answer");
         assert!(!conversation.streaming());
+    }
+
+    #[test]
+    fn a_turn_that_was_refused_leaves_nothing_in_the_history() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("a question");
+        conversation.retract_user();
+        conversation.fail("the session is busy");
+        assert!(conversation.messages().is_empty());
+        assert_eq!(conversation.error(), Some("the session is busy"));
+        assert!(!conversation.streaming());
+    }
+
+    #[test]
+    fn taking_a_message_back_never_takes_a_reply_with_it() {
+        let mut conversation = two_turns();
+        conversation.retract_user();
+        assert_eq!(conversation.messages().len(), 2);
+        assert_eq!(conversation.messages()[1].role, Role::Assistant);
     }
 
     #[test]

@@ -214,9 +214,19 @@ fn a_chat_completion_answers_with_the_message_and_the_numbers() {
         .and_then(|message| message.get("content"))
         .and_then(|content| content.as_str())
         .is_some());
+    // The reason is never a guess: the fixture carries no end-of-text token, so
+    // the model can never end a reply by itself and a reply that used its whole
+    // budget of 8 tokens was cut off by it. A reply that says "stop" here would
+    // be a reply that was cut off and called whole.
+    let used = member(&value, &["usage"])
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(|tokens| tokens.as_f64())
+        .expect("the body holds the tokens of the reply");
+    assert_eq!(used, 8.0, "the fixture cannot end a reply by itself");
     assert_eq!(
         choices[0].get("finish_reason").and_then(|r| r.as_str()),
-        Some("stop")
+        Some("length"),
+        "a reply that used its whole budget of 8 tokens was cut off"
     );
     // The usage and the timings are there.
     let usage = member(&value, &["usage"]).expect("the body holds a usage");
@@ -268,14 +278,20 @@ fn a_streamed_chat_completion_arrives_in_more_than_one_chunk() {
         );
     }
     let last = parse(chunks.last().expect("there is a chunk")).expect("a chunk is JSON");
-    assert_eq!(
-        member(&last, &["choices"])
-            .and_then(|choices| choices.as_array())
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("finish_reason"))
-            .and_then(|reason| reason.as_str()),
-        Some("stop")
-    );
+    // The last chunk says why the reply stopped, and it says what happened: the
+    // fixture carries no end-of-text token, so the reply used its whole budget
+    // of 8 tokens and was cut off by it.
+    let used = member(&last, &["usage"])
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(|tokens| tokens.as_f64())
+        .expect("the last chunk holds the tokens of the reply");
+    assert_eq!(used, 8.0, "the fixture cannot end a reply by itself");
+    let reason = member(&last, &["choices"])
+        .and_then(|choices| choices.as_array())
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(|reason| reason.as_str());
+    assert_eq!(reason, Some("length"), "the reply was cut off by its budget");
     assert!(
         member(&last, &["usage"]).is_some(),
         "the last chunk carries the usage"
@@ -531,4 +547,47 @@ fn a_port_that_is_taken_is_refused_and_never_moved_silently() {
         "the message says what happened: {error}"
     );
     runtime.shutdown();
+}
+
+#[test]
+fn a_budget_above_the_remaining_context_is_refused_with_the_reason() {
+    // The endpoint never cuts a client's budget down in silence: a client that
+    // names a budget the session cannot give is refused, and the refusal says
+    // what the session allows.
+    let dir = tempfile::tempdir().expect("the directory is there");
+    let (runtime, id) = loaded_runtime(dir.path());
+    let server = start(Arc::clone(&runtime), &dir.path().join("endpoint.txt"));
+    let ctx = runtime
+        .report(id)
+        .and_then(|report| report.context)
+        .expect("the session knows the context it runs at");
+
+    // The prompt takes at least one token, so a budget of the whole context is
+    // above what is left of it.
+    let body = format!(
+        r#"{{"model":"tiny","messages":[{{"role":"user","content":"hello"}}],"max_tokens":{ctx}}}"#
+    );
+    let (status, answer) = request(
+        server.local_addr(),
+        "POST",
+        "/v1/chat/completions",
+        Some(&body),
+    );
+    assert_eq!(status, 400);
+    let value = parse(&answer).expect("the body is JSON");
+    let message = member(&value, &["error", "message"])
+        .and_then(|message| message.as_str())
+        .expect("the error names the reason");
+    assert!(
+        message.contains("remaining context"),
+        "the refusal says what the session allows: {message}"
+    );
+    runtime.shutdown();
+}
+
+#[test]
+fn the_reason_of_a_call_is_named_as_the_openai_api_names_it() {
+    use barracuda::runtime::StopReason;
+    assert_eq!(StopReason::EndOfText.as_str(), "stop");
+    assert_eq!(StopReason::Length.as_str(), "length");
 }

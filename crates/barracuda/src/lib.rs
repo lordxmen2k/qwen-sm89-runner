@@ -33,12 +33,18 @@ use crate::error::BarracudaError;
 pub fn run_gui() -> Result<(), BarracudaError> {
     let settings_path = persist::default_settings_path();
     let startup = ui::app::BarracudaApp::read_settings(&settings_path);
-    let size = startup
+    let saved = startup
         .settings
         .window
         .as_ref()
         .map(|window| (window.width, window.height))
         .unwrap_or(ui::app::DEFAULT_WINDOW);
+    // A size that was saved by an earlier build, or typed into the settings by
+    // hand, is raised to the smallest size the layout can honour.
+    let size = (
+        saved.0.max(ui::app::MIN_WINDOW.0),
+        saved.1.max(ui::app::MIN_WINDOW.1),
+    );
 
     // The endpoint of the product starts with the window, on a thread of its
     // own: the window never waits for it.

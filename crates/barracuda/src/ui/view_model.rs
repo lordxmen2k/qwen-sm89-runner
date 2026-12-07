@@ -9,7 +9,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use trace::{CallTimings, Event, EventKind, Level, SourceKind, TraceId, TuneCandidate};
+use trace::{
+    CallTimings, Event, EventKind, Level, SourceKind, StopReason, TraceId, TuneCandidate,
+};
 
 use crate::chat::Timings;
 use crate::runtime::{Calibration, SessionReport};
@@ -108,6 +110,8 @@ pub struct CallSummary {
     /// The measurements are there when the call was measured. A call that was
     /// not measured carries none, and the interface shows nothing.
     pub timings: Option<CallTimings>,
+    /// Why the call ended, when it ended and said so.
+    pub stop: Option<StopReason>,
 }
 
 /// What the tab of one trace shows.
@@ -319,9 +323,11 @@ pub fn describe(kind: &EventKind) -> String {
             tokens,
             elapsed_ms,
             tokens_per_second,
+            stop,
         } => format!(
-            "call {call_id} finished: {tokens} tokens in {elapsed_ms} ms at {}",
-            rate_text(*tokens_per_second)
+            "call {call_id} finished: {tokens} tokens in {elapsed_ms} ms at {}, {}",
+            rate_text(*tokens_per_second),
+            stop_phrase(*stop)
         ),
         EventKind::CallTimed { call_id, timings } => format!(
             "call {call_id} measured: prefill {} tokens in {:.1} ms, decode {} tokens in {:.1} ms",
@@ -427,6 +433,7 @@ fn call_summary(events: &[Event], call_id: u64) -> CallSummary {
     let mut finished = false;
     let mut error = None;
     let mut timings = None;
+    let mut stop = None;
 
     for event in events {
         match &event.kind {
@@ -449,10 +456,12 @@ fn call_summary(events: &[Event], call_id: u64) -> CallSummary {
                 tokens: count,
                 elapsed_ms: elapsed,
                 tokens_per_second: measured,
+                stop: reason,
             } if *id == call_id => {
                 tokens = *count;
                 elapsed_ms = *elapsed;
                 tokens_per_second = *measured;
+                stop = Some(*reason);
                 finished = true;
             }
             EventKind::CallFailed {
@@ -481,6 +490,7 @@ fn call_summary(events: &[Event], call_id: u64) -> CallSummary {
         finished,
         error,
         timings,
+        stop,
     }
 }
 
@@ -582,11 +592,11 @@ fn source_label(source: &SourceKind) -> &'static str {
     }
 }
 
-/// The facts of a session, as the window shows them.
+/// The facts of the session itself, as the window shows them.
 ///
 /// Every number is a measurement the product took. A fact that was not
 /// measured reads "not measured": it is never a zero pretending to be one.
-pub fn session_stats(report: &SessionReport) -> Vec<(String, String)> {
+pub fn session_rows(report: &SessionReport) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
     rows.push(("Model".to_string(), report.model_id()));
     rows.push((
@@ -643,17 +653,35 @@ pub fn session_stats(report: &SessionReport) -> Vec<(String, String)> {
         "Generated tokens".to_string(),
         report.generated_tokens.to_string(),
     ));
+    rows
+}
+
+/// The facts of a session, in the groups the window shows them in.
+///
+/// The groups are the session itself, the measurements of the last call and
+/// the decision of the tuner. A group that has nothing to say is not there: a
+/// session that has run no call has no last call, and a session that was not
+/// tuned has no decision.
+///
+/// The groups are named, so a window can lay them out side by side without
+/// ever putting two rows with the same name next to each other — the session
+/// and the last call both have a "Prompt tokens".
+pub fn session_groups(report: &SessionReport) -> Vec<(&'static str, Vec<(String, String)>)> {
+    let mut groups: Vec<(&'static str, Vec<(String, String)>)> = Vec::new();
+    groups.push(("Session", session_rows(report)));
     if let Some(call) = report.last_call {
-        for (label, value) in call_measurements(&Timings::measured(&call)) {
-            rows.push((label, value));
+        let mut rows = call_measurements(&Timings::measured(&call));
+        // Why the call ended is a fact of the call, not of the model: a reply
+        // that was cut off must say so where the measurements are shown.
+        if let Some(stop) = report.last_stop {
+            rows.push(("Ended".to_string(), stop_phrase(stop).to_string()));
         }
+        groups.push(("Last call", rows));
     }
     if let Some(calibration) = &report.calibration {
-        for (label, value) in calibration_rows(calibration) {
-            rows.push((label, value));
-        }
+        groups.push(("Tuner", calibration_rows(calibration)));
     }
-    rows
+    groups
 }
 
 /// The measurements of a call, as the window shows them.
@@ -682,6 +710,17 @@ pub fn call_measurements(timings: &Timings) -> Vec<(String, String)> {
         ),
         ("Total".to_string(), millis(timings.total_ms)),
     ]
+}
+
+/// Why a call ended, as a sentence the log and the facts can show.
+///
+/// A reply that was cut off must never read like a whole one, so the reason is
+/// a phrase and not a word the reader has to know.
+pub fn stop_phrase(stop: StopReason) -> &'static str {
+    match stop {
+        StopReason::EndOfText => "the model ended the reply",
+        StopReason::Length => "cut off at the limit of the turn",
+    }
 }
 
 /// The decision of the tuner, as the window shows it.

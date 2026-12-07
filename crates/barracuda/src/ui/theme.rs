@@ -241,8 +241,17 @@ fn visuals_for(palette: &Palette, dark: bool) -> egui::Visuals {
     visuals.widgets.inactive.fg_stroke.color = palette.dim;
     visuals.widgets.hovered.bg_fill = palette.panel;
     visuals.widgets.hovered.fg_stroke.color = palette.text;
-    visuals.widgets.active.bg_fill = palette.accent;
-    visuals.widgets.active.fg_stroke.color = palette.background;
+    // egui paints "strong" text with the colour of an active widget, so the
+    // foreground of an active widget is the colour of every strong label of
+    // the product — the product name, the model that is ready, the title of
+    // a trace and the titles of its panels. A dark foreground on the accent
+    // fill keeps a pressed button readable, but it would paint every strong
+    // label in the colour of the background. The fill is the background and
+    // the foreground is the text, so both a pressed button and a strong label
+    // are readable, and the accent moves to the outline that says "pressed".
+    visuals.widgets.active.bg_fill = palette.background;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, palette.accent);
+    visuals.widgets.active.fg_stroke.color = palette.text;
     visuals.widgets.open.bg_fill = palette.panel;
     visuals.widgets.open.fg_stroke.color = palette.text;
     visuals
@@ -313,6 +322,29 @@ mod tests {
             assert!(
                 contrast_ratio(p.panel, p.background) >= 1.0,
                 "{choice:?} panel contrast is impossible"
+            );
+        }
+    }
+
+    #[test]
+    fn strong_text_is_readable() {
+        // egui paints strong text with the colour of an active widget, so a
+        // theme that gives an active widget a dark foreground paints every
+        // strong label in the colour of the background. The tests of the
+        // palette alone cannot see that: this one looks at the visuals.
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            let p = palette(choice);
+            let visuals = visuals_for(&p, choice == ThemeChoice::Dark);
+            let strong = visuals.strong_text_color();
+            assert!(
+                contrast_ratio(strong, p.panel) >= 4.5,
+                "{choice:?} strong text {strong:?} is not readable on the panel {:?}",
+                p.panel
+            );
+            // The same foreground is painted on a pressed button.
+            assert!(
+                contrast_ratio(strong, visuals.widgets.active.bg_fill) >= 4.5,
+                "{choice:?} a pressed button is not readable"
             );
         }
     }

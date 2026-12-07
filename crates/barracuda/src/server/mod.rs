@@ -562,6 +562,9 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
         top_p: request.top_p.unwrap_or(1.0),
         // The default of the session is the default of the runtime.
         max_tokens: request.max_tokens.unwrap_or(CallParams::default().max_tokens),
+        // A client that names a budget is refused when the budget does not
+        // fit, so it can see what the session allows.
+        fit_to_context: false,
         seed: request.seed,
     };
 
@@ -591,10 +594,12 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     }
 
     let mut text = String::new();
-    let timings = loop {
+    let (timings, stop) = loop {
         match receiver.recv() {
             Ok(CallEvent::Token { text: piece, .. }) => text.push_str(&piece),
-            Ok(CallEvent::Finished { timings, .. }) => break chat::Timings::measured(&timings),
+            Ok(CallEvent::Finished { timings, stop, .. }) => {
+                break (chat::Timings::measured(&timings), stop)
+            }
             Ok(CallEvent::Refused(reason)) => return bad_request(&reason),
             Ok(CallEvent::Failed(reason)) => return failed(&reason),
             Ok(CallEvent::Started { .. }) => {}
@@ -604,7 +609,7 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     Outcome::Response(http::Response::json(
         200,
         "OK",
-        openai::chat_completion(&id, created, &model, &text, "stop", &timings),
+        openai::chat_completion(&id, created, &model, &text, stop.as_str(), &timings),
     ))
 }
 
@@ -637,6 +642,9 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
         top_k: request.top_k.unwrap_or(0),
         top_p: request.top_p.unwrap_or(1.0),
         max_tokens: request.max_tokens.unwrap_or(CallParams::default().max_tokens),
+        // A client that names a budget is refused when the budget does not
+        // fit, so it can see what the session allows.
+        fit_to_context: false,
         seed: request.seed,
     };
 
@@ -665,10 +673,12 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     }
 
     let mut text = String::new();
-    let timings = loop {
+    let (timings, stop) = loop {
         match receiver.recv() {
             Ok(CallEvent::Token { text: piece, .. }) => text.push_str(&piece),
-            Ok(CallEvent::Finished { timings, .. }) => break chat::Timings::measured(&timings),
+            Ok(CallEvent::Finished { timings, stop, .. }) => {
+                break (chat::Timings::measured(&timings), stop)
+            }
             Ok(CallEvent::Refused(reason)) => return bad_request(&reason),
             Ok(CallEvent::Failed(reason)) => return failed(&reason),
             Ok(CallEvent::Started { .. }) => {}
@@ -678,7 +688,7 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     Outcome::Response(http::Response::json(
         200,
         "OK",
-        openai::completion(&id, created, &model, &text, "stop", &timings),
+        openai::completion(&id, created, &model, &text, stop.as_str(), &timings),
     ))
 }
 
@@ -787,7 +797,7 @@ impl Stream {
                     };
                     write_event(out, &chunk)?;
                 }
-                Ok(CallEvent::Finished { timings, .. }) => {
+                Ok(CallEvent::Finished { timings, stop, .. }) => {
                     let measured = chat::Timings::measured(&timings);
                     let chunk = match self.kind {
                         StreamKind::Chat => openai::chat_chunk(
@@ -795,7 +805,7 @@ impl Stream {
                             self.created,
                             &self.model,
                             None,
-                            Some("stop"),
+                            Some(stop.as_str()),
                             Some(&measured),
                         ),
                         StreamKind::Completion => openai::completion_chunk(
@@ -803,7 +813,7 @@ impl Stream {
                             self.created,
                             &self.model,
                             None,
-                            Some("stop"),
+                            Some(stop.as_str()),
                             Some(&measured),
                         ),
                     };

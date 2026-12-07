@@ -2,7 +2,8 @@
 //! display: nothing here needs a card, a window or a widget.
 
 use barracuda::ui::view_model::*;
-use trace::{Event, EventKind, Level};
+use barracuda::runtime::SessionReport;
+use trace::{CallTimings, Event, EventKind, Level, StopReason};
 
 fn ev(seq: u64, kind: EventKind) -> Event {
     Event { seq, at: std::time::UNIX_EPOCH, level: Level::Info, kind }
@@ -22,7 +23,7 @@ fn the_tokens_of_a_call_are_joined_in_order() {
         ev(1, EventKind::CallStarted { call_id: 3, prompt: "hi".into(), params: "greedy".into() }),
         ev(2, EventKind::Token { call_id: 3, index: 0, token_id: 1, text: "a".into() }),
         ev(3, EventKind::Token { call_id: 3, index: 1, token_id: 2, text: "b".into() }),
-        ev(4, EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: Some(20.0) }),
+        ev(4, EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: Some(20.0), stop: StopReason::EndOfText }),
     ]);
     assert_eq!(d.calls.len(), 1);
     assert_eq!(d.calls[0].output, "ab");
@@ -34,7 +35,7 @@ fn the_tokens_of_a_call_are_joined_in_order() {
 fn the_summary_counts_the_calls_and_the_dropped_events() {
     let s = summarise(trace::TraceId(1), &[
         ev(1, EventKind::CallStarted { call_id: 1, prompt: "a".into(), params: "greedy".into() }),
-        ev(2, EventKind::CallFinished { call_id: 1, tokens: 1, elapsed_ms: 10, tokens_per_second: Some(100.0) }),
+        ev(2, EventKind::CallFinished { call_id: 1, tokens: 1, elapsed_ms: 10, tokens_per_second: Some(100.0), stop: StopReason::EndOfText }),
     ], 0);
     assert_eq!(s.calls, 1);
     assert_eq!(s.events, 2);
@@ -175,8 +176,8 @@ fn the_calls_are_in_the_order_they_started() {
     let d = detail(&[
         ev(1, EventKind::CallStarted { call_id: 7, prompt: "b".into(), params: "greedy".into() }),
         ev(2, EventKind::CallStarted { call_id: 2, prompt: "a".into(), params: "greedy".into() }),
-        ev(3, EventKind::CallFinished { call_id: 7, tokens: 1, elapsed_ms: 1, tokens_per_second: Some(1.0) }),
-        ev(4, EventKind::CallFinished { call_id: 2, tokens: 1, elapsed_ms: 1, tokens_per_second: Some(1.0) }),
+        ev(3, EventKind::CallFinished { call_id: 7, tokens: 1, elapsed_ms: 1, tokens_per_second: Some(1.0), stop: StopReason::EndOfText }),
+        ev(4, EventKind::CallFinished { call_id: 2, tokens: 1, elapsed_ms: 1, tokens_per_second: Some(1.0), stop: StopReason::Length }),
     ]);
     assert_eq!(d.calls.len(), 2);
     assert_eq!(d.calls[0].call_id, 7);
@@ -205,6 +206,7 @@ fn a_call_that_was_not_measured_claims_no_rate() {
             tokens: 0,
             elapsed_ms: 0,
             tokens_per_second: None,
+            stop: StopReason::Length,
         }),
     ]);
     assert_eq!(d.calls.len(), 1);
@@ -393,4 +395,99 @@ fn the_header_of_a_running_trace_carries_the_live_elapsed_time() {
         .find(|(label, _)| label == "Elapsed")
         .map(|(_, value)| value.as_str());
     assert_eq!(elapsed, Some("4.000 s"));
+}
+
+/// A session that ran one call, with every fact the product measured.
+fn session_with_one_call() -> SessionReport {
+    SessionReport {
+        id: trace::TraceId(1),
+        model_ref: "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf".into(),
+        path: Some(r"G:\models\Qwen3-0.6B-IQ4_XS.gguf".into()),
+        architecture: Some("qwen3".into()),
+        quantisation: Some("iq4_xs".into()),
+        backend: Some("cuda".into()),
+        context: Some(2048),
+        device_bytes: Some(597_422_592),
+        ready: true,
+        failure: None,
+        started_at: None,
+        ready_at: None,
+        calibration: None,
+        calls: 1,
+        prompt_tokens: 24,
+        generated_tokens: 64,
+        last_call: Some(CallTimings {
+            prompt_tokens: 24,
+            prefill_ms: 1768.9,
+            prefill_tokens_per_second: Some(13.57),
+            decode_tokens: 64,
+            decode_ms: 6422.6,
+            decode_tokens_per_second: Some(9.96),
+            total_ms: 8191.5,
+        }),
+        last_stop: Some(StopReason::Length),
+    }
+}
+
+#[test]
+fn the_facts_of_a_session_are_grouped_and_no_name_stands_beside_itself() {
+    let report = session_with_one_call();
+    let groups = session_groups(&report);
+    let titles: Vec<&str> = groups.iter().map(|(title, _)| *title).collect();
+    assert_eq!(titles, vec!["Session", "Last call"]);
+
+    // The session and the last call both have a "Prompt tokens"; the groups
+    // keep them apart, so a window can lay them side by side.
+    let session = &groups[0].1;
+    let last = &groups[1].1;
+    assert!(session.iter().any(|(label, _)| label == "Prompt tokens"));
+    assert!(last.iter().any(|(label, _)| label == "Prompt tokens"));
+    assert!(!last.iter().any(|(label, _)| label == "Model"));
+}
+
+#[test]
+fn the_last_call_says_why_it_ended() {
+    let report = session_with_one_call();
+    let groups = session_groups(&report);
+    let ended = groups[1]
+        .1
+        .iter()
+        .find(|(label, _)| label == "Ended")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(ended, Some("cut off at the limit of the turn"));
+}
+
+#[test]
+fn a_session_that_ran_no_call_has_no_last_call_and_no_reason() {
+    let mut report = session_with_one_call();
+    report.calls = 0;
+    report.last_call = None;
+    report.last_stop = None;
+    let groups = session_groups(&report);
+    let titles: Vec<&str> = groups.iter().map(|(title, _)| *title).collect();
+    assert_eq!(titles, vec!["Session"]);
+}
+
+#[test]
+fn a_fact_that_was_not_measured_is_not_a_zero() {
+    let mut report = session_with_one_call();
+    report.backend = None;
+    report.device_bytes = None;
+    let rows = session_rows(&report);
+    let backend = rows
+        .iter()
+        .find(|(label, _)| label == "Backend")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(backend, Some(NOT_MEASURED));
+    let bytes = rows
+        .iter()
+        .find(|(label, _)| label == "Device bytes")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(bytes, Some(NOT_MEASURED));
+}
+
+#[test]
+fn a_reply_the_model_ended_is_not_reported_as_cut_off() {
+    assert_eq!(stop_phrase(StopReason::EndOfText), "the model ended the reply");
+    assert_eq!(stop_phrase(StopReason::Length), "cut off at the limit of the turn");
 }

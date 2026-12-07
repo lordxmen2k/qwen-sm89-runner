@@ -188,11 +188,13 @@ fn write_fields(out: &mut String, kind: &EventKind) {
             tokens,
             elapsed_ms,
             tokens_per_second,
+            stop,
         } => {
             field_u64(out, "call_id", *call_id);
             field_u32(out, "tokens", *tokens);
             field_u64(out, "elapsed_ms", *elapsed_ms);
             field_opt_f64(out, "tokens_per_second", *tokens_per_second);
+            field_string(out, "stop", stop.as_str());
         }
         EventKind::CallTimed { call_id, timings } => {
             field_u64(out, "call_id", *call_id);

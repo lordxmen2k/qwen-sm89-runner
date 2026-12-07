@@ -10,16 +10,41 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The git directory is not always where the plan expects it: a worktree
-    // keeps it elsewhere. The script asks git where it is, and falls back to
-    // the path of the repository this package lives in.
-    match git_dir() {
-        Some(dir) => println!("cargo:rerun-if-changed={}", Path::new(&dir).join("HEAD").display()),
-        None => println!("cargo:rerun-if-changed=../../.git/HEAD"),
+    // HEAD alone is not enough: its contents do not change when a commit
+    // lands on the branch it names, so a build script that watches only HEAD
+    // keeps the commit it saw when the branch was created. The ref HEAD points
+    // at is watched as well, and so are the packed refs.
+    //
+    // The paths come from `git rev-parse --git-path`, which is the only form
+    // that is right in a linked worktree too: there the refs live in the
+    // common directory and not in the directory `--git-dir` names.
+    //
+    // Only paths that exist are watched. Cargo decides with the modification
+    // time of the file, and a path that is not there has none, so watching one
+    // would run this script on every build.
+    watch_git_path("HEAD");
+    if let Some(reference) = git_output(&["symbolic-ref", "--quiet", "HEAD"]) {
+        let reference = reference.trim();
+        if !reference.is_empty() {
+            watch_git_path(reference);
+        }
     }
+    watch_git_path("packed-refs");
 
     println!("cargo:rustc-env=BARRACUDA_COMMIT={}", commit());
     println!("cargo:rustc-env=BARRACUDA_BUILD_DATE={}", build_date());
+}
+
+/// Watches a path of the git directory, when git has one and the path is there.
+fn watch_git_path(name: &str) {
+    let Some(path) = git_output(&["rev-parse", "--git-path", name]) else {
+        return;
+    };
+    let path = path.trim();
+    if path.is_empty() || !Path::new(path).exists() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={path}");
 }
 
 /// The commit the working tree stands on, with `-dirty` when the tree is not
@@ -69,17 +94,6 @@ fn git_output(args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// The directory of the git repository, as git reports it.
-fn git_dir() -> Option<String> {
-    let text = git_output(&["rev-parse", "--git-dir"])?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
 }
 
 /// A count of seconds since the Unix epoch as RFC 3339 in UTC.
