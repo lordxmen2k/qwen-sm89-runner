@@ -1,0 +1,1274 @@
+//! The runtime: one worker thread per session, the trace wiring and the calls.
+//!
+//! The interface thread never touches the model, the engine or the backend.
+//! It sends a command to the worker of a session and reads the trace; the
+//! worker does the work and reports every step of it as an event.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime};
+
+use engine::{sample_greedy, sample_top_k_top_p, Engine, EngineError, Rng};
+use gguf::GgufModel;
+use kernels::{Backend, CpuRefBackend, CudaBackend};
+use model::detect::{detect_path, Detection};
+use model::{plan, validate, ArchConfig, LayerMap};
+use quant::GgmlType;
+use qwen_sm89_runner::model_ref::NullSink;
+use thiserror::Error;
+use tokenizer::Tokenizer;
+use trace::{CallTimings, EventKind, TraceHandle, TraceId, TraceRegistry, TuneCandidate};
+
+use crate::download::{self, DestinationPolicy};
+use crate::hardware::Hardware;
+use crate::tuning::{self, BackendChoice};
+
+/// The prompt the calibration decodes. It is fixed, so every measurement is
+/// taken on the same work.
+const CALIBRATION_PROMPT: &str = "Hello, world.";
+
+/// The parameters of one call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallParams {
+    /// The context of the call. The context of the configuration is used when
+    /// this is `None`.
+    pub ctx: Option<usize>,
+    /// The temperature. Zero means greedy.
+    pub temperature: f32,
+    /// The top-k of the sampler. Zero leaves the whole distribution.
+    pub top_k: u32,
+    /// The top-p of the sampler.
+    pub top_p: f32,
+    /// How many tokens the call may produce.
+    pub max_tokens: usize,
+    /// Whether the number of tokens may be cut down to what the context
+    /// allows.
+    ///
+    /// A caller that names a budget is refused when the budget does not fit,
+    /// so it can see what the session allows. The window of the product asks
+    /// for a budget that fits: a conversation that outgrows its context gets a
+    /// shorter reply instead of a refusal.
+    pub fit_to_context: bool,
+    /// The seed of the sampler. A seed is drawn when this is `None`.
+    pub seed: Option<u64>,
+}
+
+impl Default for CallParams {
+    /// Greedy, 64 tokens, and the context of the configuration.
+    fn default() -> Self {
+        CallParams {
+            ctx: None,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            max_tokens: 64,
+            fit_to_context: false,
+            seed: None,
+        }
+    }
+}
+
+/// Why a call could not be started.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum RuntimeError {
+    /// There is no session with that trace.
+    #[error("there is no session with that trace")]
+    NoSuchTrace,
+    /// The session is already running a call.
+    #[error("the session is busy with another call")]
+    Busy,
+    /// The call cannot be made.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Which backend the runtime may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPolicy {
+    /// Every candidate is measured and the fastest one that fits is used.
+    Measured,
+    /// The CPU reference backend is used. It is the oracle, it is always
+    /// there, and it needs no card.
+    CpuReference,
+}
+
+impl BackendPolicy {
+    /// Whether a backend may be used under this policy.
+    fn allows(self, backend: BackendChoice) -> bool {
+        match self {
+            BackendPolicy::Measured => true,
+            BackendPolicy::CpuReference => backend == BackendChoice::CpuRef,
+        }
+    }
+}
+
+/// What a running call reports to whoever asked for it.
+///
+/// The tokens are reported as they are produced, so a caller can show them
+/// while the call is still running.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallEvent {
+    /// The call started: the prompt was tokenized and the call will run.
+    Started { prompt_tokens: u32 },
+    /// A token, as it was produced.
+    Token { index: u32, text: String },
+    /// The call finished, with the measurements it took.
+    Finished {
+        tokens: u32,
+        timings: CallTimings,
+        stop: StopReason,
+    },
+    /// The call was refused before it ran: the request does not fit.
+    Refused(String),
+    /// The call failed while it ran.
+    Failed(String),
+}
+
+/// Why a call stopped producing tokens.
+///
+/// The reason belongs to the trace: a trace that cannot say why a call ended
+/// cannot be read back honestly, so the type lives in `trace` and is re-exported
+/// here for the callers that build a call.
+pub use trace::StopReason;
+
+/// The decision of the tuner, as it was measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Calibration {
+    /// The configuration the tuner chose.
+    pub chosen: String,
+    /// The rate that configuration was measured at, when it was measured.
+    pub tokens_per_second: Option<f64>,
+    /// The reason the tuner recorded.
+    pub reason: String,
+}
+
+/// What one session knows about its model and about the work it did.
+///
+/// Every number here is a measurement the product took. A fact that was not
+/// measured is `None`, never a guess and never a zero pretending to be a
+/// measurement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionReport {
+    /// The id of the trace of the session.
+    pub id: TraceId,
+    /// The reference the session was asked to load.
+    pub model_ref: String,
+    /// The file the model is in.
+    pub path: Option<String>,
+    /// The architecture of the model.
+    pub architecture: Option<String>,
+    /// The quantisation of the model.
+    pub quantisation: Option<String>,
+    /// The backend the tuner chose.
+    pub backend: Option<String>,
+    /// The context the engine runs at.
+    pub context: Option<usize>,
+    /// The bytes the engine holds on the device.
+    pub device_bytes: Option<u64>,
+    /// Whether the model is loaded and the engine is ready.
+    pub ready: bool,
+    /// Why the load failed, when it failed.
+    pub failure: Option<String>,
+    /// When the session started.
+    pub started_at: Option<SystemTime>,
+    /// When the engine became ready.
+    pub ready_at: Option<SystemTime>,
+    /// The decision of the tuner.
+    pub calibration: Option<Calibration>,
+    /// How many calls the session ran.
+    pub calls: u64,
+    /// The prompt tokens of every call, added up.
+    pub prompt_tokens: u64,
+    /// The tokens every call produced, added up.
+    pub generated_tokens: u64,
+    /// The measurements of the last call.
+    pub last_call: Option<CallTimings>,
+    /// Why the last call ended, when it ran.
+    pub last_stop: Option<StopReason>,
+    /// What the detector found in the model file: the architecture, the kind
+    /// of model, the facts around it, and whether this build can run it.
+    pub detection: Option<Detection>,
+}
+
+impl SessionReport {
+    /// The report of a session that was asked to load a reference.
+    fn new(id: TraceId, model_ref: &str) -> SessionReport {
+        SessionReport {
+            id,
+            model_ref: model_ref.to_string(),
+            path: None,
+            architecture: None,
+            quantisation: None,
+            backend: None,
+            context: None,
+            device_bytes: None,
+            ready: false,
+            failure: None,
+            started_at: Some(SystemTime::now()),
+            ready_at: None,
+            calibration: None,
+            calls: 0,
+            prompt_tokens: 0,
+            generated_tokens: 0,
+            last_call: None,
+            last_stop: None,
+            detection: None,
+        }
+    }
+
+    /// The id of the model: the name of the file it is in, without its
+    /// extension.
+    ///
+    /// It is the id the endpoint of the product lists and the id a client
+    /// names in a request.
+    pub fn model_id(&self) -> String {
+        let source = self
+            .path
+            .as_deref()
+            .unwrap_or(self.model_ref.as_str())
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(self.model_ref.as_str())
+            .trim();
+        match source.strip_suffix(".gguf") {
+            Some(stem) if !stem.is_empty() => stem.to_string(),
+            _ if source.is_empty() => self.model_ref.clone(),
+            _ => source.to_string(),
+        }
+    }
+}
+
+/// The session is free.
+const IDLE: u8 = 0;
+/// The session has a call in it.
+const BUSY: u8 = 1;
+
+/// The runtime. It owns the registry of traces and the workers.
+pub struct Runtime {
+    registry: TraceRegistry,
+    policy: BackendPolicy,
+    sessions: Mutex<HashMap<TraceId, Session>>,
+}
+
+/// What the interface holds of a session.
+struct Session {
+    sender: Sender<Command>,
+    state: Arc<AtomicU8>,
+    thread: Option<JoinHandle<()>>,
+    /// What the session knows about its model and its work.
+    report: Arc<Mutex<SessionReport>>,
+}
+
+/// What the interface asks a worker to do.
+enum Command {
+    Call {
+        prompt: String,
+        params: CallParams,
+        sink: Option<Sender<CallEvent>>,
+    },
+    Shutdown,
+}
+
+impl Runtime {
+    /// A runtime that measures every candidate and uses the fastest one that
+    /// fits.
+    pub fn new() -> Runtime {
+        Runtime::with_policy(BackendPolicy::Measured)
+    }
+
+    /// A runtime with a fixed backend policy.
+    pub fn with_policy(policy: BackendPolicy) -> Runtime {
+        Runtime {
+            registry: TraceRegistry::new(),
+            policy,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The registry every trace of this runtime lives in.
+    pub fn registry(&self) -> &TraceRegistry {
+        &self.registry
+    }
+
+    /// Starts a session for a model reference and returns its trace.
+    ///
+    /// The worker does the whole load; the caller does not wait for it.
+    pub fn load(&self, spec: &str) -> TraceHandle {
+        let handle = self.registry.start_trace(spec);
+        let (sender, receiver) = channel::<Command>();
+        let state = Arc::new(AtomicU8::new(IDLE));
+        let report = Arc::new(Mutex::new(SessionReport::new(handle.id(), spec)));
+        let worker = Worker {
+            handle: handle.clone(),
+            receiver,
+            state: Arc::clone(&state),
+            report: Arc::clone(&report),
+            policy: self.policy,
+            spec: spec.to_string(),
+        };
+        match std::thread::Builder::new()
+            .name("barracuda-session".to_string())
+            .spawn(move || worker.run())
+        {
+            Ok(thread) => {
+                self.lock().insert(
+                    handle.id(),
+                    Session {
+                        sender,
+                        state,
+                        thread: Some(thread),
+                        report,
+                    },
+                );
+            }
+            Err(e) => {
+                handle.emit(EventKind::ResolveRefused {
+                    reason: format!("cannot start the worker thread: {e}"),
+                });
+            }
+        }
+        handle
+    }
+
+    /// Asks the worker of a session to run a call.
+    ///
+    /// The call returns as soon as the command is queued; the trace carries
+    /// the result.
+    pub fn call(&self, id: TraceId, prompt: &str, params: CallParams) -> Result<(), RuntimeError> {
+        self.queue(id, prompt, params, None)
+    }
+
+    /// Asks the worker of a session to run a call and to report what it
+    /// produces to the sink.
+    ///
+    /// The tokens are sent as they are produced, so a caller can show them
+    /// while the call is still running. The sink is never blocked on: the
+    /// channel it sits on is unbounded.
+    pub fn call_streaming(
+        &self,
+        id: TraceId,
+        prompt: &str,
+        params: CallParams,
+        sink: Sender<CallEvent>,
+    ) -> Result<(), RuntimeError> {
+        self.queue(id, prompt, params, Some(sink))
+    }
+
+    /// Queues a call for the worker of a session.
+    fn queue(
+        &self,
+        id: TraceId,
+        prompt: &str,
+        params: CallParams,
+        sink: Option<Sender<CallEvent>>,
+    ) -> Result<(), RuntimeError> {
+        let sessions = self.lock();
+        let Some(session) = sessions.get(&id) else {
+            return Err(RuntimeError::NoSuchTrace);
+        };
+        if session
+            .state
+            .compare_exchange(IDLE, BUSY, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(RuntimeError::Busy);
+        }
+        if session
+            .sender
+            .send(Command::Call {
+                prompt: prompt.to_string(),
+                params,
+                sink,
+            })
+            .is_err()
+        {
+            session.state.store(IDLE, Ordering::SeqCst);
+            return Err(RuntimeError::Invalid(
+                "the worker of this session is gone".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The report of one session, when the session is known.
+    pub fn report(&self, id: TraceId) -> Option<SessionReport> {
+        let sessions = self.lock();
+        let session = sessions.get(&id)?;
+        Some(self.report_of(session))
+    }
+
+    /// The report of the newest session that is ready.
+    ///
+    /// The newest ready session is the one the endpoint of the product
+    /// serves: a session that is still loading is not served, and neither is
+    /// one that failed.
+    pub fn ready_report(&self) -> Option<SessionReport> {
+        self.lock()
+            .values()
+            .filter_map(|session| {
+                let report = self.report_of(session);
+                report.ready.then_some(report)
+            })
+            .max_by_key(|report| report.id)
+    }
+
+    /// The reports of every session, newest first.
+    pub fn reports(&self) -> Vec<SessionReport> {
+        let sessions = self.lock();
+        let mut reports: Vec<SessionReport> = sessions
+            .values()
+            .map(|session| self.report_of(session))
+            .collect();
+        reports.sort_by(|a, b| b.id.cmp(&a.id));
+        reports
+    }
+
+    /// Whether a session is running a call.
+    pub fn busy(&self, id: TraceId) -> bool {
+        let sessions = self.lock();
+        sessions
+            .get(&id)
+            .map(|session| session.state.load(Ordering::SeqCst) == BUSY)
+            .unwrap_or(false)
+    }
+
+    /// The report of a session, read under its own lock.
+    fn report_of(&self, session: &Session) -> SessionReport {
+        match session.report.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Stops every worker and waits for it.
+    pub fn shutdown(&self) {
+        let taken: Vec<Session> = {
+            let mut sessions = self.lock();
+            sessions.drain().map(|(_, session)| session).collect()
+        };
+        for session in taken {
+            session.state.store(IDLE, Ordering::SeqCst);
+            let _ = session.sender.send(Command::Shutdown);
+            if let Some(thread) = session.thread {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Lock the session table, taking the poison with it.
+    fn lock(&self) -> MutexGuard<'_, HashMap<TraceId, Session>> {
+        match self.sessions.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Runtime::new()
+    }
+}
+
+/// The worker of one session. It owns the model, the engine and the backend.
+struct Worker {
+    handle: TraceHandle,
+    receiver: Receiver<Command>,
+    state: Arc<AtomicU8>,
+    report: Arc<Mutex<SessionReport>>,
+    policy: BackendPolicy,
+    spec: String,
+}
+
+/// The session a worker keeps alive between the calls.
+struct Loaded {
+    tok: Tokenizer,
+    engine: AnyEngine,
+    ctx: usize,
+}
+
+/// Why a load failed, and whether the trace already carries the reason.
+enum LoadFailure {
+    /// The reason is not in the trace yet.
+    Unreported(String),
+    /// The trace already carries the reason.
+    Reported(String),
+}
+
+/// The result of one call.
+struct CallResult {
+    tokens: u32,
+    elapsed_ms: u64,
+    tokens_per_second: Option<f64>,
+    timings: CallTimings,
+    stop: StopReason,
+}
+
+/// Why a call did not produce tokens.
+enum CallFailure {
+    /// The request does not fit: the prompt or the budget is too large.
+    Refused(String),
+    /// The engine failed while the call ran.
+    Failed(String),
+}
+
+impl Worker {
+    /// Loads the model and then serves the commands of the interface.
+    fn run(mut self) {
+        let mut loaded = match self.load() {
+            Ok(loaded) => loaded,
+            Err(LoadFailure::Unreported(reason)) => {
+                self.record(|report| report.failure = Some(reason.clone()));
+                self.handle.emit(EventKind::ResolveRefused { reason });
+                return;
+            }
+            Err(LoadFailure::Reported(reason)) => {
+                // The acquisition already reported the reason in the trace.
+                self.record(|report| report.failure = Some(reason));
+                return;
+            }
+        };
+
+        let mut call_id = 0u64;
+        while let Ok(command) = self.receiver.recv() {
+            match command {
+                Command::Call {
+                    prompt,
+                    params,
+                    sink,
+                } => {
+                    call_id += 1;
+                    self.call(&mut loaded, call_id, &prompt, &params, sink.as_ref());
+                    self.state.store(IDLE, Ordering::SeqCst);
+                }
+                Command::Shutdown => break,
+            }
+        }
+        self.state.store(IDLE, Ordering::SeqCst);
+    }
+
+    /// The whole load, one event per step.
+    fn load(&mut self) -> Result<Loaded, LoadFailure> {
+        let spec = self.spec.clone();
+        self.handle
+            .emit(EventKind::ResolveStarted { model_ref: spec.clone() });
+
+        let resolution =
+            download::describe(&spec).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        self.handle.emit(EventKind::ResolveChosen {
+            source: resolution.source,
+            file: resolution.file,
+            how: resolution.how,
+        });
+
+        // The model is acquired here: a file that is on the machine is used as
+        // it is, and anything else is downloaded, with its progress in the
+        // trace.
+        let policy = DestinationPolicy::default();
+        let acquired = match download::acquire(&spec, &policy, &mut NullSink, &self.handle) {
+            Ok(acquired) => acquired,
+            // The acquisition already reported the reason in the trace.
+            Err(e) => return Err(LoadFailure::Reported(e.to_string())),
+        };
+        let path = acquired.path;
+        self.record(|report| report.path = Some(path.to_string_lossy().into_owned()));
+
+        self.handle.emit(EventKind::OpenStarted {
+            path: path.to_string_lossy().into_owned(),
+        });
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        // The detector reads the metadata and the tensor names of the file and
+        // says what kind of model this is, whether this build can run it, and
+        // why not when it cannot. It runs before anything is planned,
+        // calibrated or moved onto a device, so a model this build does not run
+        // is refused with the true reason instead of failing somewhere in the
+        // middle of a load.
+        //
+        // The detection is taken from the header of the file and not from an
+        // opened model: the tensor list of the header is read whatever tensor
+        // types the weights use, so a model this build cannot decode is still
+        // detected instead of being described from its metadata alone.
+        let detection = detect_path(&path).map_err(|e| {
+            LoadFailure::Unreported(format!(
+                "cannot read the header of {}: {e}",
+                path.display()
+            ))
+        })?;
+        self.handle.emit(EventKind::ModelDetected {
+            architecture: detection.architecture.clone(),
+            model_kind: detection.kind.phrase(),
+            can_run: detection.can_run(),
+            reason: detection.refusal_reason(),
+        });
+        // Everything that limited the detection is part of the record: a
+        // reader of the trace must be able to see what the detector could not
+        // settle.
+        for note in &detection.notes {
+            self.handle.emit(EventKind::Note { text: note.clone() });
+        }
+        for contradiction in &detection.contradictions {
+            self.handle.emit(EventKind::Note {
+                text: format!(
+                    "the metadata and the tensor names disagree about the {}: {} but {}",
+                    contradiction.subject, contradiction.metadata, contradiction.tensors
+                ),
+            });
+        }
+        self.record(|report| report.detection = Some(detection.clone()));
+        if let Some(reason) = detection.refusal_reason() {
+            self.handle.emit(EventKind::OpenRefused {
+                reason: reason.clone(),
+            });
+            // The trace already carries the reason, so the worker does not
+            // report it a second time.
+            return Err(LoadFailure::Reported(reason));
+        }
+
+        let model = GgufModel::open(&path)
+            .map_err(|e| LoadFailure::Unreported(format!("cannot open {}: {e}", path.display())))?;
+        let cfg = ArchConfig::from_detected(model.metadata(), &model, &detection)
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let map = validate(&model, &cfg).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let tok = Tokenizer::from_metadata(model.metadata())
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let quantisation = dominant_quantisation(&model);
+        self.handle.emit(EventKind::OpenFinished {
+            arch: cfg.arch.clone(),
+            layers: cfg.block_count as u32,
+            quantisation: quantisation.clone(),
+            bytes,
+        });
+        self.record(|report| {
+            report.architecture = Some(cfg.arch.clone());
+            report.quantisation = Some(quantisation.clone());
+        });
+
+        // The plan needs the free memory, so the probe runs before it. The
+        // probe is reported after the plan, in the order of the plan.
+        let hardware = Hardware::probe();
+        let available = available_memory(&hardware);
+        let memory = plan(&model, &cfg, tuning::ATTENTION_POSITION_CAP, available)
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        self.handle.emit(EventKind::PlanComputed {
+            total_bytes: memory.total_bytes as u64,
+            fits: memory.fits,
+            max_ctx: memory.max_ctx_that_fits,
+        });
+        self.handle.emit(EventKind::ProbeFinished {
+            summary: hardware.summary(),
+        });
+
+        // The candidates, the calibration of each of them and the choice.
+        let mut list = tuning::candidates(&hardware, &|ctx| {
+            plan(&model, &cfg, ctx, available).ok()
+        });
+        list.retain(|candidate| self.policy.allows(candidate.backend));
+        self.handle.emit(EventKind::Note {
+            text: format!("calibrating {} candidates", list.len()),
+        });
+        // The CUDA candidates are measured first: they are fast, and their
+        // measurement decides whether the slow CPU ones are needed at all.
+        for candidate in list
+            .iter_mut()
+            .filter(|candidate| candidate.backend == BackendChoice::Cuda)
+        {
+            measure_candidate(candidate, &model, &cfg, &map, &tok, &self.handle);
+        }
+
+        // The CPU reference candidates are measured only when no CUDA
+        // candidate produced a measurement: they are slow, and a calibration
+        // of them takes minutes.
+        let mut cpu_skipped: Option<String> = None;
+        if tuning::needs_cpu_measurement(&list) {
+            for candidate in list
+                .iter_mut()
+                .filter(|candidate| candidate.backend == BackendChoice::CpuRef)
+            {
+                measure_candidate(candidate, &model, &cfg, &map, &tok, &self.handle);
+            }
+        } else {
+            let reason = tuning::cpu_skipped_reason(&list).unwrap_or_else(|| {
+                "no CPU candidate was measured: a CUDA candidate fits and was measured".to_string()
+            });
+            // The decision is recorded, so the trace says why a measurement
+            // was not taken.
+            for candidate in list
+                .iter()
+                .filter(|candidate| candidate.backend == BackendChoice::CpuRef)
+            {
+                self.handle.emit(EventKind::Note {
+                    text: format!("skipped {}: {reason}", candidate.name),
+                });
+            }
+            cpu_skipped = Some(reason);
+        }
+        let configuration = tuning::choose(&list).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let chosen_rate = list
+            .iter()
+            .find(|candidate| candidate.name == configuration.name)
+            .and_then(|candidate| candidate.measured_tps);
+        // The reason carries the decision about the candidates that were not
+        // measured, so the trace says it in one place.
+        let reason = match cpu_skipped {
+            Some(skipped) => format!("{}; {skipped}", configuration.reason),
+            None => configuration.reason.clone(),
+        };
+        self.handle.emit(EventKind::TuneSelected {
+            candidates: list
+                .iter()
+                .map(|candidate| TuneCandidate {
+                    name: candidate.name.clone(),
+                    tokens_per_second: candidate.measured_tps,
+                    fits: candidate.fits,
+                    chosen: candidate.name == configuration.name,
+                })
+                .collect(),
+            chosen: configuration.name.clone(),
+            reason: reason.clone(),
+        });
+        self.handle.emit(EventKind::BackendChosen {
+            backend: configuration.backend.as_str().to_string(),
+        });
+        self.record(|report| {
+            report.backend = Some(configuration.backend.as_str().to_string());
+            report.calibration = Some(Calibration {
+                chosen: configuration.name.clone(),
+                tokens_per_second: chosen_rate,
+                reason,
+            });
+        });
+
+        let engine = build_engine(
+            configuration.backend,
+            &model,
+            &cfg,
+            &map,
+            configuration.ctx,
+        )
+        .map_err(LoadFailure::Unreported)?;
+        let device_bytes = engine.device_bytes();
+        self.handle.emit(EventKind::EngineReady {
+            ctx: configuration.ctx,
+            device_bytes: device_bytes as u64,
+        });
+        // The report is written before the event, so a caller that waits for
+        // the event finds a ready session.
+        self.record(|report| {
+            report.context = Some(configuration.ctx);
+            report.device_bytes = Some(device_bytes as u64);
+            report.ready = true;
+            report.ready_at = Some(SystemTime::now());
+        });
+
+        Ok(Loaded {
+            tok,
+            engine,
+            ctx: configuration.ctx,
+        })
+    }
+
+    /// Writes one fact into the report of the session.
+    fn record(&self, write: impl FnOnce(&mut SessionReport)) {
+        let mut report = match self.report.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        write(&mut report);
+    }
+
+    /// One call: the started event, a token per token, and the finish.
+    fn call(
+        &mut self,
+        loaded: &mut Loaded,
+        call_id: u64,
+        prompt: &str,
+        params: &CallParams,
+        sink: Option<&Sender<CallEvent>>,
+    ) {
+        self.handle.emit(EventKind::CallStarted {
+            call_id,
+            prompt: prompt.to_string(),
+            params: describe(params),
+        });
+        match self.run_call(loaded, call_id, prompt, params, sink) {
+            Ok(result) => {
+                self.handle.emit(EventKind::CallFinished {
+                    call_id,
+                    tokens: result.tokens,
+                    elapsed_ms: result.elapsed_ms,
+                    tokens_per_second: result.tokens_per_second,
+                    stop: result.stop,
+                });
+                // The measurements of the call are reported apart: the prefill
+                // and the decode are timed on their own.
+                self.handle.emit(EventKind::CallTimed {
+                    call_id,
+                    timings: result.timings,
+                });
+                self.record(|report| {
+                    report.last_call = Some(result.timings);
+                    report.last_stop = Some(result.stop);
+                });
+                if let Some(sink) = sink {
+                    let _ = sink.send(CallEvent::Finished {
+                        tokens: result.tokens,
+                        timings: result.timings,
+                        stop: result.stop,
+                    });
+                }
+            }
+            Err(failure) => {
+                match &failure {
+                    CallFailure::Refused(reason) => {
+                        self.handle.emit(EventKind::CallFailed {
+                            call_id,
+                            reason: reason.clone(),
+                        });
+                        if let Some(sink) = sink {
+                            let _ = sink.send(CallEvent::Refused(reason.clone()));
+                        }
+                    }
+                    CallFailure::Failed(reason) => {
+                        self.handle.emit(EventKind::CallFailed {
+                            call_id,
+                            reason: reason.clone(),
+                        });
+                        if let Some(sink) = sink {
+                            let _ = sink.send(CallEvent::Failed(reason.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The call itself.
+    fn run_call(
+        &mut self,
+        loaded: &mut Loaded,
+        call_id: u64,
+        prompt: &str,
+        params: &CallParams,
+        sink: Option<&Sender<CallEvent>>,
+    ) -> Result<CallResult, CallFailure> {
+        let ctx = params.ctx.unwrap_or(loaded.ctx);
+        if ctx == 0 {
+            return Err(CallFailure::Refused(
+                "the context length must be at least 1".to_string(),
+            ));
+        }
+        let ids = loaded.tok.encode(prompt).map_err(|e| {
+            CallFailure::Failed(format!("the prompt could not be tokenized: {e}"))
+        })?;
+        if ids.is_empty() {
+            return Err(CallFailure::Refused(
+                "the prompt produced no tokens".to_string(),
+            ));
+        }
+        if ids.len() >= ctx {
+            return Err(CallFailure::Refused(format!(
+                "the prompt is {} tokens but the context is {ctx}; the remaining context is {} tokens",
+                ids.len(),
+                ctx - ids.len()
+            )));
+        }
+        let remaining = ctx - ids.len();
+        if params.max_tokens > remaining && !params.fit_to_context {
+            // The limit is named, so the caller can see what the session
+            // allows.
+            return Err(CallFailure::Refused(format!(
+                "max_tokens {} is above the remaining context of {remaining} tokens",
+                params.max_tokens
+            )));
+        }
+        let budget = params.max_tokens.min(remaining);
+
+        if let Some(sink) = sink {
+            let _ = sink.send(CallEvent::Started {
+                prompt_tokens: ids.len() as u32,
+            });
+        }
+        self.record(|report| {
+            report.calls += 1;
+            report.prompt_tokens += ids.len() as u64;
+        });
+
+        // The prefill and the decode are timed apart: the prompt is read once
+        // and the tokens are produced one by one, and the two phases do not
+        // cost the same.
+        let prefill_start = Instant::now();
+        let mut logits = Vec::new();
+        for (pos, id) in ids.iter().enumerate() {
+            logits = loaded
+                .engine
+                .forward(*id, pos)
+                .map_err(|e| CallFailure::Failed(e.to_string()))?;
+        }
+        let prefill = prefill_start.elapsed();
+        let prefill_seconds = prefill.as_secs_f64();
+
+        let mut rng = Rng::new(params.seed.unwrap_or_else(draw_seed));
+        let eos = loaded.tok.eos();
+        let mut generated: Vec<u32> = Vec::with_capacity(budget);
+        let mut printed = 0usize;
+        let mut pos = ids.len();
+        let start = Instant::now();
+        // The call is cut off by its budget unless the model ends the reply
+        // first, and the endpoint says which of the two happened.
+        let mut stop = StopReason::Length;
+
+        while generated.len() < budget {
+            let next = if params.temperature <= 0.0 {
+                sample_greedy(&logits)
+            } else {
+                sample_top_k_top_p(
+                    &logits,
+                    params.top_k as usize,
+                    params.top_p,
+                    params.temperature,
+                    &mut rng,
+                )
+            };
+            if Some(next) == eos {
+                stop = StopReason::EndOfText;
+                break;
+            }
+            generated.push(next);
+            let text = token_text(&loaded.tok, &generated, &mut printed);
+            self.handle.emit(EventKind::Token {
+                call_id,
+                index: (generated.len() - 1) as u32,
+                token_id: next,
+                text: text.clone(),
+            });
+            if let Some(sink) = sink {
+                // The token is reported as it is produced, so the caller sees
+                // the reply while the call is still running.
+                let _ = sink.send(CallEvent::Token {
+                    index: (generated.len() - 1) as u32,
+                    text,
+                });
+            }
+            self.record(|report| report.generated_tokens += 1);
+            if generated.len() >= budget || pos + 1 >= ctx {
+                break;
+            }
+            logits = loaded
+                .engine
+                .forward(next, pos)
+                .map_err(|e| CallFailure::Failed(e.to_string()))?;
+            pos += 1;
+        }
+
+        let elapsed = start.elapsed();
+        let seconds = elapsed.as_secs_f64();
+        let timings = CallTimings {
+            prompt_tokens: ids.len() as u32,
+            prefill_ms: prefill.as_secs_f64() * 1000.0,
+            prefill_tokens_per_second: rate_of(ids.len(), prefill_seconds),
+            decode_tokens: generated.len() as u32,
+            decode_ms: elapsed.as_secs_f64() * 1000.0,
+            decode_tokens_per_second: rate_of(generated.len(), seconds),
+            total_ms: (prefill.as_secs_f64() + elapsed.as_secs_f64()) * 1000.0,
+        };
+        Ok(CallResult {
+            tokens: generated.len() as u32,
+            elapsed_ms: elapsed.as_millis() as u64,
+            // The rate of the whole call is a measurement only when the call
+            // produced a token in a time that could be measured. Otherwise it
+            // is `None`: never a zero that pretends to be a measurement.
+            tokens_per_second: rate_of(generated.len(), seconds),
+            timings,
+            stop,
+        })
+    }
+}
+
+/// The rate of a phase, when it was measured.
+///
+/// A phase that took no time at all has no rate: the number would be a guess,
+/// so it is `None`.
+fn rate_of(tokens: usize, seconds: f64) -> Option<f64> {
+    if tokens == 0 || seconds <= 0.0 {
+        return None;
+    }
+    Some(tokens as f64 / seconds)
+}
+
+/// The engine of a session, whichever backend it runs on.
+enum AnyEngine {
+    Cpu(Engine<CpuRefBackend>),
+    Cuda(Engine<CudaBackend>),
+}
+
+impl AnyEngine {
+    /// One forward pass.
+    fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngineError> {
+        match self {
+            AnyEngine::Cpu(engine) => engine.forward(token, pos),
+            AnyEngine::Cuda(engine) => engine.forward(token, pos),
+        }
+    }
+
+    /// The device bytes this engine holds.
+    fn device_bytes(&self) -> usize {
+        match self {
+            AnyEngine::Cpu(engine) => engine.backend().device_bytes(),
+            AnyEngine::Cuda(engine) => engine.backend().device_bytes(),
+        }
+    }
+}
+
+/// Builds the engine of a candidate.
+fn build_engine(
+    backend: BackendChoice,
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    map: &LayerMap,
+    ctx: usize,
+) -> Result<AnyEngine, String> {
+    match backend {
+        BackendChoice::CpuRef => Ok(AnyEngine::Cpu(
+            Engine::new(CpuRefBackend::new(), model, cfg, map, ctx).map_err(|e| e.to_string())?,
+        )),
+        BackendChoice::Cuda => {
+            let cuda = CudaBackend::new().map_err(|e| format!("cannot open the card: {e}"))?;
+            Ok(AnyEngine::Cuda(
+                Engine::new(cuda, model, cfg, map, ctx).map_err(|e| e.to_string())?,
+            ))
+        }
+    }
+}
+
+/// Measures one candidate and records the measurement in the trace.
+///
+/// Every candidate is announced before it is measured, so the trace shows the
+/// progress of a calibration that takes minutes instead of going silent. A
+/// candidate that cannot be built has no measurement, and it does not fit:
+/// a configuration that cannot be built cannot be chosen.
+fn measure_candidate(
+    candidate: &mut tuning::Candidate,
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    map: &LayerMap,
+    tok: &Tokenizer,
+    handle: &TraceHandle,
+) {
+    handle.emit(EventKind::Note {
+        text: format!(
+            "measuring {} (context {})",
+            candidate.name, candidate.ctx
+        ),
+    });
+    let started = Instant::now();
+    candidate.measured_tps = measure(
+        candidate.backend,
+        model,
+        cfg,
+        map,
+        tok,
+        candidate.ctx,
+    );
+    let took = started.elapsed().as_secs_f64();
+    handle.emit(EventKind::Note {
+        text: match candidate.measured_tps {
+            Some(tps) => format!(
+                "measured {}: {tps:.2} tok/s over {} calibration tokens in {took:.1} s ({})",
+                candidate.name,
+                tuning::CALIBRATION_TOKENS,
+                build_profile()
+            ),
+            None => format!(
+                "{} could not be built or measured ({took:.1} s)",
+                candidate.name
+            ),
+        },
+    });
+    if candidate.measured_tps.is_none() {
+        candidate.fits = false;
+    }
+}
+
+/// The profile the binary was built with.
+///
+/// A measurement taken by a debug build says nothing about the speed of the
+/// product: the same backend measured twenty times slower in a debug build
+/// than in a release one. The trace names the profile, so a slow number is
+/// never read as a slow backend.
+fn build_profile() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug build"
+    } else {
+        "release build"
+    }
+}
+
+/// The measured decode rate of a candidate, in tokens per second.
+///
+/// A candidate that cannot be built has no measurement.
+fn measure(
+    backend: BackendChoice,
+    model: &GgufModel,
+    cfg: &ArchConfig,
+    map: &LayerMap,
+    tok: &Tokenizer,
+    ctx: usize,
+) -> Option<f64> {
+    let mut engine = build_engine(backend, model, cfg, map, ctx).ok()?;
+    let ids = tok.encode(CALIBRATION_PROMPT).ok()?;
+    if ids.is_empty() {
+        return None;
+    }
+    let mut logits = Vec::new();
+    for (pos, id) in ids.iter().enumerate() {
+        logits = engine.forward(*id, pos).ok()?;
+    }
+
+    let start = Instant::now();
+    let mut produced = 0usize;
+    let mut pos = ids.len();
+    while produced < tuning::CALIBRATION_TOKENS {
+        let next = sample_greedy(&logits);
+        produced += 1;
+        if pos + 1 >= ctx {
+            break;
+        }
+        logits = engine.forward(next, pos).ok()?;
+        pos += 1;
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    if seconds <= 0.0 || produced == 0 {
+        return None;
+    }
+    Some(produced as f64 / seconds)
+}
+
+/// The memory the planner is given.
+///
+/// The card is used when there is one; the host memory is used when there is
+/// not.
+fn available_memory(hardware: &Hardware) -> usize {
+    match hardware.gpus.first().and_then(|gpu| gpu.free_vram_bytes) {
+        Some(vram) => vram as usize,
+        None => hardware.host.free_ram_bytes.unwrap_or(0) as usize,
+    }
+}
+
+/// The quantisation most of the tensors of a model use.
+fn dominant_quantisation(model: &GgufModel) -> String {
+    let Ok(tensors) = model.tensors() else {
+        return "unknown".to_string();
+    };
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for tensor in tensors {
+        *counts.entry(tensor.info.ggml_type).or_insert(0) += 1;
+    }
+    let Some((ty, _)) = counts.into_iter().max_by_key(|(ty, count)| (*count, *ty)) else {
+        return "unknown".to_string();
+    };
+    match GgmlType::from_id(ty) {
+        Ok(GgmlType::F32) => "f32".to_string(),
+        Ok(GgmlType::F16) => "f16".to_string(),
+        Ok(GgmlType::Q4K) => "q4_k".to_string(),
+        Ok(GgmlType::Q6K) => "q6_k".to_string(),
+        Ok(GgmlType::Iq4Xs) => "iq4_xs".to_string(),
+        Err(_) => format!("ggml type {ty}"),
+    }
+}
+
+/// The text a token added to the output.
+///
+/// A model can emit a byte that is not a character on its own. The text of
+/// such a token stays empty until the characters around it arrive.
+fn token_text(tok: &Tokenizer, generated: &[u32], printed: &mut usize) -> String {
+    let Ok(text) = tok.decode(generated) else {
+        return String::new();
+    };
+    let Some(suffix) = text.get(*printed..) else {
+        return String::new();
+    };
+    *printed = text.len();
+    suffix.to_string()
+}
+
+/// The parameters of a call, as the trace shows them.
+fn describe(params: &CallParams) -> String {
+    let sampling = if params.temperature <= 0.0 {
+        "greedy".to_string()
+    } else {
+        format!(
+            "temperature {}, top k {}, top p {}",
+            params.temperature, params.top_k, params.top_p
+        )
+    };
+    format!(
+        "ctx {}, {sampling}, {} tokens{}, seed {}",
+        params
+            .ctx
+            .map(|ctx| ctx.to_string())
+            .unwrap_or_else(|| "from the configuration".to_string()),
+        params.max_tokens,
+        if params.fit_to_context {
+            " or the context"
+        } else {
+            ""
+        },
+        params
+            .seed
+            .map(|seed| seed.to_string())
+            .unwrap_or_else(|| "drawn".to_string()),
+    )
+}
+
+/// A seed for a call that did not ask for one.
+fn draw_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{describe, CallParams, StopReason};
+
+    #[test]
+    fn a_reason_the_api_names_is_read_back() {
+        assert_eq!(StopReason::parse("stop"), Some(StopReason::EndOfText));
+        assert_eq!(StopReason::parse("length"), Some(StopReason::Length));
+        assert_eq!(StopReason::EndOfText.as_str(), "stop");
+        assert_eq!(StopReason::Length.as_str(), "length");
+    }
+
+    #[test]
+    fn a_reason_the_product_does_not_know_is_not_one_it_knows() {
+        assert_eq!(StopReason::parse("content_filter"), None);
+        assert_eq!(StopReason::parse(""), None);
+        assert_eq!(StopReason::parse("STOP"), None);
+    }
+
+    #[test]
+    fn a_call_whose_budget_may_be_cut_says_so_in_the_trace() {
+        let params = CallParams {
+            max_tokens: 512,
+            fit_to_context: true,
+            ..CallParams::default()
+        };
+        assert_eq!(
+            describe(&params),
+            "ctx from the configuration, greedy, 512 tokens or the context, seed drawn"
+        );
+    }
+
+    #[test]
+    fn a_call_that_names_its_budget_says_nothing_else() {
+        assert_eq!(
+            describe(&CallParams::default()),
+            "ctx from the configuration, greedy, 64 tokens, seed drawn"
+        );
+    }
+}

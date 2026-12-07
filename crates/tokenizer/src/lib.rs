@@ -148,17 +148,12 @@ impl Tokenizer {
         String::from_utf8(bytes).map_err(|_| TokenizerError::InvalidUtf8)
     }
 
+    /// The chat template of the runner, applied to the messages.
+    ///
+    /// The template is the one of [`render_chatml`]: this method is the
+    /// tokenizer's way of reaching it, and there is only one template.
     pub fn render_chatml(&self, messages: &[(String, String)]) -> String {
-        let mut out = String::new();
-        for (role, content) in messages {
-            out.push_str("<|im_start|>");
-            out.push_str(role);
-            out.push('\n');
-            out.push_str(content);
-            out.push_str("<|im_end|>\n");
-        }
-        out.push_str("<|im_start|>assistant\n");
-        out
+        render_chatml(messages)
     }
 
     fn split_specials<'a>(&self, text: &'a str) -> Vec<Piece<'a>> {
@@ -194,6 +189,29 @@ impl Tokenizer {
         }
         out
     }
+}
+
+/// The chat template of the runner.
+///
+/// The template is the one the model was trained with: every message is
+/// wrapped in `<|im_start|>role ... <|im_end|>` and the prompt ends with the
+/// assistant turn the model continues. The template does not depend on the
+/// vocabulary of a model, so it is a function of its own and the tokenizer
+/// reaches it through [`Tokenizer::render_chatml`].
+///
+/// There is one template in the workspace. The runner, the endpoint of the
+/// product and the window of the product all build their prompt with it.
+pub fn render_chatml(messages: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (role, content) in messages {
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out
 }
 
 fn strings(md: &Metadata, key: &str) -> Result<Vec<String>, TokenizerError> {

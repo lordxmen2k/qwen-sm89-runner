@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 gguf = { path = "../gguf" }
+# The byte-level vocabulary of the tokenizer-bearing fixture is the table the
+# tokenizer itself uses, so the fixture does not carry a second copy of it.
+tokenizer = { path = "../tokenizer" }

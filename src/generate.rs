@@ -51,6 +51,10 @@ impl Streamer {
 }
 
 /// Builds the text that is actually fed to the model.
+///
+/// The chat form is the template of the runner: [`Tokenizer::render_chatml`]
+/// reaches the one template of the workspace, the same one the endpoint of the
+/// product and the window of the product build their prompt with.
 pub fn build_prompt(tok: &Tokenizer, prompt: &str, chat: bool) -> String {
     if chat {
         tok.render_chatml(&[("user".to_owned(), prompt.to_owned())])

@@ -3,6 +3,10 @@ name = "qwen-sm89-runner"
 version = "0.1.0"
 edition.workspace = true
 
+[lib]
+name = "qwen_sm89_runner"
+path = "src/lib.rs"
+
 [dependencies]
 clap.workspace = true
 gguf = { path = "crates/gguf" }
@@ -19,6 +23,7 @@ tokenizer = { path = "crates/tokenizer" }
 [dev-dependencies]
 tempfile.workspace = true
 testutil = { path = "crates/testutil" }
+trace = { path = "crates/trace" }
 
 [workspace]
 resolver = "2"
@@ -30,6 +35,8 @@ members = [
   "crates/model",
   "crates/kernels",
   "crates/engine",
+  "crates/trace",
+  "crates/barracuda",
   "xtask",
 ]
 
