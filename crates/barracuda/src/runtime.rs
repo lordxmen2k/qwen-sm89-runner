@@ -15,7 +15,7 @@ use engine::{sample_greedy, sample_top_k_top_p, Engine, EngineError, Rng};
 use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend};
 use model::detect::{detect_path, Detection};
-use model::{plan, validate, ArchConfig, LayerMap};
+use model::{overage_note, plan, validate, ArchConfig, LayerMap, MachineMemory, RunMode};
 use quant::GgmlType;
 use qwen_sm89_runner::model_ref::NullSink;
 use thiserror::Error;
@@ -23,7 +23,7 @@ use tokenizer::Tokenizer;
 use trace::{CallTimings, EventKind, TraceHandle, TraceId, TraceRegistry, TuneCandidate};
 
 use crate::download::{self, DestinationPolicy};
-use crate::hardware::Hardware;
+use crate::hardware::{self, Hardware};
 use crate::tuning::{self, BackendChoice};
 
 /// The prompt the calibration decodes. It is fixed, so every measurement is
@@ -250,6 +250,7 @@ const BUSY: u8 = 1;
 pub struct Runtime {
     registry: TraceRegistry,
     policy: BackendPolicy,
+    mode: RunMode,
     sessions: Mutex<HashMap<TraceId, Session>>,
 }
 
@@ -284,8 +285,28 @@ impl Runtime {
         Runtime {
             registry: TraceRegistry::new(),
             policy,
+            mode: RunMode::Balanced,
             sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A runtime that leaves the machine the share a mode asks for.
+    ///
+    /// The mode is what the warning says and what the reserve of a session is
+    /// taken from. It is fixed when the runtime is made, so a session never
+    /// reads a mode that changed under it.
+    pub fn with_mode(policy: BackendPolicy, mode: RunMode) -> Runtime {
+        Runtime {
+            registry: TraceRegistry::new(),
+            policy,
+            mode,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The mode this runtime runs in.
+    pub fn mode(&self) -> RunMode {
+        self.mode
     }
 
     /// The registry every trace of this runtime lives in.
@@ -307,6 +328,7 @@ impl Runtime {
             state: Arc::clone(&state),
             report: Arc::clone(&report),
             policy: self.policy,
+            mode: self.mode,
             spec: spec.to_string(),
         };
         match std::thread::Builder::new()
@@ -480,6 +502,7 @@ struct Worker {
     state: Arc<AtomicU8>,
     report: Arc<Mutex<SessionReport>>,
     policy: BackendPolicy,
+    mode: RunMode,
     spec: String,
 }
 
@@ -662,6 +685,23 @@ impl Worker {
             summary: hardware.summary(),
         });
 
+        // A model that needs more than the machine has is warned about with
+        // the numbers the probe really took, and then attempted: asking for a
+        // model is the decision to try it. A number that was not measured is
+        // printed as `unknown`, never as a number.
+        if !memory.fits {
+            let machine = MachineMemory {
+                vram_free_bytes: hardware.gpus.first().and_then(|gpu| gpu.free_vram_bytes),
+                vram_total_bytes: hardware.gpus.first().and_then(|gpu| gpu.total_vram_bytes),
+                ram_free_bytes: hardware.host.free_ram_bytes,
+                ram_total_bytes: hardware.host.total_ram_bytes,
+                disk_free_bytes: hardware::disk_space(&path).map(|disk| disk.free_bytes),
+            };
+            self.handle.emit(EventKind::Note {
+                text: overage_note(memory.total_bytes, &machine, self.mode),
+            });
+        }
+
         // The candidates, the calibration of each of them and the choice.
         let mut list = tuning::candidates(&hardware, &|ctx| {
             plan(&model, &cfg, ctx, available).ok()
@@ -672,9 +712,20 @@ impl Worker {
         });
         // The CUDA candidates are measured first: they are fast, and their
         // measurement decides whether the slow CPU ones are needed at all.
+        //
+        // When nothing fits there is nothing to calibrate: every measurement
+        // would be a build that cannot succeed. The attempt below is the one
+        // build that is made, and its failure is reported as a failure.
+        let anything_fits = list.iter().any(|candidate| candidate.fits);
+        if !anything_fits {
+            self.handle.emit(EventKind::Note {
+                text: "no candidate fits, so none was calibrated".to_string(),
+            });
+        }
         for candidate in list
             .iter_mut()
             .filter(|candidate| candidate.backend == BackendChoice::Cuda)
+            .filter(|_| anything_fits)
         {
             measure_candidate(candidate, &model, &cfg, &map, &tok, &self.handle);
         }
@@ -683,7 +734,11 @@ impl Worker {
         // candidate produced a measurement: they are slow, and a calibration
         // of them takes minutes.
         let mut cpu_skipped: Option<String> = None;
-        if tuning::needs_cpu_measurement(&list) {
+        if !anything_fits {
+            // No measurement was taken at all, and the note above already says
+            // so. Saying why the CPU candidates were skipped would claim a
+            // measurement that was never taken.
+        } else if tuning::needs_cpu_measurement(&list) {
             for candidate in list
                 .iter_mut()
                 .filter(|candidate| candidate.backend == BackendChoice::CpuRef)
@@ -706,7 +761,23 @@ impl Worker {
             }
             cpu_skipped = Some(reason);
         }
-        let configuration = tuning::choose(&list).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+
+        // The choice. When nothing fits the model is still attempted: the user
+        // asked for it, the warning above said what the machine has, and a
+        // failure is reported as a failure.
+        let configuration = match tuning::choose(&list) {
+            Ok(configuration) => configuration,
+            Err(tuning::TuningError::NothingFits { .. }) => {
+                let attempt = tuning::attempt_when_nothing_fits(&list).ok_or_else(|| {
+                    LoadFailure::Unreported(tuning::TuningError::NoCandidate.to_string())
+                })?;
+                self.handle.emit(EventKind::Note {
+                    text: format!("nothing fits, so {} is attempted anyway", attempt.name),
+                });
+                attempt
+            }
+            Err(e) => return Err(LoadFailure::Unreported(e.to_string())),
+        };
         let chosen_rate = list
             .iter()
             .find(|candidate| candidate.name == configuration.name)
@@ -749,7 +820,14 @@ impl Worker {
             &map,
             configuration.ctx,
         )
-        .map_err(LoadFailure::Unreported)?;
+        .map_err(|e| {
+            // A model that does not fit is attempted, so the failure says
+            // plainly that it could not be run here, with the reason the
+            // device gave.
+            LoadFailure::Unreported(format!(
+                "this model could not be run on this machine: {e}"
+            ))
+        })?;
         let device_bytes = engine.device_bytes();
         self.handle.emit(EventKind::EngineReady {
             ctx: configuration.ctx,

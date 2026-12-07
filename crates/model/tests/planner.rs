@@ -1,7 +1,7 @@
 use std::fs;
 
 use gguf::GgufModel;
-use model::{plan, ArchConfig};
+use model::{overage_note, plan, ArchConfig, MachineMemory, RunMode};
 use tempfile::tempdir;
 use testutil::qwen3_fixture;
 
@@ -52,4 +52,90 @@ fn kv_bytes_scale_linearly_with_context() {
     let a = plan(&model, &cfg, 1024, 8 * 1024 * 1024 * 1024).unwrap();
     let b = plan(&model, &cfg, 2048, 8 * 1024 * 1024 * 1024).unwrap();
     assert_eq!(b.kv_bytes, a.kv_bytes * 2);
+}
+
+// ---------------------------------------------------------------------
+// The run modes and what each of them leaves for the operating system.
+// ---------------------------------------------------------------------
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[test]
+fn every_mode_is_named_and_read_back() {
+    for mode in RunMode::ALL {
+        assert_eq!(RunMode::parse(mode.as_str()), Some(mode));
+        assert_eq!(mode.as_str().parse::<RunMode>(), Ok(mode));
+    }
+    assert_eq!(RunMode::parse("turbo"), None);
+    assert_eq!(RunMode::parse(""), None);
+    assert!("turbo".parse::<RunMode>().is_err());
+}
+
+/// A machine that only runs AI still needs an operating system: no mode takes
+/// everything, and the modes are ordered by how much they leave.
+#[test]
+fn no_mode_takes_everything_and_the_modes_are_ordered() {
+    let (vram, ram) = (Some(12 * GIB), Some(64 * GIB));
+    let normal = RunMode::Normal.reserve(vram, ram);
+    let balanced = RunMode::Balanced.reserve(vram, ram);
+    let performance = RunMode::Performance.reserve(vram, ram);
+
+    assert!(normal.vram_bytes > 0 && normal.ram_bytes > 0);
+    assert!(normal.vram_bytes >= balanced.vram_bytes);
+    assert!(balanced.vram_bytes >= performance.vram_bytes);
+    assert!(normal.ram_bytes >= balanced.ram_bytes);
+    assert!(balanced.ram_bytes >= performance.ram_bytes);
+    assert!(performance.ram_bytes >= 2 * GIB as usize);
+    assert!(performance.vram_bytes >= 512 * 1024 * 1024);
+    assert!(normal.ram_bytes < 64 * GIB as usize);
+}
+
+/// A machine whose totals could not be read still gets a reserve: the floor of
+/// the mode, which is a policy and not a measurement.
+#[test]
+fn an_unmeasured_machine_gets_the_floor_of_the_mode() {
+    for mode in RunMode::ALL {
+        let reserve = mode.reserve(None, None);
+        assert!(reserve.ram_bytes >= 2 * GIB as usize, "{mode:?}");
+        assert!(reserve.vram_bytes >= 512 * 1024 * 1024, "{mode:?}");
+    }
+}
+
+#[test]
+fn the_note_names_what_is_needed_and_what_the_machine_has() {
+    let machine = MachineMemory {
+        vram_free_bytes: Some(5 * GIB),
+        vram_total_bytes: Some(12 * GIB),
+        ram_free_bytes: Some(40 * GIB),
+        ram_total_bytes: Some(64 * GIB),
+        disk_free_bytes: Some(800 * GIB),
+    };
+    let note = overage_note(31 * GIB as usize, &machine, RunMode::Balanced);
+
+    assert!(note.contains("31"), "the note names what is needed: {note}");
+    assert!(note.contains("5"), "the note names the free card memory: {note}");
+    assert!(note.contains("40"), "the note names the free system memory: {note}");
+    assert!(note.contains("balanced"), "the note names the mode: {note}");
+    assert!(
+        note.contains("may not run properly"),
+        "the note says what the user is deciding: {note}"
+    );
+}
+
+/// A number that was not measured is never printed as one.
+#[test]
+fn a_machine_that_was_not_measured_is_reported_as_unknown() {
+    let machine = MachineMemory {
+        vram_free_bytes: None,
+        vram_total_bytes: None,
+        ram_free_bytes: None,
+        ram_total_bytes: None,
+        disk_free_bytes: None,
+    };
+    let note = overage_note(31 * GIB as usize, &machine, RunMode::Performance);
+    assert_eq!(
+        note.matches("unknown").count(),
+        3,
+        "card, system memory and disk are each unknown: {note}"
+    );
 }

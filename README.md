@@ -176,6 +176,14 @@ with this repository, and every device kernel is checked bit for bit against the
 CPU reference on a real card. `tools/verify/quant_golden.py` regenerates the
 vectors.
 
+A model that needs more memory than the machine has is not refused: the trace
+says what the model needs and what the card, the system memory and the disk
+have — `unknown` for anything the probe could not measure — and the load is
+attempted anyway. A load that then fails says that it failed, with the reason
+the device gave. The reserve the operating system keeps comes from the run mode
+(`normal`, `balanced`, `performance`); a machine that only runs AI can take
+more than one that is also doing other work, and no mode takes everything.
+
 ---
 
 ## Environment variables
@@ -296,7 +304,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-445 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
+456 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 

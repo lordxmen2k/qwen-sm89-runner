@@ -9,7 +9,64 @@
 //! The host is read through two direct Win32 calls, so the project needs no
 //! `windows` crate for them.
 
+use std::path::Path;
 use std::process::Command;
+
+/// One volume of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskInfo {
+    /// The bytes a caller may write.
+    pub free_bytes: u64,
+    /// The size of the volume.
+    pub total_bytes: u64,
+}
+
+/// The volume that holds `path`.
+///
+/// A path that names a file is asked for through its parent, so a model file
+/// that is not there yet still reports the volume it would be written to.
+/// `None` when that directory is not there or the call could not be made: a
+/// volume that was not measured is never reported as a number.
+pub fn disk_space(path: &Path) -> Option<DiskInfo> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        // The call takes a directory, so a path that names a file is asked for
+        // through its parent.
+        let directory = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent()?.to_path_buf()
+        };
+        let mut wide: Vec<u16> = directory.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        let mut free_to_caller: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free_total: u64 = 0;
+        let ok = unsafe {
+            win32::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_to_caller,
+                &mut total,
+                &mut free_total,
+            )
+        };
+        if ok == 0 || total == 0 {
+            return None;
+        }
+        Some(DiskInfo {
+            free_bytes: free_to_caller,
+            total_bytes: total,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
 
 /// One graphics card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,6 +580,12 @@ mod win32 {
             relation: i32,
             buffer: *mut core::ffi::c_void,
             returned_length: *mut u32,
+        ) -> i32;
+        pub fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
         ) -> i32;
     }
 }

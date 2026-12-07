@@ -179,6 +179,27 @@ pub fn cpu_skipped_reason(candidates: &[Candidate]) -> Option<String> {
     ))
 }
 
+/// The configuration to attempt when nothing fits.
+///
+/// The product warns and runs anyway: asking for a model is the decision to
+/// try it. The attempt is the candidate that needs the least memory — the
+/// smallest context on the fastest backend that is there — so a machine that
+/// is only a little short still gets a run, and a machine that is far short
+/// fails once instead of once per candidate.
+pub fn attempt_when_nothing_fits(candidates: &[Candidate]) -> Option<Configuration> {
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.backend == BackendChoice::Cuda)
+        .or_else(|| candidates.first())?;
+    Some(Configuration {
+        name: candidate.name.clone(),
+        backend: candidate.backend,
+        ctx: candidate.ctx,
+        vram_budget_bytes: candidate.vram_budget_bytes,
+        reason: "nothing fits, so this was attempted anyway at the smallest context".to_string(),
+    })
+}
+
 /// The pure selection function.
 ///
 /// The candidate with the highest measured rate wins, among the candidates

@@ -1,7 +1,7 @@
 use barracuda::hardware::{GpuInfo, Hardware, HostInfo};
 use barracuda::tuning::{
-    candidates, choose, cpu_skipped_reason, needs_cpu_measurement, BackendChoice, Candidate,
-    TuningError, ATTENTION_POSITION_CAP,
+    attempt_when_nothing_fits, candidates, choose, cpu_skipped_reason, needs_cpu_measurement,
+    BackendChoice, Candidate, TuningError, ATTENTION_POSITION_CAP,
 };
 use model::MemoryPlan;
 
@@ -180,4 +180,50 @@ fn the_reason_of_a_skipped_measurement_names_the_measurement() {
         reason.contains("no CPU candidate was measured"),
         "the reason says what was not done: {reason}"
     );
+}
+
+// ---------------------------------------------------------------------
+// Nothing fits: the user asked for this model, so it is attempted anyway.
+// ---------------------------------------------------------------------
+
+/// A candidate of a backend at a context, with no measurement.
+fn at(backend: BackendChoice, ctx: usize) -> Candidate {
+    Candidate {
+        name: format!("{} ctx {ctx}", backend.as_str()),
+        backend,
+        ctx,
+        vram_budget_bytes: 1 << 30,
+        fits: false,
+        measured_tps: None,
+    }
+}
+
+#[test]
+fn nothing_fits_attempts_the_smallest_context_of_the_fastest_backend() {
+    let list = vec![
+        at(BackendChoice::Cuda, 512),
+        at(BackendChoice::Cuda, 2048),
+        at(BackendChoice::CpuRef, 512),
+    ];
+    let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
+    assert_eq!(attempt.backend, BackendChoice::Cuda);
+    assert_eq!(attempt.ctx, 512, "the attempt needs the least memory it can");
+    assert!(
+        attempt.reason.contains("attempted"),
+        "the reason says this was not a fit: {}",
+        attempt.reason
+    );
+}
+
+#[test]
+fn a_machine_with_no_card_attempts_the_cpu_reference() {
+    let list = vec![at(BackendChoice::CpuRef, 512), at(BackendChoice::CpuRef, 2048)];
+    let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
+    assert_eq!(attempt.backend, BackendChoice::CpuRef);
+    assert_eq!(attempt.ctx, 512);
+}
+
+#[test]
+fn there_is_nothing_to_attempt_when_there_is_no_candidate() {
+    assert!(attempt_when_nothing_fits(&[]).is_none());
 }
