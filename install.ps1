@@ -32,6 +32,41 @@ function Fail {
     exit $Code
 }
 
+# Runs a native command with its stderr merged into its output, and returns both
+# the output and the exit code.
+#
+# Windows PowerShell turns every stderr line of a native command into an error
+# record, and with $ErrorActionPreference = 'Stop' the first one of them ends
+# the script. cargo writes its progress to stderr, so without this a build that
+# compiles anything would fail an installation that is otherwise fine. The
+# preference is lowered for the call and restored after it, so the exit code of
+# the command — and not the noise on its stderr — decides what happens next.
+#
+# The records are flattened to the text they carry: a line of stderr is a line
+# of output, not a decorated error with a script position in it, so the log and
+# the summary hold what the command said.
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $FilePath @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $_.Exception.Message
+            } else {
+                $_
+            }
+        } | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    return [pscustomobject]@{ Output = $output; ExitCode = $code }
+}
+
 # 1. Platform and PowerShell version.
 if (-not ($IsWindows -or $env:OS -eq 'Windows_NT')) {
     Fail "This installer runs on Windows only." 2
@@ -90,8 +125,9 @@ Write-Log "toolchain : $hostTriple"
 
 # 4. Build the release binary.
 Write-Log "building  : cargo build --release --locked -p barracuda"
-$buildOutput = & cargo build --release --locked -p barracuda 2>&1 | Out-String
-$buildCode = $LASTEXITCODE
+$build = Invoke-Native -FilePath 'cargo' -Arguments @('build', '--release', '--locked', '-p', 'barracuda')
+$buildOutput = $build.Output
+$buildCode = $build.ExitCode
 $buildOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } |
     ForEach-Object { Add-Content -Path $script:LogPath -Value "  $_" -Encoding utf8 }
 if ($buildCode -ne 0) {
@@ -115,8 +151,9 @@ Write-Log "installed : $Installed"
 $fetchArgs = @('fetch', '--model', $Model)
 if ($ModelsDir) { $fetchArgs += @('--models-dir', $ModelsDir) }
 Write-Log "model     : barracuda.exe $($fetchArgs -join ' ')"
-$modelPath = & $Installed @fetchArgs 2>&1 | Out-String
-$fetchCode = $LASTEXITCODE
+$fetch = Invoke-Native -FilePath $Installed -Arguments $fetchArgs
+$modelPath = $fetch.Output
+$fetchCode = $fetch.ExitCode
 $modelPath -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } |
     ForEach-Object { Add-Content -Path $script:LogPath -Value "  $_" -Encoding utf8 }
 if ($fetchCode -ne 0) {
@@ -127,8 +164,9 @@ $ModelFile = ($modelPath -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 
 Write-Log "model path: $ModelFile"
 
 # 7. The hardware probe.
-$probe = & $Installed probe 2>&1 | Out-String
-$probeCode = $LASTEXITCODE
+$probeRun = Invoke-Native -FilePath $Installed -Arguments @('probe')
+$probe = $probeRun.Output
+$probeCode = $probeRun.ExitCode
 Add-Content -Path $script:LogPath -Value "probe: $probe" -Encoding utf8
 if ($probeCode -ne 0) {
     Fail "The hardware probe failed (exit $probeCode)." 6
@@ -137,8 +175,9 @@ Write-Log "probe     : $($probe.Trim())"
 
 # 8. The legal lines. A placeholder does not fail the installation; it blocks
 #    the release, and the summary says so.
-$legal = & $Installed legal-check 2>&1 | Out-String
-$legalCode = $LASTEXITCODE
+$legalRun = Invoke-Native -FilePath $Installed -Arguments @('legal-check')
+$legal = $legalRun.Output
+$legalCode = $legalRun.ExitCode
 Add-Content -Path $script:LogPath -Value "legal-check (exit $legalCode): $legal" -Encoding utf8
 
 # 9. The launcher.
