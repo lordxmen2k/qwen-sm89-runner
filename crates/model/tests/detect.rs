@@ -278,6 +278,40 @@ fn a_type_nobody_has_a_name_for_is_reported_by_its_id() {
 }
 
 #[test]
+fn every_tensor_type_of_ggml_is_named_as_ggml_names_it() {
+    // The names in a refusal have to be the names of ggml, or the reason tells
+    // the reader a type the file does not hold. The ids from 24 up are the
+    // integers and the double of ggml, then IQ1_M and BF16: a table that says
+    // otherwise names a type that is not in the file, and a reader who looks it
+    // up finds something else.
+    for (id, name) in [
+        (24u32, "I8"),
+        (25, "I16"),
+        (26, "I32"),
+        (27, "I64"),
+        (28, "F64"),
+        (29, "IQ1_M"),
+        (30, "BF16"),
+        (34, "TQ1_0"),
+        (35, "TQ2_0"),
+        (39, "MXFP4"),
+        (40, "NVFP4"),
+    ] {
+        let mut tensors = dense_tensors();
+        for tensor in tensors.iter_mut() {
+            tensor.ty = id;
+        }
+        let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+        assert!(!detection.can_run(), "type {id} is not one this build decodes");
+        let reason = detection.refusal_reason().expect("a refusal reason");
+        assert!(
+            reason.contains(name),
+            "ggml type {id} is named {name}, and the reason says: {reason}"
+        );
+    }
+}
+
+#[test]
 fn a_model_whose_types_are_all_decodable_stays_supported() {
     let mut tensors = dense_tensors();
     // Q4_K is a type this build decodes, and a mixture of types is what a real

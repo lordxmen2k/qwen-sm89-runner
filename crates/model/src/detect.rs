@@ -617,6 +617,11 @@ fn read_dominant_quantisation(tensors: &[TensorInfo]) -> (Option<String>, Option
 /// it learns tomorrow is named there and nowhere else. The other types of ggml
 /// are named here, because a refusal that says `IQ4_NL` tells the reader what
 /// the file holds and a refusal that says `ggml type 20` does not.
+///
+/// The ids are the ids of `enum ggml_type` itself and are never guessed: a
+/// name that belongs to another id tells the reader a type the file does not
+/// hold. An id with no name here is reported as it is, which is true even when
+/// it is less pretty.
 fn ggml_type_name(id: u32) -> String {
     if let Ok(ty) = GgmlType::from_id(id) {
         return match ty {
@@ -650,8 +655,19 @@ fn ggml_type_name(id: u32) -> String {
         21 => "IQ3_S".to_owned(),
         22 => "IQ2_S".to_owned(),
         23 => "IQ4_XS".to_owned(),
-        24 => "IQ1_M".to_owned(),
-        25 => "BF16".to_owned(),
+        // The integers and the double of ggml sit between the quantisations of
+        // the first block and the two that came after them.
+        24 => "I8".to_owned(),
+        25 => "I16".to_owned(),
+        26 => "I32".to_owned(),
+        27 => "I64".to_owned(),
+        28 => "F64".to_owned(),
+        29 => "IQ1_M".to_owned(),
+        30 => "BF16".to_owned(),
+        34 => "TQ1_0".to_owned(),
+        35 => "TQ2_0".to_owned(),
+        39 => "MXFP4".to_owned(),
+        40 => "NVFP4".to_owned(),
         other => format!("ggml type {other}"),
     }
 }
