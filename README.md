@@ -254,6 +254,13 @@ window, the models directory and the calibration.
   model; and, as the last row, the log that follows the newest line. The
   conversation stands above the log and each takes the whole width, so the log
   never pushes the conversation aside.
+- **The log**: a terminal of whole rows. It shows rows from a first row and
+  never part of one, at the top or at the bottom, and a row that would not fit
+  whole is left out rather than cut. The wheel moves it by whole rows, and
+  what a frame of the wheel turns short of a row is owed to the next frame, so
+  a mouse wheel moves it by all it turned. While it follows the newest row it
+  says `following`; a user that scrolls away is never fought with — the log
+  stays where it was left and a **Follow** button appears to follow again.
 - **The input of a conversation**: a box of text of three rows that grows with
   the message up to eight rows, and then scrolls inside itself. It takes the
   whole width of the panel; Send and Clear stand together under it at the
@@ -261,8 +268,9 @@ window, the models directory and the calibration.
   under the field.
 - **How the height is shared**: the facts take their share of the height and
   no more, so the conversation and the log always keep the smallest heights
-  they need. A session with many facts cannot squeeze the field a message is
-  typed in off the bottom of the window.
+  they need, and what is left under the facts is shared evenly between the
+  two. A session with many facts cannot squeeze the field a message is typed
+  in off the bottom of the window.
 - **The look**: one small radius for every widget, panels that are boxes with
   a line of their own, a cyan accent for whatever the pointer touches, and
   headings and buttons in the family a terminal writes in. The dark palette is
@@ -281,7 +289,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-427 passed, 0 failed, 28 ignored at the last code change. The ignored tests need
+438 passed, 0 failed, 28 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 

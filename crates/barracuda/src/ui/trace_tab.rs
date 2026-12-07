@@ -32,6 +32,32 @@ pub enum Action {
     ClientConnect,
 }
 
+/// Where the log of a trace stands.
+///
+/// The log is a terminal of whole rows: it shows rows from a first row and
+/// never part of one, at the top or at the bottom. While it follows, the first
+/// row is the one that puts the newest row on the screen; a user that scrolled
+/// away is never fought with, and the log stays on the row it was left on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogScroll {
+    /// Whether the log follows the newest row.
+    pub follow: bool,
+    /// The first row the log shows.
+    pub first: usize,
+    /// The part of a row the wheel has turned and the log has not moved yet.
+    pub owed: f32,
+}
+
+impl Default for LogScroll {
+    fn default() -> Self {
+        Self {
+            follow: true,
+            first: 0,
+            owed: 0.0,
+        }
+    }
+}
+
 /// The width of the column of the sequence numbers.
 const SEQ_WIDTH: usize = 5;
 
@@ -48,8 +74,11 @@ pub const ROW_GAP: f32 = 6.0;
 ///
 /// The facts are capped, so the conversation and the log always get their
 /// share of the window however many facts a session has. Under the cap the
-/// facts take the height they need and no more.
-const FACTS_SHARE: f32 = 0.45;
+/// facts take the height they need and no more. The share is small because
+/// the facts are a reference a user reads once, while the conversation and
+/// the log are what a user works in: a taller facts panel would take rows
+/// from the terminal.
+const FACTS_SHARE: f32 = 0.30;
 
 /// The smallest height of the facts.
 pub const MIN_FACTS_HEIGHT: f32 = 72.0;
@@ -59,16 +88,22 @@ const MAX_FACTS_HEIGHT: f32 = 320.0;
 
 /// The share of the height under the facts that the conversation takes.
 ///
-/// The conversation takes the larger share because it carries the field a
-/// message is written in, the buttons under it and the line that says how a
-/// message is sent: the log is a terminal and needs only rows.
-const CHAT_SHARE: f32 = 0.6;
+/// The two panels share what is left of the window evenly: the conversation
+/// carries the field a message is written in, the buttons under it and the
+/// line that says how a message is sent, and the log is a terminal that needs
+/// rows and nothing else. A log that is a slit is not a terminal, so the log
+/// is given as much of the height as the conversation.
+const CHAT_SHARE: f32 = 0.5;
 
 /// The smallest height of the panel of the conversation.
 pub const MIN_CHAT_HEIGHT: f32 = 180.0;
 
 /// The smallest height of the panel of the log.
-pub const MIN_LOG_HEIGHT: f32 = 110.0;
+///
+/// The panel carries its title and its margins, so this is more than the rows
+/// it shows: the smallest log still shows several whole rows, which
+/// `the_smallest_log_still_shows_several_whole_rows` measures.
+pub const MIN_LOG_HEIGHT: f32 = 180.0;
 
 /// The smallest height of the panel of the facts: its title and its margins,
 /// with nothing in the part that scrolls.
@@ -76,6 +111,20 @@ pub const MIN_FACTS_PANEL: f32 = 44.0;
 
 /// The smallest height a panel that scrolls.
 const MIN_SCROLL_HEIGHT: f32 = 60.0;
+
+/// How much of a row the arithmetic of a layout may be over, in rows.
+///
+/// A galley that holds two rows measures two rows and a few thousandths of a
+/// pixel more; without this the count would round up and every line of the log
+/// would carry an empty row under it.
+const ROW_TOLERANCE: f32 = 1e-3;
+
+/// How far a row may reach past the bottom of the log, in points.
+///
+/// A row that ends exactly at the bottom of the log is whole; the arithmetic
+/// that added the heights may leave it a hundredth of a pixel over, which is
+/// not a row that was cut.
+const LOG_EPS: f32 = 0.01;
 
 /// The gap between two rows of facts.
 const FACT_ROW_GAP: f32 = 3.0;
@@ -149,7 +198,7 @@ pub fn paint(
     report: Option<&SessionReport>,
     conversation: &mut Conversation,
     input: &mut String,
-    follow: &mut bool,
+    log: &mut LogScroll,
     trace: TraceId,
 ) -> Option<Action> {
     let mut action: Option<Action> = None;
@@ -248,7 +297,9 @@ pub fn paint(
         ui.allocate_ui_with_layout(
             egui::vec2(width, log_height),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| paint_log(ui, palette, detail, follow, &mut action, &salt("trace-log")),
+            |ui| {
+                let _ = paint_log(ui, palette, detail, log, &mut action);
+            },
         );
     });
 
@@ -457,12 +508,19 @@ fn input_height(rows: f32, row_height: f32) -> f32 {
     rows.max(INPUT_ROWS as f32).min(MAX_INPUT_ROWS as f32) * row_height + INPUT_FRAME.y
 }
 
-/// The rows a text takes when it is laid out at a height of its own.
+/// How many rows of text a height is worth, rounded up to whole rows.
 ///
 /// A text that wraps part of a row still takes the whole row, or the last
-/// line of a message would be cut off.
+/// line of a message would be cut off. A height that is a hair over a whole
+/// number of rows — which the arithmetic of a layout produces — is that many
+/// rows and not one more, so no empty row is added to every line. A height
+/// that is not a number, or a row of no height, answers one row rather than
+/// dividing by nothing.
 fn rows_of(galley_height: f32, row_height: f32) -> f32 {
-    (galley_height / row_height).ceil().max(1.0)
+    if !galley_height.is_finite() || !row_height.is_finite() || row_height <= 0.0 {
+        return 1.0;
+    }
+    ((galley_height / row_height) - ROW_TOLERANCE).ceil().max(1.0)
 }
 
 /// The rows a text takes when it is wrapped at this width.
@@ -698,76 +756,262 @@ fn paint_message(ui: &mut Ui, palette: &theme::Palette, message: &chat::Message)
     ui.add(egui::Label::new(text).wrap());
 }
 
+/// What one painting of the log did.
+///
+/// The rows are painted from these rectangles and nothing else, so a test can
+/// tell that no row was cut without looking at a pixel.
+#[derive(Debug, Clone, PartialEq)]
+struct LogPainted {
+    /// The rectangle the rows were painted in.
+    area: egui::Rect,
+    /// Every row that was painted, oldest first, with the rectangle it took.
+    rows: Vec<(usize, egui::Rect)>,
+    /// The height of one row of text of the log.
+    row_height: f32,
+}
+
+/// The first row a log of `total` rows shows when it follows the newest one:
+/// the last rows that fit, whole, in `room`.
+///
+/// A row that would not fit whole is left out rather than cut, so the log
+/// never shows part of a row. When not even the newest row fits, the log
+/// stays on the newest row and paints nothing: a row cut in half is worse than
+/// no row at all.
+fn tail_first(total: usize, room: f32, height_of: impl Fn(usize) -> f32) -> usize {
+    let mut used = 0.0_f32;
+    let mut first = total;
+    let mut index = total;
+    while index > 0 {
+        index -= 1;
+        let height = height_of(index);
+        if !height.is_finite() || used + height > room + LOG_EPS {
+            break;
+        }
+        used += height;
+        first = index;
+    }
+    if first == total {
+        total.saturating_sub(1)
+    } else {
+        first
+    }
+}
+
+/// The first row a log shows after the wheel moved by `delta` points, and the
+/// part of a row that is still owed.
+///
+/// A positive delta is the content moving down, which is the user scrolling
+/// up, so the log shows earlier rows; the log moves by whole rows and never
+/// by part of one. The wheel of a mouse is spread over many frames, and one
+/// frame may carry less than half a row: what is owed is kept and added to
+/// the next frame, so the log moves by the whole of what the user turned and
+/// no part of it is lost.
+///
+/// The first row is never under the first row of the log and never past the
+/// row a following log would show, so the wheel can never leave the log in a
+/// place it cannot paint; at either end nothing is owed, because a wheel that
+/// cannot move the log must not save up a debt. A delta that is not a number,
+/// or a row of no height, leaves the log where it was.
+fn scrolled_first(
+    first: usize,
+    delta: f32,
+    row_height: f32,
+    tail: usize,
+    owed: f32,
+) -> (usize, f32) {
+    let limit = i64::MAX as usize;
+    let first = first.min(limit) as i64;
+    let tail = tail.min(limit) as i64;
+    if !delta.is_finite() || !row_height.is_finite() || !owed.is_finite() || row_height <= 0.0 {
+        return (first.min(tail) as usize, 0.0);
+    }
+    let turned = owed + delta;
+    // `as` saturates, so a wheel of a million rows cannot overflow.
+    let steps = (turned / row_height).round() as i64;
+    let wanted = first.saturating_sub(steps);
+    let moved = wanted.clamp(0, tail);
+    let rest = if moved == wanted {
+        turned - steps as f32 * row_height
+    } else {
+        0.0
+    };
+    (moved as usize, rest)
+}
+
+/// The rows a log paints in an area, from a first row: every row that fits
+/// whole, and not one that would be cut.
+///
+/// The rows start at the top of the area and stand on each other, so no row
+/// starts in the middle of the row before it; a row that would end under the
+/// bottom of the area is left out, so nothing is cut at the bottom either.
+fn log_rows(
+    area: egui::Rect,
+    first: usize,
+    total: usize,
+    height_of: impl Fn(usize) -> f32,
+) -> Vec<(usize, egui::Rect)> {
+    let mut rows = Vec::new();
+    let mut top = area.min.y;
+    let mut index = first.min(total);
+    while index < total {
+        let height = height_of(index);
+        if !height.is_finite() || top + height > area.max.y + LOG_EPS {
+            break;
+        }
+        rows.push((
+            index,
+            egui::Rect::from_min_size(egui::pos2(area.min.x, top), egui::vec2(area.width(), height)),
+        ));
+        top += height;
+        index += 1;
+    }
+    rows
+}
+
 /// Paints the log of a trace.
 ///
-/// The log follows the newest line while the user has not scrolled away, and
-/// it says when it follows. The height of the log is the height that is
-/// left, so that the newest line is really on the screen.
+/// The log is a terminal: it follows the newest row while the user has not
+/// scrolled away, and it says when it follows. The rows are painted in a
+/// rectangle of their own, a whole row at a time, so no row is ever cut at
+/// the top or at the bottom and no row ever starts in the middle of the row
+/// before it. The wheel moves the log by whole rows, and a user that scrolled
+/// away is never fought with: the log stays where it was left until the
+/// button that follows again is pressed.
 fn paint_log(
     ui: &mut Ui,
     palette: &theme::Palette,
     detail: &TraceDetail,
-    follow: &mut bool,
+    log: &mut LogScroll,
     action: &mut Option<Action>,
-    id_salt: &str,
-) {
+) -> LogPainted {
+    let mut painted = LogPainted {
+        area: egui::Rect::NOTHING,
+        rows: Vec::new(),
+        row_height: 1.0,
+    };
     theme::panel(ui.style(), palette)
         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Log").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if *follow {
+                    if log.follow {
                         ui.colored_label(palette.dim, "following");
                     } else if ui.button("Follow").clicked() {
-                        *follow = true;
+                        log.follow = true;
                         *action = Some(Action::Follow);
                     }
                 });
             });
 
+            if detail.timeline.is_empty() {
+                ui.colored_label(palette.dim, "the trace has no events yet");
+                return;
+            }
+
             // The log takes the height that is left in its row, and never
             // more: a floor that is taller than the row would push the border
             // of the panel off the bottom of the window.
             let height = ui.available_height().max(0.0);
-            let output = egui::ScrollArea::vertical()
-                .id_salt(id_salt)
-                .max_height(height)
-                // A scroll area is never shorter than 64 px unless it is told
-                // otherwise, and a log row shorter than that would push the
-                // border of the panel off the bottom of the window.
-                .min_scrolled_height(0.0)
-                .stick_to_bottom(*follow)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for row in &detail.timeline {
-                        ui.horizontal(|ui| {
-                            ui.monospace(format!("{:>SEQ_WIDTH$} ", row.seq));
-                            ui.monospace(format!("{:<TIME_WIDTH$} ", row.time));
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(row.text.as_str())
-                                        .color(level_colour(palette, row.level)),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    }
-                    if detail.timeline.is_empty() {
-                        ui.colored_label(palette.dim, "the trace has no events yet");
-                    }
-                });
+            let width = ui.available_width().max(0.0);
+            let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
 
-            // A user that scrolled away from the bottom is not fought with:
-            // the log stops following, and the control to follow again
-            // appears.
-            if output.content_size.y > 0.0
-                && output.state.offset.y + output.inner_rect.height()
-                    < output.content_size.y - 1.0
-            {
-                *follow = false;
+            // One row of the log is one row of the tallest of its two fonts,
+            // so the columns and the text stand on the same lines.
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let mono = egui::TextStyle::Monospace.resolve(ui.style());
+            let row_height = ui
+                .fonts(|fonts| fonts.row_height(&body).max(fonts.row_height(&mono)))
+                .max(1.0);
+            if !row_height.is_finite() {
+                return;
             }
+            // The columns of the sequence number and of the time take the
+            // width they need, and the text wraps in what is left, so a long
+            // line is read whole instead of running off the panel.
+            let probe = format!("{:>SEQ_WIDTH$} {:<TIME_WIDTH$} ", 0u64, "00:00:00");
+            let columns = ui
+                .fonts(|fonts| {
+                    fonts.layout_no_wrap(probe, mono.clone(), egui::Color32::PLACEHOLDER)
+                })
+                .size()
+                .x;
+            let text_width = (area.width() - columns).max(1.0);
+
+            let height_of = |index: usize| -> f32 {
+                let row = &detail.timeline[index];
+                let text = ui.fonts(|fonts| {
+                    fonts.layout_job(egui::text::LayoutJob::simple(
+                        row.text.clone(),
+                        body.clone(),
+                        egui::Color32::PLACEHOLDER,
+                        text_width,
+                    ))
+                });
+                rows_of(text.size().y, row_height) * row_height
+            };
+
+            // The row the log would show if it followed the newest one. A log
+            // that follows snaps to it every frame, so a row that arrives is
+            // on the screen at once; a log that does not follow stays where it
+            // was left, and is only brought back if the log grew past it.
+            let total = detail.timeline.len();
+            let tail = tail_first(total, area.height(), height_of);
+            if log.follow {
+                log.first = tail;
+                // A log that follows is at the bottom, where nothing is owed.
+                log.owed = 0.0;
+            } else {
+                log.first = log.first.min(tail);
+            }
+
+            // The wheel moves the log by whole rows, and only while the
+            // pointer is over it. The delta is taken once the log has used it,
+            // so a scroll over the log never moves the conversation as well.
+            // What is owed is kept from frame to frame: a wheel is spread over
+            // several frames, and a frame that carries less than half a row
+            // must not be thrown away.
+            let delta = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+            if delta != 0.0 && ui.rect_contains_pointer(area) {
+                let (first, owed) = scrolled_first(log.first, delta, row_height, tail, log.owed);
+                log.follow = first == tail;
+                log.first = first;
+                log.owed = owed;
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+
+            let rows = log_rows(area, log.first, total, height_of);
+            let painter = ui.painter().with_clip_rect(area);
+            for (index, rect) in &rows {
+                let row = &detail.timeline[*index];
+                let colour = level_colour(palette, row.level);
+                let columns = format!("{:>SEQ_WIDTH$} {:<TIME_WIDTH$} ", row.seq, row.time);
+                let columns = ui
+                    .fonts(|fonts| fonts.layout_no_wrap(columns, mono.clone(), palette.text));
+                painter.galley(rect.min, columns.clone(), palette.text);
+                let text = ui.fonts(|fonts| {
+                    fonts.layout_job(egui::text::LayoutJob::simple(
+                        row.text.clone(),
+                        body.clone(),
+                        colour,
+                        text_width,
+                    ))
+                });
+                painter.galley(
+                    egui::pos2(rect.min.x + columns.size().x, rect.min.y),
+                    text,
+                    colour,
+                );
+            }
+
+            painted = LogPainted {
+                area,
+                rows,
+                row_height,
+            };
         });
+    painted
 }
 
 /// The colour of a level of the log.
@@ -818,11 +1062,12 @@ pub fn short_label(reference: &str) -> String {
 mod tests {
     use super::{
         chat_layout, fact_group_width, fact_groups_fit, fact_label_width, fact_pair_width,
-        fact_pairs, fact_value_width, facts_height, input_height, min_tab_height, paint,
-        paint_chat, rows_of, send_shortcut, short_label, stacked_heights, FACTS_SHARE,
-        FACT_GROUP_GAP, FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_PAIR_MAX, FACT_PAIR_MIN,
-        FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS, MAX_FACTS_HEIGHT, MAX_INPUT_ROWS,
-        MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT,
+        fact_pairs, fact_value_width, facts_height, input_height, log_rows, min_tab_height, paint,
+        paint_chat, paint_log, rows_of, scrolled_first, send_shortcut, short_label,
+        stacked_heights, tail_first, LogPainted, LogScroll, FACTS_SHARE, FACT_GROUP_GAP,
+        FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_PAIR_MAX, FACT_PAIR_MIN, FACT_VALUE_MIN, INPUT_FRAME,
+        INPUT_ROWS, MAX_FACTS_HEIGHT, MAX_INPUT_ROWS, MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT,
+        MIN_SCROLL_HEIGHT,
     };
     use crate::ui::view_model::{TimelineRow, TraceDetail, TraceState, TraceSummary};
 
@@ -861,6 +1106,16 @@ mod tests {
         assert_eq!(rows_of(14.0, 14.0), 1.0);
         assert_eq!(rows_of(14.5, 14.0), 2.0);
         assert_eq!(rows_of(42.0, 14.0), 3.0);
+        // A height that is a hair over a whole number of rows is that many
+        // rows: the arithmetic of the layout must not add an empty row to
+        // every line of the log.
+        assert_eq!(rows_of(14.0001, 14.0), 1.0);
+        assert_eq!(rows_of(28.0001, 14.0), 2.0);
+        // A height that is not a number, or a row of no height, answers one
+        // row rather than nothing at all.
+        assert_eq!(rows_of(f32::NAN, 14.0), 1.0);
+        assert_eq!(rows_of(14.0, 0.0), 1.0);
+        assert_eq!(rows_of(14.0, -1.0), 1.0);
     }
 
     /// Paints a conversation in a share of a panel of this size and answers
@@ -937,7 +1192,7 @@ mod tests {
         let mut conversation = crate::chat::Conversation::new();
         conversation.push_user("a message that was sent");
         let mut input = String::new();
-        let mut follow = true;
+        let mut log = LogScroll::default();
         let mut content = egui::Vec2::ZERO;
         let _ = ctx.run(
             egui::RawInput {
@@ -961,7 +1216,7 @@ mod tests {
                                 None,
                                 &mut conversation,
                                 &mut input,
-                                &mut follow,
+                                &mut log,
                                 summary.id,
                             );
                             content = ui.min_rect().size();
@@ -971,6 +1226,56 @@ mod tests {
             },
         );
         (content, size)
+    }
+
+    /// Paints the log of a trace of `rows` rows in a share of a panel of this
+    /// size and answers what it painted.
+    ///
+    /// Every row carries the same text, so a text that wraps takes the same
+    /// number of rows everywhere and the tests can tell exactly which rows fit
+    /// whole in the panel.
+    fn painted_log(rows: usize, text: &str, size: egui::Vec2, log: LogScroll) -> LogPainted {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let detail = TraceDetail {
+            header: Vec::new(),
+            timeline: (0..rows)
+                .map(|seq| TimelineRow {
+                    seq: seq as u64,
+                    at: std::time::SystemTime::UNIX_EPOCH,
+                    time: "17:26:08".to_string(),
+                    level: trace::Level::Info,
+                    text: text.to_string(),
+                })
+                .collect(),
+            calls: Vec::new(),
+            errors: Vec::new(),
+        };
+        let mut log = log;
+        let mut action: Option<super::Action> = None;
+        let mut painted: Option<LogPainted> = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size.x * 2.0, size.y * 2.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        size,
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            painted = Some(paint_log(ui, &palette, &detail, &mut log, &mut action));
+                        },
+                    );
+                });
+            },
+        );
+        painted.expect("the log was painted")
     }
 
     #[test]
@@ -1322,8 +1627,333 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_over_the_log_moves_it_by_whole_rows_and_stops_following() {
+        // The user turned the wheel up over the log: the log moves up by whole
+        // rows, it stops following, and no row is cut at either end.
+        let (before, after, log) = wheeled_log(
+            60,
+            "a row of the log",
+            egui::vec2(900.0, 300.0),
+            LogScroll::default(),
+            true,
+            51.0,
+        );
+        assert!(!log.follow, "the log still follows after the user scrolled away");
+        let steps = (51.0 / before.row_height).round() as usize;
+        assert!(steps >= 1, "a wheel of 51 points moves no row of {} px", before.row_height);
+        let first = before.rows[0].0;
+        assert_eq!(
+            after.rows.first().map(|(index, _)| *index),
+            Some(first - steps),
+            "the log moved {} rows instead of {steps}",
+            first as i64 - after.rows[0].0 as i64
+        );
+        for (index, rect) in &after.rows {
+            assert!(rect.min.y >= after.area.min.y - 0.01, "row {index} starts above the log");
+            assert!(
+                rect.max.y <= after.area.max.y + 0.01,
+                "row {index} is cut by the bottom of the log"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wheel_outside_the_log_leaves_the_log_alone() {
+        // The wheel belongs to the panel the pointer is over: a wheel turned
+        // over the conversation must not move the log under it.
+        let (before, after, log) = wheeled_log(
+            60,
+            "a row of the log",
+            egui::vec2(900.0, 300.0),
+            LogScroll::default(),
+            false,
+            51.0,
+        );
+        assert!(log.follow, "the log stopped following without a wheel over it");
+        assert_eq!(after.rows[0].0, before.rows[0].0);
+    }
+
+    #[test]
     fn a_reference_with_no_file_is_shown_as_it_is() {
         assert_eq!(short_label("owner/name"), "owner/name");
         assert_eq!(short_label("   "), "trace");
+    }
+
+    /// Paints the log of a trace of `rows` rows twice: once as it stands, and
+    /// once after the wheel turned by `delta` points with the pointer over the
+    /// log — or over the panel above it, when `over` is false.
+    ///
+    /// The wheel is a real event of the input of egui, so this exercises the
+    /// path a user takes: the pointer, the wheel, the rows that move and the
+    /// state the log is left in.
+    fn wheeled_log(
+        rows: usize,
+        text: &str,
+        size: egui::Vec2,
+        log: LogScroll,
+        over: bool,
+        delta: f32,
+    ) -> (LogPainted, LogPainted, LogScroll) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let detail = TraceDetail {
+            header: Vec::new(),
+            timeline: (0..rows)
+                .map(|seq| TimelineRow {
+                    seq: seq as u64,
+                    at: std::time::SystemTime::UNIX_EPOCH,
+                    time: "17:26:08".to_string(),
+                    level: trace::Level::Info,
+                    text: text.to_string(),
+                })
+                .collect(),
+            calls: Vec::new(),
+            errors: Vec::new(),
+        };
+        let mut log = log;
+        let mut action: Option<super::Action> = None;
+        let mut painted: Option<LogPainted> = None;
+        let raw = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size.x * 2.0, size.y * 2.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let frame = |ctx: &egui::Context,
+                         out: &mut Option<LogPainted>,
+                         log: &mut LogScroll,
+                         action: &mut Option<super::Action>| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        *out = Some(paint_log(ui, &palette, &detail, log, action));
+                    },
+                );
+            });
+        };
+
+        let _ = ctx.run(raw(Vec::new()), |ctx| {
+            frame(ctx, &mut painted, &mut log, &mut action)
+        });
+        let before = painted.take().expect("the log was painted");
+
+        let target = if over {
+            before.area.center()
+        } else {
+            egui::pos2(before.area.center().x, before.area.min.y - 40.0)
+        };
+        let _ = ctx.run(
+            raw(vec![
+                egui::Event::PointerMoved(target),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, delta),
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]),
+            |ctx| frame(ctx, &mut painted, &mut log, &mut action),
+        );
+        // A notched wheel is spread over many frames by egui, so the frames
+        // that carry the rest of it are painted as well: the log must end up
+        // where the whole wheel puts it.
+        for _ in 0..200 {
+            let _ = ctx.run(raw(Vec::new()), |ctx| {
+                frame(ctx, &mut painted, &mut log, &mut action)
+            });
+        }
+        let after = painted.take().expect("the log was painted again");
+        (before, after, log)
+    }
+
+    #[test]
+    fn the_log_shows_whole_rows_and_never_part_of_one() {
+        // The log is a terminal: a row is shown whole or not at all. Nothing
+        // may start above the top of the log, nothing may end under its
+        // bottom, no row may start in the middle of the row before it, and
+        // every row must be whole rows of text — the last line of a wrapped
+        // row is never cut off.
+        let long = "a line of the log that is long enough to wrap in a narrow panel ".repeat(4);
+        for size in [
+            egui::vec2(900.0, 300.0),
+            egui::vec2(900.0, MIN_LOG_HEIGHT),
+            egui::vec2(400.0, 400.0),
+            egui::vec2(400.0, 120.0),
+        ] {
+            for text in ["a row of the log", long.as_str()] {
+                let painted = painted_log(60, text, size, LogScroll::default());
+                let mut top = painted.area.min.y;
+                for (index, rect) in &painted.rows {
+                    assert!(
+                        rect.min.y >= painted.area.min.y - 0.01,
+                        "row {index} starts above the log at {size:?}"
+                    );
+                    assert!(
+                        rect.max.y <= painted.area.max.y + 0.01,
+                        "row {index} is cut by the bottom of the log: {} > {} at {size:?}",
+                        rect.max.y,
+                        painted.area.max.y
+                    );
+                    assert!(
+                        (rect.min.y - top).abs() < 0.01,
+                        "row {index} does not start where the row before it ends at {size:?}"
+                    );
+                    let rows = rect.height() / painted.row_height;
+                    assert!(
+                        (rows - rows.round()).abs() < 1e-3,
+                        "row {index} is {} px, which is not whole rows of {} px",
+                        rect.height(),
+                        painted.row_height
+                    );
+                    top = rect.max.y;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_shows_the_newest_row_while_it_follows() {
+        // While the log follows, the newest row is on the screen: a terminal
+        // that leaves the last line off the bottom is not a terminal.
+        let painted = painted_log(60, "a row of the log", egui::vec2(900.0, 300.0), LogScroll::default());
+        assert!(!painted.rows.is_empty(), "the log shows no row at all");
+        assert_eq!(
+            painted.rows.last().map(|(index, _)| *index),
+            Some(59),
+            "the newest row is not on the screen"
+        );
+    }
+
+    #[test]
+    fn a_log_that_does_not_follow_stays_on_the_row_it_was_left_on() {
+        // A user that scrolled away is never fought with: the log keeps the
+        // row it was left on and does not jump to the newest one.
+        let log = LogScroll {
+            follow: false,
+            first: 12,
+            owed: 0.0,
+        };
+        let painted = painted_log(60, "a row of the log", egui::vec2(900.0, 300.0), log);
+        assert_eq!(painted.rows.first().map(|(index, _)| *index), Some(12));
+        assert_ne!(painted.rows.last().map(|(index, _)| *index), Some(59));
+    }
+
+    #[test]
+    fn a_log_of_no_rows_paints_no_row() {
+        let painted = painted_log(0, "a row", egui::vec2(900.0, 300.0), LogScroll::default());
+        assert!(painted.rows.is_empty());
+    }
+
+    #[test]
+    fn the_smallest_log_still_shows_several_whole_rows() {
+        // The panel of the log carries its title and its margins; what is left
+        // is the room for rows. The smallest log the window gives a trace must
+        // still be a terminal a person can read, and not a slit that shows one
+        // line and a half.
+        let painted = painted_log(
+            60,
+            "a row of the log",
+            egui::vec2(900.0, MIN_LOG_HEIGHT),
+            LogScroll::default(),
+        );
+        assert!(
+            painted.rows.len() >= 6,
+            "the smallest log shows {} rows",
+            painted.rows.len()
+        );
+    }
+
+    #[test]
+    fn a_row_that_does_not_fit_whole_is_left_out_rather_than_cut() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 50.0));
+        // Rows of 10 px in 50 px: five fit whole, and the sixth would end past
+        // the bottom, so it is left out.
+        let rows = log_rows(area, 0, 8, |_| 10.0);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].0, 0);
+        assert_eq!(rows[4].0, 4);
+        assert!((rows[4].1.max.y - area.max.y).abs() < 0.01);
+        // A row that needs more than the whole height is left out: the log
+        // shows nothing rather than half a row.
+        assert!(log_rows(area, 0, 8, |_| 60.0).is_empty());
+        // From a first row further down, the rows after it are the ones that
+        // fit, and nothing before it is painted.
+        let later = log_rows(area, 6, 8, |_| 10.0);
+        assert_eq!(
+            later.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![6, 7]
+        );
+        // A first row at or past the end of the log paints nothing.
+        assert!(log_rows(area, 8, 8, |_| 10.0).is_empty());
+        assert!(log_rows(area, 99, 8, |_| 10.0).is_empty());
+        // A height that is not a number is not painted either.
+        assert!(log_rows(area, 0, 8, |_| f32::NAN).is_empty());
+    }
+
+    #[test]
+    fn a_following_log_shows_the_newest_rows_that_fit_whole() {
+        // Rows of 10 px in a room of 50 px: the last five fit whole, so the
+        // first row the log shows is row 3 of 8.
+        assert_eq!(tail_first(8, 50.0, |_| 10.0), 3);
+        // The newest row is on the screen whenever it fits at all.
+        assert_eq!(tail_first(1, 50.0, |_| 10.0), 0);
+        // A row that needs more than the room is not shown at all, and the log
+        // stays on the newest row rather than on part of an older one.
+        assert_eq!(tail_first(8, 50.0, |_| 60.0), 7);
+        // A room of nothing shows nothing, and an empty log has no first row.
+        assert_eq!(tail_first(8, 0.0, |_| 10.0), 7);
+        assert_eq!(tail_first(0, 50.0, |_| 10.0), 0);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_log_by_whole_rows_and_never_off_either_end() {
+        // A positive delta is the content moving down, which is the user
+        // scrolling up: the log shows earlier rows, and it moves by whole
+        // rows — two rows of 17 px for a wheel that turned 34 px.
+        assert_eq!(scrolled_first(10, 34.0, 17.0, 40, 0.0), (8, 0.0));
+        assert_eq!(scrolled_first(10, -34.0, 17.0, 40, 0.0), (12, 0.0));
+        // A wheel that turned less than half a row moves nothing yet, and the
+        // part of a row it turned is owed rather than lost.
+        assert_eq!(scrolled_first(10, 4.0, 17.0, 40, 0.0), (10, 4.0));
+        assert_eq!(scrolled_first(10, 4.0, 17.0, 40, 4.0), (10, 8.0));
+        // Eight points owed and four more is over half a row: one row moves
+        // and five points are owed back.
+        assert_eq!(scrolled_first(10, 4.0, 17.0, 40, 8.0), (9, -5.0));
+        // The log never shows a row before its first one and never a row past
+        // the one that follows the newest line, and nothing is owed at either
+        // end: a wheel that cannot move the log must not save up a debt.
+        assert_eq!(scrolled_first(2, 340.0, 17.0, 40, 0.0), (0, 0.0));
+        assert_eq!(scrolled_first(38, -340.0, 17.0, 40, 0.0), (40, 0.0));
+        assert_eq!(scrolled_first(10, 1.0e9, 17.0, 40, 0.0), (0, 0.0));
+        assert_eq!(scrolled_first(10, -1.0e9, 17.0, 40, 0.0), (40, 0.0));
+        // A delta that is not a number, or a row of no height, leaves the log
+        // where it was instead of dividing by nothing, and owes nothing.
+        assert_eq!(scrolled_first(10, f32::NAN, 17.0, 40, 0.0), (10, 0.0));
+        assert_eq!(scrolled_first(10, f32::INFINITY, 17.0, 40, 0.0), (10, 0.0));
+        assert_eq!(scrolled_first(10, 34.0, 0.0, 40, 0.0), (10, 0.0));
+        assert_eq!(scrolled_first(10, 34.0, f32::NAN, 40, 0.0), (10, 0.0));
+        assert_eq!(scrolled_first(10, 34.0, 17.0, 40, f32::NAN), (10, 0.0));
+        // A first row past the newest is brought back to it.
+        assert_eq!(scrolled_first(99, 0.0, 17.0, 40, 0.0), (40, 0.0));
+    }
+
+    #[test]
+    fn a_wheel_spread_over_frames_still_moves_the_log_by_all_it_turned() {
+        // A notched wheel is spread over many frames, and one frame may carry
+        // less than half a row. What is owed is kept, so the log moves by the
+        // whole of the wheel and never by part of a row.
+        let mut first = 40usize;
+        let mut owed = 0.0f32;
+        for _ in 0..20 {
+            let (moved, rest) = scrolled_first(first, 2.55, 17.0, 40, owed);
+            first = moved;
+            owed = rest;
+        }
+        // Twenty frames of 2.55 points is 51 points: three rows of 17 px.
+        assert_eq!(first, 37);
     }
 }

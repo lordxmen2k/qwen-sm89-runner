@@ -139,8 +139,9 @@ struct Tab {
     detail: TraceDetail,
     /// The conversation of the tab.
     chat: ChatState,
-    /// Whether the log follows the newest line.
-    follow: bool,
+    /// Where the log of the tab stands: whether it follows the newest row and
+    /// the first row it shows.
+    log: trace_tab::LogScroll,
 }
 
 /// The chat of one session.
@@ -732,7 +733,7 @@ impl BarracudaApp {
         let report = self.runtime.report(id);
         let tab = &mut self.tabs[index];
         let chat = &mut tab.chat;
-        let follow = &mut tab.follow;
+        let log = &mut tab.log;
         let mut action: Option<Action> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -744,7 +745,7 @@ impl BarracudaApp {
                 report.as_ref(),
                 &mut chat.conversation,
                 &mut chat.input,
-                follow,
+                log,
                 id,
             );
         });
@@ -923,7 +924,7 @@ impl BarracudaApp {
             }
             Action::Follow => {
                 if let Some(index) = self.index_of(id) {
-                    self.tabs[index].follow = true;
+                    self.tabs[index].log.follow = true;
                 }
             }
             Action::ClientConnect => self.probe_client(),
@@ -1069,7 +1070,7 @@ impl Tab {
             summary: view_model::summarise(id, &[], 0),
             detail: view_model::detail(&[]),
             chat: ChatState::new(),
-            follow: true,
+            log: trace_tab::LogScroll::default(),
         }
     }
 }
