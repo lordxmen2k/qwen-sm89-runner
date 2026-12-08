@@ -222,6 +222,19 @@ and only the experts a token is routed to are moved at all. The answers are the
 same either way, which the tests pin. A load that fails says that it failed,
 with the reason the device gave.
 
+Measured on this machine, in the release profile, on a 12 GB card: the dense
+`Qwen3-32B-IQ3_XS` — 13,062 MiB of weights over 64 layers, in `IQ3_XXS` and
+`IQ3_S` — runs with a 4 GiB weight budget, so most of it streams. A prompt of
+five tokens took 26.5 s and sixteen tokens took 62.9 s, 0.25 tokens per second.
+The measurement is the acceptance run:
+
+```powershell
+cargo test --release --test real_model_run -- --ignored --nocapture
+```
+
+`BARRACUDA_WEIGHT_BUDGET_MB` sets another budget and `BARRACUDA_REAL_MODEL`
+another model; a machine without the file says so and the test passes.
+
 What the operating system keeps is decided in the **Run** window of the
 application. A mode (`normal`, `balanced`, `performance`) is a policy: a share
 of what the machine has, never below the floor of the mode, so a machine that
@@ -387,10 +400,12 @@ this machine. Two of them can be run on purpose:
 ```powershell
 cargo test -p model --test detect -- --ignored
 cargo test -p model --test models_on_disk -- --ignored --nocapture
+cargo test --release --test real_model_run -- --ignored --nocapture
 ```
 
 The second reads every `.gguf` file under the models directory and holds that
-each one is read and judged for a reason that names what is wrong.
+each one is read and judged for a reason that names what is wrong. The third
+runs a real model that is larger than the card, with its weights streamed.
 
 ---
 
