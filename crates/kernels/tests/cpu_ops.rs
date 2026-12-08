@@ -1,4 +1,4 @@
-use kernels::{Backend, CpuBuf, CpuRefBackend, KvDType};
+use kernels::{Backend, CpuBuf, CpuRefBackend, KvDType, RopeParams};
 use quant::GgmlType;
 
 fn f32_buf(b: &CpuRefBackend, v: &[f32]) -> CpuBuf {
@@ -45,7 +45,19 @@ fn rmsnorm_normalizes_by_root_mean_square() {
 fn rope_at_position_zero_is_identity() {
     let b = CpuRefBackend::new();
     let mut q = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0]);
-    b.rope_neox(&mut q, 1, 4, 4, 0, 10000.0).unwrap();
+    let p = RopeParams {
+        heads: 1,
+        head_dim: 4,
+        rope_dim: 4,
+        pos: 0,
+        base: 10000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+    b.rope_neox(&mut q, p).unwrap();
+    assert_eq!(read_f32(&b, &q), vec![1.0, 2.0, 3.0, 4.0]);
+    let mut q = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0]);
+    b.rope_norm(&mut q, p).unwrap();
     assert_eq!(read_f32(&b, &q), vec![1.0, 2.0, 3.0, 4.0]);
 }
 

@@ -145,33 +145,98 @@ fn qwen3_fixture_with_vocab(
     with_tokenizer: bool,
     fill: &mut dyn FnMut(u64) -> Vec<u8>,
 ) -> Vec<u8> {
+    dense_fixture(vocab, with_tokenizer, "qwen3", &[], fill)
+}
+
+/// The same dense model under another architecture name, with the extra
+/// metadata keys it is given.
+///
+/// The architecture decides the rotary convention, so a build that runs both
+/// conventions has to be checked against a model of an architecture that uses
+/// each of them.
+pub fn dense_fixture_seeded(arch: &str, extra: &[(&str, Value)], seed: u32) -> Vec<u8> {
+    let mut state = (seed as u64) | 1;
+    let mut fill = move |count: u64| {
+        let mut out = Vec::with_capacity((count * 4) as usize);
+        for _ in 0..count {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+            out.extend_from_slice(&((unit - 0.5) * 0.1).to_le_bytes());
+        }
+        out
+    };
+    dense_fixture(32, false, arch, extra, &mut fill)
+}
+
+/// The dense fixture itself: `arch` names the architecture, `extra` are the
+/// metadata keys it carries on top of the ones every model needs.
+fn dense_fixture(
+    vocab: u64,
+    with_tokenizer: bool,
+    arch: &str,
+    extra: &[(&str, Value)],
+    fill: &mut dyn FnMut(u64) -> Vec<u8>,
+) -> Vec<u8> {
     let hidden = 64u64;
     let ffn = 128u64;
     let q_dim = 64u64;
     let kv_dim = 32u64;
     let head_dim = 16u64;
 
-    let mut kv = vec![
-        ("general.architecture", Value::String("qwen3".into())),
+    let kv = vec![
+        ("general.architecture", Value::String(arch.to_owned())),
         ("general.alignment", Value::U32(32)),
-        ("qwen3.block_count", Value::U32(2)),
-        ("qwen3.embedding_length", Value::U32(hidden as u32)),
-        ("qwen3.feed_forward_length", Value::U32(ffn as u32)),
-        ("qwen3.attention.head_count", Value::U32(4)),
-        ("qwen3.attention.head_count_kv", Value::U32(2)),
-        ("qwen3.attention.key_length", Value::U32(head_dim as u32)),
-        ("qwen3.attention.value_length", Value::U32(head_dim as u32)),
-        ("qwen3.rope.dimension_count", Value::U32(head_dim as u32)),
-        ("qwen3.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
     ];
+    // The keys of an architecture live under its own namespace, so the fixture
+    // is written for the architecture it is asked for.
+    let namespaced: Vec<(String, Value)> = vec![
+        ("block_count".to_owned(), Value::U32(2)),
+        ("embedding_length".to_owned(), Value::U32(hidden as u32)),
+        ("feed_forward_length".to_owned(), Value::U32(ffn as u32)),
+        ("attention.head_count".to_owned(), Value::U32(4)),
+        ("attention.head_count_kv".to_owned(), Value::U32(2)),
+        ("attention.key_length".to_owned(), Value::U32(head_dim as u32)),
+        (
+            "attention.value_length".to_owned(),
+            Value::U32(head_dim as u32),
+        ),
+        ("rope.dimension_count".to_owned(), Value::U32(head_dim as u32)),
+        (
+            "attention.layer_norm_rms_epsilon".to_owned(),
+            Value::F32(1e-6),
+        ),
+    ];
+    let mut keys: Vec<(String, Value)> = kv
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    keys.extend(
+        namespaced
+            .into_iter()
+            .map(|(suffix, value)| (format!("{arch}.{suffix}"), value)),
+    );
     if with_tokenizer {
-        kv.push(("tokenizer.ggml.model", Value::String("gpt2".into())));
-        kv.push(("tokenizer.ggml.tokens", Value::Array(byte_vocabulary())));
-        kv.push((
-            "tokenizer.ggml.token_type",
+        keys.push((
+            "tokenizer.ggml.model".to_owned(),
+            Value::String("gpt2".into()),
+        ));
+        keys.push((
+            "tokenizer.ggml.tokens".to_owned(),
+            Value::Array(byte_vocabulary()),
+        ));
+        keys.push((
+            "tokenizer.ggml.token_type".to_owned(),
             Value::Array(vec![Value::I32(1); BYTE_VOCABULARY]),
         ));
-        kv.push(("tokenizer.ggml.merges", Value::Array(Vec::new())));
+        keys.push((
+            "tokenizer.ggml.merges".to_owned(),
+            Value::Array(Vec::new()),
+        ));
+    }
+    for (key, value) in extra {
+        keys.push(((*key).to_owned(), value.clone()));
     }
 
     let mut specs: Vec<TensorSpec> = Vec::new();
@@ -198,7 +263,7 @@ fn qwen3_fixture_with_vocab(
     push("output_norm.weight".into(), vec![hidden]);
     push("output.weight".into(), vec![hidden, vocab]);
 
-    let kv_ref: Vec<(&str, Value)> = kv.into_iter().collect();
+    let kv_ref: Vec<(&str, Value)> = keys.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     gguf_bytes_with_data(&kv_ref, &specs, 32)
 }
 

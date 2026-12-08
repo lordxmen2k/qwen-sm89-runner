@@ -197,15 +197,22 @@ extern "C" __global__ void rmsnorm_heads(
 
 // --------------------------------------------------------------------- rope
 
-// NeoX half-split RoPE. One thread per (head, i) pair with i < rope_dim / 2.
-// The base is a parameter: a real Qwen3 model uses 1e6, not 10000.
-extern "C" __global__ void rope_neox(
+// The two rotary conventions of ggml. Normal RoPE rotates the pairs
+// (2i, 2i+1) of a head; NeoX rotates the pairs (i, i + n_rot/2). Both take
+// the frequency scale, which multiplies the angle of every pair, and the
+// magnitude scale, which multiplies the sine and cosine of every pair: those
+// are the two arguments ggml passes through rope_yarn when no yarn extension
+// is asked for. The base is a parameter: a real Qwen3 model uses 1e6, not
+// 10000.
+extern "C" __global__ void rope_norm(
     float* __restrict__ x,
     unsigned int heads,
     unsigned int head_dim,
     unsigned int rope_dim,
     unsigned int pos,
-    float base)
+    float base,
+    float freq_scale,
+    float mscale)
 {
     const unsigned int half = rope_dim / 2;
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -216,9 +223,40 @@ extern "C" __global__ void rope_neox(
     const unsigned int i = idx % half;
 
     const float freq = 1.0f / powf(base, 2.0f * (float)i / (float)rope_dim);
-    const float angle = (float)pos * freq;
-    const float s = sinf(angle);
-    const float c = cosf(angle);
+    const float angle = (float)pos * freq * freq_scale;
+    const float s = sinf(angle) * mscale;
+    const float c = cosf(angle) * mscale;
+
+    float* xh = x + (size_t)h * head_dim;
+    const float a = xh[2 * i];
+    const float b = xh[2 * i + 1];
+    xh[2 * i] = a * c - b * s;
+    xh[2 * i + 1] = a * s + b * c;
+}
+
+// NeoX half-split RoPE. One thread per (head, i) pair with i < rope_dim / 2.
+extern "C" __global__ void rope_neox(
+    float* __restrict__ x,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rope_dim,
+    unsigned int pos,
+    float base,
+    float freq_scale,
+    float mscale)
+{
+    const unsigned int half = rope_dim / 2;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) {
+        return;
+    }
+    const unsigned int h = idx / half;
+    const unsigned int i = idx % half;
+
+    const float freq = 1.0f / powf(base, 2.0f * (float)i / (float)rope_dim);
+    const float angle = (float)pos * freq * freq_scale;
+    const float s = sinf(angle) * mscale;
+    const float c = cosf(angle) * mscale;
 
     float* xh = x + (size_t)h * head_dim;
     const float a = xh[i];

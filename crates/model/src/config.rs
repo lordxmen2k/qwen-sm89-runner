@@ -2,6 +2,9 @@ use gguf::{GgufError, GgufModel, Metadata, Value};
 
 use crate::detect::{detect_model, Detection};
 use crate::error::ModelError;
+use crate::rotary::{
+    read_scaling, read_sections, rotary_for, sections_use_mrope, Rotary, RotaryConvention, Scaling,
+};
 
 #[derive(Debug, Clone)]
 pub struct ArchConfig {
@@ -17,6 +20,16 @@ pub struct ArchConfig {
     /// RoPE frequency base. Qwen3 GGUFs set qwen3.rope.freq_base to 1e6;
     /// the 1e4 default only applies to models that omit the key.
     pub rope_theta: f32,
+    /// Which pairs of a head the architecture rotates: the normal convention
+    /// pairs consecutive elements, the NeoX one pairs elements half the rotary
+    /// width apart. The architecture decides it, not the tensors.
+    pub rotary: RotaryConvention,
+    /// The factor every rotary angle is multiplied by; 1.0 when the model asks
+    /// for no scaling.
+    pub rope_freq_scale: f32,
+    /// The factor the sine and cosine of every pair are multiplied by; 1.0
+    /// when the model asks for none.
+    pub rope_mscale: f32,
     pub rms_norm_eps: f32,
     pub vocab_size: usize,
     pub has_qk_norm: bool,
@@ -97,6 +110,41 @@ impl ArchConfig {
         let rms_norm_eps = md.f32(&p("attention.layer_norm_rms_epsilon"))?;
         let rope_theta = md.f32_or(&p("rope.freq_base"), 10_000.0);
 
+        // The rotary convention is the architecture's, and the scaling is the
+        // model's.  The detection has already refused what this build cannot
+        // do; this reads the values the engine will use, and refuses again
+        // rather than guess, so a caller cannot reach an engine that rotates a
+        // model the wrong way.
+        let uses_mrope = match read_sections(md, &arch) {
+            Ok(None) => false,
+            Ok(Some(sections)) => sections_use_mrope(&sections),
+            Err(why) => return Err(ModelError::Unsupported(why)),
+        };
+        let rotary = match rotary_for(&arch, uses_mrope) {
+            Rotary::Fixed(convention) if convention.implemented() => convention,
+            Rotary::Fixed(convention) => {
+                return Err(ModelError::Unsupported(format!(
+                    "the architecture {arch} rotates its queries and keys with {}, which this \
+                     build does not implement",
+                    convention.label()
+                )))
+            }
+            Rotary::UnknownArchitecture => {
+                return Err(ModelError::Unsupported(format!(
+                    "the rotary convention of the architecture {arch} is not one this build knows"
+                )))
+            }
+            Rotary::Undecidable { why } => {
+                return Err(ModelError::Unsupported(format!(
+                    "the rotary convention of the architecture {arch} cannot be settled: {why}"
+                )))
+            }
+        };
+        let (rope_freq_scale, rope_mscale) = match read_scaling(md, &arch) {
+            Scaling::Plain(scaling) => (scaling.freq_scale, scaling.mscale),
+            Scaling::Unsupported(reason) => return Err(ModelError::Unsupported(reason)),
+        };
+
         let vocab_size = model
             .tensor("token_embd.weight")?
             .map(|t| t.info.dims[1] as usize)
@@ -131,6 +179,9 @@ impl ArchConfig {
             value_length,
             rope_dimension_count,
             rope_theta,
+            rotary,
+            rope_freq_scale,
+            rope_mscale,
             rms_norm_eps,
             vocab_size,
             has_qk_norm,

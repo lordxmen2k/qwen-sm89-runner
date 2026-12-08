@@ -173,6 +173,17 @@ each and one tensor that carries it), which blocks are missing an attention
 tensor, and what this build runs. A quantisation this build does not decode is
 named — `IQ3_S`, `IQ1_M` — and never reported as a bare id.
 
+The one thing the tensors cannot say is how the queries and keys are rotated,
+because llama.cpp decides that from the name of the architecture. This build
+holds that table: it runs the **normal** convention (consecutive pairs, as
+`llama`, `deepseek` and `granite` use) and the **NeoX** convention (pairs half
+the rotary width apart, as `qwen3`, `gptneox` and `gemma` use), and it scales
+the rotation linearly and by the attention factor when a model asks for it. A
+model whose architecture needs a convention this build does not implement —
+the multi-modal `IMROPE` and `MROPE`, or none at all — is refused by name, and
+so is a model that asks for YaRN or LongRoPE scaling, and an architecture this
+build has never heard of. Guessing would give wrong tokens and no error.
+
 Every one of those decoders is checked against golden vectors produced by
 ggml's own NumPy implementation (`gguf-py/gguf/quants.py`), which shares no code
 with this repository, and every device kernel is checked bit for bit against the
@@ -347,7 +358,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-561 passed, 0 failed, 40 ignored at the last code change. The ignored tests need
+602 passed, 0 failed, 44 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 
@@ -366,10 +377,10 @@ cargo test -p model --test detect -- --ignored
   hybrid mixture-of-experts, which is detected and refused with the list of
   components this build does not run — the gated delta net, the
   hyper-connections, the sparse-attention indexer, the per-layer embedding and
-  the next-token head — each with the number of blocks that carry it. A
-  mixture-of-experts model whose blocks are attention plus experts runs; that
-  path is checked against a reference written from the arithmetic, on the CPU
-  and on the card.
+  the next-token head — each with the number of blocks that carry it, and with
+  the `IMROPE` rotary convention it also needs. A mixture-of-experts model whose
+  blocks are attention plus experts runs; that path is checked against a
+  reference written from the arithmetic, on the CPU and on the card.
 - **A process that is killed leaves `endpoint.txt` behind**, naming a port
   nothing serves. A clean exit removes it; a hard kill cannot.
 - **The conversation panels do not paint the numbers of a reply.** They are the

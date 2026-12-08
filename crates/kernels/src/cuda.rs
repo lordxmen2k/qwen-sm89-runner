@@ -9,7 +9,7 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
 
-use crate::{gemv_at_layout, Backend, KernelError, KvDType};
+use crate::{gemv_at_layout, Backend, KernelError, KvDType, RopeParams};
 
 /// Every kernel this backend can launch. The list grows as kernels are added;
 /// a name that is missing from the loaded PTX is a startup error, not a
@@ -48,6 +48,7 @@ const KERNEL_NAMES: &[&str] = &[
     "gather_iq4_xs",
     "rmsnorm",
     "rmsnorm_heads",
+    "rope_norm",
     "rope_neox",
     "attention_decode_f16",
     "softmax_inplace",
@@ -382,6 +383,42 @@ impl CudaBackend {
         unsafe { builder.launch(cfg) }
             .map(|_| ())
             .map_err(|e| KernelError::Backend(format!("launch add len={len}: {e}")))
+    }
+
+    /// Launch one of the two rotary kernels.
+    ///
+    /// The kernels pair the elements of a head the way the convention says and
+    /// touch nothing else, so one launch path serves both: the only difference
+    /// is the name of the kernel.
+    fn rope_launch(&self, x: &mut CudaBuf, p: RopeParams, kernel: &str) -> Result<(), KernelError> {
+        if !p.check()? {
+            return Ok(());
+        }
+        need(x, "rope x", p.bytes()?)?;
+
+        let f = self.func(kernel)?;
+        let threads = p.pairs()?;
+        let cfg = LaunchConfig::for_num_elems(as_u32(threads, "rope thread count")?);
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
+        let heads_u32 = as_u32(p.heads, "head count")?;
+        let head_dim_u32 = as_u32(p.head_dim, "head dimension")?;
+        let rope_dim_u32 = as_u32(p.rope_dim, "rope dimension")?;
+        let pos_u32 = as_u32(p.pos, "position")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rope_dim_u32);
+        builder.arg(&pos_u32);
+        builder.arg(&p.base);
+        builder.arg(&p.freq_scale);
+        builder.arg(&p.mscale);
+        // SAFETY: the kernel touches only the first rope_dim elements of each
+        // of the heads heads, all inside x.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch {kernel} pos={}: {e}", p.pos)))
     }
 }
 
@@ -744,49 +781,12 @@ impl Backend for CudaBackend {
             .map_err(|e| KernelError::Backend(format!("launch rmsnorm_heads heads={heads}: {e}")))
     }
 
-    fn rope_neox(
-        &self,
-        x: &mut CudaBuf,
-        heads: usize,
-        head_dim: usize,
-        rope_dim: usize,
-        pos: usize,
-        base: f32,
-    ) -> Result<(), KernelError> {
-        let half = rope_dim / 2;
-        if heads == 0 || half == 0 {
-            return Ok(());
-        }
-        // The kernel pairs element i with element i + rope_dim / 2 inside one
-        // head, so a rope dimension wider than the head has nowhere to go.
-        if rope_dim > head_dim {
-            return Err(KernelError::Backend(format!(
-                "rope_neox: the rope dimension {rope_dim} does not fit in a head of {head_dim}"
-            )));
-        }
-        need(x, "rope x", byte_count(&[heads, head_dim, 4], "rope x")?)?;
+    fn rope_norm(&self, x: &mut CudaBuf, p: RopeParams) -> Result<(), KernelError> {
+        self.rope_launch(x, p, "rope_norm")
+    }
 
-        let f = self.func("rope_neox")?;
-        let threads = byte_count(&[heads, half], "rope thread count")?;
-        let cfg = LaunchConfig::for_num_elems(as_u32(threads, "rope thread count")?);
-        // The builder keeps a pointer to each argument, so the scalars must
-        // live until the launch.
-        let heads_u32 = as_u32(heads, "head count")?;
-        let head_dim_u32 = as_u32(head_dim, "head dimension")?;
-        let rope_dim_u32 = as_u32(rope_dim, "rope dimension")?;
-        let pos_u32 = as_u32(pos, "position")?;
-        let mut builder = self.stream.launch_builder(f);
-        builder.arg(&mut x.data);
-        builder.arg(&heads_u32);
-        builder.arg(&head_dim_u32);
-        builder.arg(&rope_dim_u32);
-        builder.arg(&pos_u32);
-        builder.arg(&base);
-        // SAFETY: the kernel touches only the first rope_dim elements of each
-        // of the heads heads, all inside x.
-        unsafe { builder.launch(cfg) }
-            .map(|_| ())
-            .map_err(|e| KernelError::Backend(format!("launch rope_neox pos={pos}: {e}")))
+    fn rope_neox(&self, x: &mut CudaBuf, p: RopeParams) -> Result<(), KernelError> {
+        self.rope_launch(x, p, "rope_neox")
     }
 
     fn attention_decode(

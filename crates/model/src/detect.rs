@@ -28,6 +28,10 @@ use std::path::Path;
 use gguf::{GgufFile, GgufModel, Metadata, TensorInfo, Value};
 use quant::GgmlType;
 
+use crate::rotary::{
+    read_scaling, read_sections, rotary_for, sections_use_mrope, Rotary, RotaryConvention, Scaling,
+};
+
 /// The kind of model the detector found.
 ///
 /// The counts are `Option` because a model may say what it is without saying
@@ -446,6 +450,11 @@ const SUPPORTED_ROLES: &[SupportedRole] = &[
 /// clause names it.
 const RUNS_CLAUSE: &str =
     "models whose blocks are attention plus a dense or a mixture-of-experts feed-forward";
+
+/// What this build does to the queries and keys of such a model, as one clause.
+const ROTARY_CLAUSE: &str =
+    "it rotates their queries and keys with the normal or the NeoX convention, and scales the \
+     rotation linearly at most";
 
 /// Metadata key families that mean "this layer is not an attention layer".
 ///
@@ -1202,7 +1211,9 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>) -> Detection {
 struct RoleGate {
     /// The components of the model this build does not run, sorted by role.
     components: Vec<UnsupportedComponent>,
-    /// The structural problems of the model, in the order they were found.
+    /// The problems of the model, in the order they were found: what its
+    /// blocks are short of, and what this build cannot do with its rotary
+    /// embedding.
     problems: Vec<String>,
 }
 
@@ -1336,10 +1347,61 @@ fn role_gate(
         })
         .collect();
 
+    problems.extend(rotary_problems(md, architecture));
+
     RoleGate {
         components,
         problems,
     }
+}
+
+/// The problems this build has with the rotary embedding of a model.
+///
+/// Which pairs of a head are rotated, and how, is decided by the architecture
+/// and not by the tensors, so a model whose blocks are all implemented can
+/// still be one this build cannot run: rotating it the wrong way would give
+/// wrong tokens and no error.  The same is true of the scaling a model asks
+/// for.  Everything this build cannot do is said here, by name.
+fn rotary_problems(md: &Metadata, architecture: Option<&str>) -> Vec<String> {
+    let mut problems: Vec<String> = Vec::new();
+    let Some(arch) = architecture else {
+        return problems;
+    };
+
+    let uses_mrope = match read_sections(md, arch) {
+        Ok(None) => false,
+        Ok(Some(sections)) => sections_use_mrope(&sections),
+        Err(why) => {
+            problems.push(why);
+            false
+        }
+    };
+
+    match rotary_for(arch, uses_mrope) {
+        Rotary::Fixed(convention) if convention.implemented() => {}
+        Rotary::Fixed(RotaryConvention::None) => problems.push(format!(
+            "the architecture {arch} applies no rotary embedding, and this build rotates the \
+             queries and keys of every attention block"
+        )),
+        Rotary::Fixed(convention) => problems.push(format!(
+            "the architecture {arch} rotates its queries and keys with {}, which this build does \
+             not implement",
+            convention.label()
+        )),
+        Rotary::UnknownArchitecture => problems.push(format!(
+            "the rotary convention of the architecture {arch} is not one this build knows, so \
+             this build cannot rotate its queries and keys the way the model does"
+        )),
+        Rotary::Undecidable { why } => problems.push(format!(
+            "the rotary convention of the architecture {arch} cannot be settled: {why}"
+        )),
+    }
+
+    if let Scaling::Unsupported(reason) = read_scaling(md, arch) {
+        problems.push(reason);
+    }
+
+    problems
 }
 
 /// Whether a block carries every role its group requires.
@@ -1498,6 +1560,7 @@ fn support_for(
     }
     clauses.extend(gate.problems.iter().cloned());
     clauses.push(format!("it runs {RUNS_CLAUSE}"));
+    clauses.push(ROTARY_CLAUSE.to_owned());
 
     Support::Unsupported {
         reason: clauses.join("; "),
@@ -1589,5 +1652,29 @@ mod tests {
         let count = roles.len();
         roles.dedup();
         assert_eq!(roles.len(), count, "a role is in the table twice");
+    }
+
+    /// The clause that says what this build does to the queries and keys of a
+    /// model names every convention this build implements, and none that it
+    /// does not: a convention this build gains makes this test fail until the
+    /// clause names it.
+    #[test]
+    fn the_rotary_clause_names_every_convention_this_build_implements() {
+        for convention in [
+            RotaryConvention::Norm,
+            RotaryConvention::NeoX,
+            RotaryConvention::ImRope,
+            RotaryConvention::MRope,
+            RotaryConvention::None,
+        ] {
+            let named = ROTARY_CLAUSE.contains(convention.label());
+            assert_eq!(
+                named,
+                convention.implemented(),
+                "the clause names {} ({named}) but the build implements it ({})",
+                convention.label(),
+                convention.implemented()
+            );
+        }
     }
 }

@@ -116,8 +116,13 @@ fn rope_neox(x: &mut [f32], heads: usize, head_dim: usize, rope_dim: usize, pos:
     }
 }
 
-/// The whole forward pass, in plain loops.
-fn reference(path: &Path, token: u32, pos: usize, cache: &mut Vec<(Vec<f32>, Vec<f32>)>) -> Vec<f32> {
+/// The whole forward pass, in plain loops, with one KV cache per layer.
+fn reference(
+    path: &Path,
+    token: u32,
+    pos: usize,
+    cache: &mut Vec<Vec<(Vec<f32>, Vec<f32>)>>,
+) -> Vec<f32> {
     let weights = Weights {
         model: GgufModel::open(path).unwrap(),
     };
@@ -149,7 +154,11 @@ fn reference(path: &Path, token: u32, pos: usize, cache: &mut Vec<(Vec<f32>, Vec
     let emb = weights.tensor("token_embd.weight");
     let mut x: Vec<f32> = emb[token as usize * hidden..(token as usize + 1) * hidden].to_vec();
 
-    for i in 0..blocks {
+    while cache.len() < blocks {
+        cache.push(Vec::new());
+    }
+
+    for (i, layer_cache) in cache.iter_mut().enumerate().take(blocks) {
         let xb = rmsnorm(&x, &weights.tensor(&format!("blk.{i}.attn_norm.weight")), eps);
 
         let mut q = matvec(&weights.tensor(&format!("blk.{i}.attn_q.weight")), q_dim, hidden, &xb);
@@ -185,17 +194,19 @@ fn reference(path: &Path, token: u32, pos: usize, cache: &mut Vec<(Vec<f32>, Vec
         // The engine keeps the cache in f16, so the reference does too.
         let k: Vec<f32> = k.iter().map(|v| f16::from_f32(*v).to_f32()).collect();
         let v: Vec<f32> = v.iter().map(|v| f16::from_f32(*v).to_f32()).collect();
-        while cache.len() <= pos {
-            cache.push((Vec::new(), Vec::new()));
+        // One cache per layer: a layer reads its own keys and values, never
+        // another layer's.
+        while layer_cache.len() <= pos {
+            layer_cache.push((Vec::new(), Vec::new()));
         }
-        cache[pos] = (k, v);
+        layer_cache[pos] = (k, v);
 
         let group = q_heads / kv_heads;
         let mut attn = vec![0.0f32; q_dim];
         for h in 0..q_heads {
             let kv_h = h / group;
             let mut scores = Vec::with_capacity(pos + 1);
-            for (keys, _) in cache.iter().take(pos + 1) {
+            for (keys, _) in layer_cache.iter().take(pos + 1) {
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
                     dot += q[h * head_dim + d] * keys[kv_h * head_dim + d];
@@ -208,7 +219,7 @@ fn reference(path: &Path, token: u32, pos: usize, cache: &mut Vec<(Vec<f32>, Vec
             for d in 0..head_dim {
                 let mut acc = 0.0f32;
                 for t in 0..=pos {
-                    let (_, ref values) = cache[t];
+                    let (_, ref values) = layer_cache[t];
                     acc += exps[t] / sum * values[kv_h * head_dim + d];
                 }
                 attn[h * head_dim + d] = acc;

@@ -7,7 +7,7 @@
 use std::fs;
 
 use gguf::GgufModel;
-use model::{validate, ArchConfig, ModelError};
+use model::{validate, ArchConfig, ModelError, RotaryConvention};
 use tempfile::tempdir;
 use testutil::{moe_fixture_seeded, moe_fixture_seeded_without_shared_expert, qwen3_fixture};
 
@@ -33,6 +33,9 @@ fn dense_config() -> ArchConfig {
         value_length: 16,
         rope_dimension_count: 16,
         rope_theta: 10_000.0,
+        rotary: RotaryConvention::NeoX,
+        rope_freq_scale: 1.0,
+        rope_mscale: 1.0,
         rms_norm_eps: 1e-6,
         vocab_size: 32,
         has_qk_norm: true,
@@ -59,6 +62,9 @@ fn moe_config(shared: bool) -> ArchConfig {
         value_length: 16,
         rope_dimension_count: 16,
         rope_theta: 10_000.0,
+        rotary: RotaryConvention::NeoX,
+        rope_freq_scale: 1.0,
+        rope_mscale: 1.0,
         rms_norm_eps: 1e-6,
         vocab_size: 32,
         has_qk_norm: true,

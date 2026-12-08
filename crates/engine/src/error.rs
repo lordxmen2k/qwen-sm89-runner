@@ -14,6 +14,8 @@ pub enum EngineError {
     UnsupportedQuant { name: String, ty: u32 },
     #[error("unsupported shape: {0}")]
     UnsupportedShape(String),
+    #[error("unsupported model: {0}")]
+    Unsupported(String),
     #[error("position {pos} exceeds context {ctx}")]
     ContextExceeded { pos: usize, ctx: usize },
     #[error(

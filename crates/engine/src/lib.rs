@@ -9,8 +9,8 @@ pub use sample::{sample_greedy, sample_top_k_top_p, Rng};
 use std::collections::HashMap;
 
 use gguf::GgufModel;
-use kernels::{Backend, KvDType};
-use model::{ArchConfig, LayerMap, MoeTensors};
+use kernels::{Backend, KvDType, RopeParams};
+use model::{ArchConfig, LayerMap, MoeTensors, RotaryConvention};
 use quant::GgmlType;
 
 use crate::residency::Residency;
@@ -467,22 +467,33 @@ impl<B: Backend> Engine<B> {
                 )?;
             }
 
-            self.backend.rope_neox(
-                &mut self.scratch.q,
-                cfg.head_count,
-                cfg.key_length,
-                cfg.rope_dimension_count,
-                pos,
-                cfg.rope_theta,
-            )?;
-            self.backend.rope_neox(
-                &mut self.scratch.k,
-                cfg.head_count_kv,
-                cfg.key_length,
-                cfg.rope_dimension_count,
-                pos,
-                cfg.rope_theta,
-            )?;
+            // The architecture decides which pairs of a head are rotated, so
+            // the engine asks for the convention the configuration carries
+            // rather than assuming one.
+            for (buf, heads) in [
+                (&mut self.scratch.q, cfg.head_count),
+                (&mut self.scratch.k, cfg.head_count_kv),
+            ] {
+                let params = RopeParams {
+                    heads,
+                    head_dim: cfg.key_length,
+                    rope_dim: cfg.rope_dimension_count,
+                    pos,
+                    base: cfg.rope_theta,
+                    freq_scale: cfg.rope_freq_scale,
+                    mscale: cfg.rope_mscale,
+                };
+                match cfg.rotary {
+                    RotaryConvention::Norm => self.backend.rope_norm(buf, params)?,
+                    RotaryConvention::NeoX => self.backend.rope_neox(buf, params)?,
+                    other => {
+                        return Err(EngineError::Unsupported(format!(
+                            "this build does not implement the {} rotary convention",
+                            other.label()
+                        )))
+                    }
+                }
+            }
 
             self.backend.kv_write(
                 &mut self.k_cache[i],

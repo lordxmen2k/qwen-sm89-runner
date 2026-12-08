@@ -1,4 +1,4 @@
-use kernels::{Backend, CpuBuf, CpuRefBackend, CudaBackend, KernelError, KvDType};
+use kernels::{Backend, CpuBuf, CpuRefBackend, CudaBackend, KernelError, KvDType, RopeParams};
 use quant::GgmlType;
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -116,13 +116,22 @@ fn rope_matches_the_cpu_reference_at_a_nonzero_position() {
     let c = CpuRefBackend::new();
     let (heads, head_dim, rope_dim) = (4usize, 128usize, 128usize);
     let x = random_f32(heads * head_dim, 81);
+    let p = RopeParams {
+        heads,
+        head_dim,
+        rope_dim,
+        pos: 37,
+        base: 10000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
 
     let mut want_buf = cpu_f32(&c, &x);
-    c.rope_neox(&mut want_buf, heads, head_dim, rope_dim, 37, 10000.0).unwrap();
+    c.rope_neox(&mut want_buf, p).unwrap();
     let want = cpu_read(&c, &want_buf);
 
     let mut dev_x = g.upload_bytes(&f32_bytes(&x)).unwrap();
-    g.rope_neox(&mut dev_x, heads, head_dim, rope_dim, 37, 10000.0).unwrap();
+    g.rope_neox(&mut dev_x, p).unwrap();
     assert_close("rope_neox", &cuda_read(&g, &dev_x), &want);
 }
 
@@ -138,12 +147,21 @@ fn rope_honours_the_base_it_is_given() {
     let x = random_f32(heads * head_dim, 82);
 
     for base in [10000.0f32, 1_000_000.0f32] {
+        let p = RopeParams {
+            heads,
+            head_dim,
+            rope_dim,
+            pos: 5,
+            base,
+            freq_scale: 1.0,
+            mscale: 1.0,
+        };
         let mut want_buf = cpu_f32(&c, &x);
-        c.rope_neox(&mut want_buf, heads, head_dim, rope_dim, 5, base).unwrap();
+        c.rope_neox(&mut want_buf, p).unwrap();
         let want = cpu_read(&c, &want_buf);
 
         let mut dev_x = g.upload_bytes(&f32_bytes(&x)).unwrap();
-        g.rope_neox(&mut dev_x, heads, head_dim, rope_dim, 5, base).unwrap();
+        g.rope_neox(&mut dev_x, p).unwrap();
         assert_close(&format!("rope base {base}"), &cuda_read(&g, &dev_x), &want);
     }
 }
@@ -558,9 +576,23 @@ fn ops_refuse_buffers_that_are_too_small() {
         other => panic!("expected BadSize for a short rmsnorm_heads x, got {other:?}"),
     }
 
-    // rope_neox
+    // rope_neox and rope_norm
+    let short_rope = RopeParams {
+        heads: 4,
+        head_dim: 16,
+        rope_dim: 16,
+        pos: 3,
+        base: 10000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
     let mut rope_x = g.upload_bytes(&f32_bytes(&random_f32(4 * 16 - 1, 504))).unwrap();
-    match g.rope_neox(&mut rope_x, 4, 16, 16, 3, 10000.0) {
+    match g.rope_neox(&mut rope_x, short_rope) {
+        Err(KernelError::BadSize { .. }) => {}
+        other => panic!("expected BadSize for a short rope x, got {other:?}"),
+    }
+    let mut rope_x = g.upload_bytes(&f32_bytes(&random_f32(4 * 16 - 1, 506))).unwrap();
+    match g.rope_norm(&mut rope_x, short_rope) {
         Err(KernelError::BadSize { .. }) => {}
         other => panic!("expected BadSize for a short rope x, got {other:?}"),
     }

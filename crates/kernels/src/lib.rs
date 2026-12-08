@@ -24,6 +24,86 @@ pub enum KvDType {
     F32,
 }
 
+/// Everything a rotary embedding needs besides the buffer it rewrites.
+///
+/// The two conventions of ggml are told apart by the method that is called,
+/// not by a field here: the normal one rotates the pairs `(2i, 2i+1)` of a
+/// head and the NeoX one the pairs `(i, i + rope_dim/2)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeParams {
+    /// How many heads the buffer holds.
+    pub heads: usize,
+    /// The width of one head.
+    pub head_dim: usize,
+    /// How many elements of a head are rotated. Must be even and no wider than
+    /// a head; the rest of a head is left alone.
+    pub rope_dim: usize,
+    /// The position of the token.
+    pub pos: usize,
+    /// The frequency base: pair `i` is rotated by `pos * base^(-2i/rope_dim)`.
+    pub base: f32,
+    /// Linear scaling: every angle is multiplied by it. One means no scaling.
+    pub freq_scale: f32,
+    /// Magnitude scaling: the sine and cosine of every pair are multiplied by
+    /// it. One means no scaling.
+    pub mscale: f32,
+}
+
+impl RopeParams {
+    /// The checks every rotary call has to pass, shared by both backends and
+    /// both conventions so that the device refuses exactly what the CPU
+    /// reference refuses.
+    ///
+    /// `Ok(false)` means there is nothing to rotate -- no heads, or a rotary
+    /// width of zero -- which is not an error.
+    pub(crate) fn check(&self) -> Result<bool, KernelError> {
+        if !self.rope_dim.is_multiple_of(2) {
+            return Err(KernelError::Backend(format!(
+                "rope: the rotary width {} is odd, and a pair needs two elements",
+                self.rope_dim
+            )));
+        }
+        if self.rope_dim > self.head_dim {
+            return Err(KernelError::Backend(format!(
+                "rope: the rotary width {} does not fit in a head of {}",
+                self.rope_dim, self.head_dim
+            )));
+        }
+        if !self.base.is_finite() || self.base <= 0.0 {
+            return Err(KernelError::Backend(format!(
+                "rope: the frequency base {} is not a positive number",
+                self.base
+            )));
+        }
+        if !self.freq_scale.is_finite() || !self.mscale.is_finite() {
+            return Err(KernelError::Backend(format!(
+                "rope: the frequency scale {} or the magnitude scale {} is not a number",
+                self.freq_scale, self.mscale
+            )));
+        }
+        Ok(self.heads > 0 && self.rope_dim > 0)
+    }
+
+    /// The bytes the buffer has to hold: every head, rotated or not.
+    pub(crate) fn bytes(&self) -> Result<usize, KernelError> {
+        self.heads
+            .checked_mul(self.head_dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                KernelError::Backend("rope: the head count and head width do not fit in a usize".into())
+            })
+    }
+
+    /// How many pairs are rotated, which is how many threads the kernel needs.
+    pub(crate) fn pairs(&self) -> Result<usize, KernelError> {
+        self.heads
+            .checked_mul(self.rope_dim / 2)
+            .ok_or_else(|| {
+                KernelError::Backend("rope: the pair count does not fit in a usize".into())
+            })
+    }
+}
+
 /// Largest absolute difference allowed between a CPU-reference logit and a
 /// CUDA logit during verify. f32 accumulation over 4096 terms plus FMA
 /// contraction moves logits by a few thousandths; 0.1 leaves room for that
@@ -128,15 +208,15 @@ pub trait Backend {
         eps: f32,
     ) -> Result<(), KernelError>;
 
-    fn rope_neox(
-        &self,
-        x: &mut Self::Buf,
-        heads: usize,
-        head_dim: usize,
-        rope_dim: usize,
-        pos: usize,
-        base: f32,
-    ) -> Result<(), KernelError>;
+    /// Rotate the pairs `(2i, 2i+1)` of every head in place: the normal
+    /// convention, which llama.cpp uses for `llama`, `deepseek`, `granite` and
+    /// the other architectures of its table.
+    fn rope_norm(&self, x: &mut Self::Buf, p: RopeParams) -> Result<(), KernelError>;
+
+    /// Rotate the pairs `(i, i + rope_dim/2)` of every head in place: the NeoX
+    /// convention, which llama.cpp uses for `qwen3`, `gptneox`, `gemma` and
+    /// the other architectures of its table.
+    fn rope_neox(&self, x: &mut Self::Buf, p: RopeParams) -> Result<(), KernelError>;
 
     fn attention_decode(
         &self,

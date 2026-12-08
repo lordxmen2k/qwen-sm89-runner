@@ -2,7 +2,7 @@ use half::f16;
 
 use quant::{dequantize, GgmlType};
 
-use crate::{gemv_at_layout, Backend, KernelError, KvDType};
+use crate::{gemv_at_layout, Backend, KernelError, KvDType, RopeParams};
 
 /// A plain byte buffer. Every backend buffer is byte-addressed: f32 arrays are
 /// len * 4 bytes in little-endian order, quantized weights are raw block bytes,
@@ -69,6 +69,36 @@ pub struct CpuRefBackend;
 impl CpuRefBackend {
     pub fn new() -> Self {
         CpuRefBackend
+    }
+
+    /// Rotate the pairs of every head in place.
+    ///
+    /// The normal convention pairs element `2i` with `2i+1`; the NeoX
+    /// convention pairs element `i` with `i + rope_dim/2`.
+    fn rope_pairs(&self, x: &mut CpuBuf, p: RopeParams, normal: bool) -> Result<(), KernelError> {
+        if !p.check()? {
+            return Ok(());
+        }
+        x.need("rope x", p.bytes()?)?;
+        let half = p.rope_dim / 2;
+        for h in 0..p.heads {
+            let off = h * p.head_dim;
+            for i in 0..half {
+                let freq = 1.0 / p.base.powf((2 * i) as f32 / p.rope_dim as f32);
+                let angle = p.pos as f32 * freq * p.freq_scale;
+                let (s, c) = (angle.sin() * p.mscale, angle.cos() * p.mscale);
+                let (a_at, b_at) = if normal {
+                    (off + 2 * i, off + 2 * i + 1)
+                } else {
+                    (off + i, off + i + half)
+                };
+                let a = x.f32_at(a_at);
+                let b = x.f32_at(b_at);
+                x.set_f32(a_at, a * c - b * s);
+                x.set_f32(b_at, a * s + b * c);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -248,30 +278,12 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
-    fn rope_neox(
-        &self,
-        x: &mut CpuBuf,
-        heads: usize,
-        head_dim: usize,
-        rope_dim: usize,
-        pos: usize,
-        base: f32,
-    ) -> Result<(), KernelError> {
-        x.need("rope x", heads * head_dim * 4)?;
-        let half = rope_dim / 2;
-        for h in 0..heads {
-            let off = h * head_dim;
-            for i in 0..half {
-                let freq = 1.0 / base.powf((2 * i) as f32 / rope_dim as f32);
-                let angle = pos as f32 * freq;
-                let (s, c) = angle.sin_cos();
-                let a = x.f32_at(off + i);
-                let b = x.f32_at(off + i + half);
-                x.set_f32(off + i, a * c - b * s);
-                x.set_f32(off + i + half, a * s + b * c);
-            }
-        }
-        Ok(())
+    fn rope_norm(&self, x: &mut CpuBuf, p: RopeParams) -> Result<(), KernelError> {
+        self.rope_pairs(x, p, true)
+    }
+
+    fn rope_neox(&self, x: &mut CpuBuf, p: RopeParams) -> Result<(), KernelError> {
+        self.rope_pairs(x, p, false)
     }
 
     fn attention_decode(
