@@ -345,7 +345,11 @@ impl Settings {
                                 (
                                     "max_tokens".to_string(),
                                     match entry.max_tokens {
-                                        Some(tokens) => JsonValue::Number(tokens as f64),
+                                        Some(tokens) => {
+                                            JsonValue::Number(crate::runtime::budget_to_number(
+                                                tokens,
+                                            ) as f64)
+                                        }
                                         None => JsonValue::Null,
                                     },
                                 ),
@@ -526,7 +530,7 @@ fn model_settings_from_json(
         }
         let model = optional_string(item, "model")?.unwrap_or_default();
         let context = optional_count(item, "context", path)?;
-        let max_tokens = optional_count(item, "max_tokens", path)?;
+        let max_tokens = optional_budget(item, "max_tokens", path)?;
         let temperature = optional_float(item, "temperature", path)?;
         let top_p = optional_float(item, "top_p", path)?;
         let device = match optional_string(item, "device")? {
@@ -552,6 +556,42 @@ fn model_settings_from_json(
         });
     }
     Ok(entries)
+}
+
+/// A member that is a budget of tokens, when it is there.
+///
+/// A whole number is a budget; -1 is no cap but the context window, as
+/// llama.cpp writes it. Anything else is a mistake in the file, and a file
+/// that is silently discarded is a file that is silently overwritten.
+fn optional_budget(
+    value: &JsonValue,
+    key: &str,
+    path: &Path,
+) -> Result<Option<usize>, PersistError> {
+    let Some(number) = optional_number(value, key)? else {
+        return Ok(None);
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is not a whole number of tokens",
+            path.display()
+        )));
+    }
+    if number > usize::MAX as f64 {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is more tokens than this machine can count",
+            path.display()
+        )));
+    }
+    crate::runtime::budget_from_number(number as i64)
+        .map(Some)
+        .ok_or_else(|| {
+            PersistError::new(format!(
+                "{}: the setting {key:?} is not a budget of tokens: -1 is the only budget that \
+                 is not a count",
+                path.display()
+            ))
+        })
 }
 
 /// A member that is a whole number of tokens, when it is there.

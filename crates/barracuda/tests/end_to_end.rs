@@ -1,4 +1,6 @@
-use barracuda::runtime::{BackendPolicy, CallParams, LoadOptions, Runtime};
+use barracuda::runtime::{
+    BackendPolicy, CallDefaults, CallParams, LoadOptions, Runtime, UNTIL_CONTEXT_FULL,
+};
 use barracuda::tuning::BackendChoice;
 use trace::EventKind;
 
@@ -788,5 +790,198 @@ fn a_load_that_was_asked_for_nothing_is_the_load_the_product_always_made() {
         "the tuner chose {ctx}"
     );
 
+    rt.shutdown();
+}
+
+// ---------------------------------------------------------------------
+// No cap but the context window, and a budget that changes while the
+// session runs.
+// ---------------------------------------------------------------------
+
+/// The prompt tokens and the tokens and the reason of the last ended call.
+fn last_call(events: &[trace::Event]) -> (u32, u32, trace::StopReason) {
+    let prompt = events
+        .iter()
+        .rev()
+        .find_map(|x| match &x.kind {
+            EventKind::CallPrompted { prompt_tokens, .. } => Some(*prompt_tokens),
+            _ => None,
+        })
+        .expect("the call was prompted");
+    events
+        .iter()
+        .rev()
+        .find_map(|x| match &x.kind {
+            EventKind::CallFinished {
+                tokens, stop, ..
+            } => Some((*tokens, *stop)),
+            _ => None,
+        })
+        .map(|(tokens, stop)| (prompt, tokens, stop))
+        .expect("the call finished")
+}
+
+#[test]
+fn a_budget_of_until_the_context_is_full_fills_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            context: Some(64),
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..LoadOptions::default()
+        },
+    );
+    let events = load_events(&rt, handle.id());
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "the tiny fixture must load: {events:?}"
+    );
+
+    rt.call(handle.id(), "hello", CallParams::default())
+        .unwrap();
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::CallFailed { .. })),
+        "no cap but the window is never refused: {events:?}"
+    );
+    let params = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::CallStarted { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .expect("the call started");
+    assert!(
+        params.contains("until the context is full"),
+        "the trace says what the budget was: {params}"
+    );
+    let (prompt, tokens, stop) = last_call(&events);
+    assert!(prompt + tokens <= 64, "{prompt} + {tokens} is above the window");
+    if stop == trace::StopReason::Length {
+        assert_eq!(
+            prompt + tokens,
+            64,
+            "a reply that was cut off by the window filled it"
+        );
+    }
+
+    rt.shutdown();
+}
+
+#[test]
+fn a_call_that_names_no_cap_but_the_window_is_not_refused_for_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            context: Some(64),
+            ..LoadOptions::default()
+        },
+    );
+    load_events(&rt, handle.id());
+
+    // A named budget above what is left of the window is refused; no cap but
+    // the window is what the window is for.
+    let params = CallParams {
+        max_tokens: Some(UNTIL_CONTEXT_FULL),
+        ..CallParams::default()
+    };
+    rt.call(handle.id(), "hello", params).unwrap();
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::CallFailed { .. })),
+        "the call ran: {events:?}"
+    );
+
+    rt.shutdown();
+}
+
+#[test]
+fn the_budget_of_a_session_that_is_loaded_can_be_changed_between_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            max_tokens: Some(3),
+            ..LoadOptions::default()
+        },
+    );
+    load_events(&rt, handle.id());
+
+    rt.call(handle.id(), "hello", CallParams::default())
+        .unwrap();
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+    });
+    let (_, tokens, _) = last_call(&events);
+    assert!(tokens <= 3, "the first call had the budget of the load");
+
+    // The budget is a value of the calls, so it changes without a load.
+    rt.set_call_defaults(
+        handle.id(),
+        CallDefaults {
+            max_tokens: Some(7),
+            ..CallDefaults::default()
+        },
+    )
+    .unwrap();
+    let events = call_and_wait(&rt, handle.id(), "hello", CallParams::default(), 1);
+    let started = events
+        .iter()
+        .rev()
+        .find_map(|x| match &x.kind {
+            EventKind::CallStarted { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .expect("the second call started");
+    assert!(
+        started.contains("7 tokens"),
+        "the call that named nothing took the new budget: {started}"
+    );
+    assert_eq!(
+        rt.report(handle.id())
+            .expect("the session is known")
+            .max_tokens,
+        Some(7),
+        "the report carries the budget the session has now"
+    );
+
+    rt.shutdown();
+}
+
+#[test]
+fn the_defaults_of_a_trace_that_does_not_exist_are_refused() {
+    let rt = Runtime::new();
+    let err = rt
+        .set_call_defaults(trace::TraceId(9999), CallDefaults::default())
+        .unwrap_err();
+    assert!(matches!(err, barracuda::runtime::RuntimeError::NoSuchTrace));
     rt.shutdown();
 }

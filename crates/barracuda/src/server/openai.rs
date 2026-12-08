@@ -84,7 +84,7 @@ pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
     Ok(ChatRequest {
         model: optional_string(&value, "model")?,
         messages: turns,
-        max_tokens: optional_usize(&value, "max_tokens")?,
+        max_tokens: optional_budget(&value, "max_tokens")?,
         temperature: optional_f32(&value, "temperature")?,
         top_p: optional_f32(&value, "top_p")?,
         top_k: optional_u32(&value, "top_k")?,
@@ -108,7 +108,7 @@ pub fn parse_completion_request(body: &str) -> Result<CompletionRequest, String>
     Ok(CompletionRequest {
         model: optional_string(&value, "model")?,
         prompt: prompt.to_string(),
-        max_tokens: optional_usize(&value, "max_tokens")?,
+        max_tokens: optional_budget(&value, "max_tokens")?,
         temperature: optional_f32(&value, "temperature")?,
         top_p: optional_f32(&value, "top_p")?,
         top_k: optional_u32(&value, "top_k")?,
@@ -394,15 +394,35 @@ fn optional_f32(value: &JsonValue, key: &str) -> Result<Option<f32>, String> {
     Ok(optional_f64(value, key)?.map(|number| number as f32))
 }
 
-/// A member of an object, when it is a whole number.
-fn optional_usize(value: &JsonValue, key: &str) -> Result<Option<usize>, String> {
-    match optional_f64(value, key)? {
-        None => Ok(None),
-        Some(number) if number < 0.0 => {
-            Err(format!("the member {key:?} of the request is negative"))
-        }
-        Some(number) => Ok(Some(number as usize)),
+/// A member of an object, when it is a budget of tokens.
+///
+/// A whole number is a budget; -1 is no cap but the context window, as
+/// llama.cpp writes it. Anything else is refused: a budget is a count of
+/// tokens, and the only budget that is not a count is -1.
+fn optional_budget(value: &JsonValue, key: &str) -> Result<Option<usize>, String> {
+    let Some(number) = optional_f64(value, key)? else {
+        return Ok(None);
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(format!(
+            "the member {key:?} of the request is not a whole number of tokens"
+        ));
     }
+    if number == -1.0 {
+        return Ok(Some(crate::runtime::UNTIL_CONTEXT_FULL));
+    }
+    if number < 0.0 {
+        return Err(format!(
+            "the member {key:?} of the request is negative, and -1 is the only budget that is \
+             not a count"
+        ));
+    }
+    if number > usize::MAX as f64 {
+        return Err(format!(
+            "the member {key:?} of the request is more tokens than this machine can count"
+        ));
+    }
+    Ok(Some(number as usize))
 }
 
 /// A member of an object, when it is a whole number.
@@ -472,6 +492,29 @@ mod tests {
     fn a_body_that_is_not_json_is_refused() {
         assert!(parse_chat_request("{not json").is_err());
         assert!(parse_chat_request("").is_err());
+    }
+
+    #[test]
+    fn a_request_may_ask_for_no_cap_but_the_context_window() {
+        let request = parse_chat_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":-1}"#,
+        )
+        .expect("the request is read");
+        assert_eq!(request.max_tokens, Some(crate::runtime::UNTIL_CONTEXT_FULL));
+
+        let request =
+            parse_completion_request(r#"{"prompt":"hi","max_tokens":-1}"#).expect("the request");
+        assert_eq!(request.max_tokens, Some(crate::runtime::UNTIL_CONTEXT_FULL));
+    }
+
+    #[test]
+    fn a_budget_that_is_not_a_whole_number_or_not_minus_one_is_refused() {
+        for body in [
+            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":-2}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1.5}"#,
+        ] {
+            assert!(parse_chat_request(body).is_err(), "{body}");
+        }
     }
 
     #[test]

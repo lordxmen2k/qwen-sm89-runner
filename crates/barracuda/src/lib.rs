@@ -9,6 +9,7 @@
 
 pub mod branding;
 pub mod chat;
+pub mod choices;
 pub mod dialog;
 pub mod download;
 pub mod endpoint_client;

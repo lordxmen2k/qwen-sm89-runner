@@ -1,0 +1,335 @@
+//! Tests for the values the two dropdowns of a load offer.
+//!
+//! Everything here is pure arithmetic on facts: no window, no card and no
+//! model file, apart from the one test that reads the header of a fixture.
+
+use std::fs;
+use std::path::PathBuf;
+
+use barracuda::choices::{
+    budget_choices, clamp_budget, context_choices, default_budget, default_context, defaults,
+    format_bytes, Choice, Facts, CONTEXT_LADDER, MAX_TOKEN_LADDER, UNTIL_FULL_LABEL,
+    UNTIL_FULL_NUMBER,
+};
+use gguf::Value;
+use tempfile::tempdir;
+use testutil::gguf_bytes;
+
+/// A model of 8K of context, whose cache costs 4 KiB a token.
+fn facts() -> Facts {
+    Facts {
+        native_context: Some(8192),
+        kv_bytes_per_token: Some(4096),
+        thinks: Some(false),
+    }
+}
+
+/// The entry of a list, by label.
+fn entry<'a>(choices: &'a [Choice], label: &str) -> &'a Choice {
+    choices
+        .iter()
+        .find(|choice| choice.label == label)
+        .unwrap_or_else(|| panic!("there is no entry {label:?} in {choices:?}"))
+}
+
+/// The labels of a list, in order.
+fn labels(choices: &[Choice]) -> Vec<&str> {
+    choices.iter().map(|choice| choice.label.as_str()).collect()
+}
+
+#[test]
+fn the_context_ladder_is_the_powers_of_two_in_k_form() {
+    assert_eq!(
+        CONTEXT_LADDER.to_vec(),
+        vec![
+            (2048, "2K"),
+            (4096, "4K"),
+            (8192, "8K"),
+            (16384, "16K"),
+            (32768, "32K"),
+            (65536, "64K"),
+            (131072, "128K"),
+            (262144, "256K"),
+            (524288, "512K"),
+            (1048576, "1M"),
+        ]
+    );
+}
+
+#[test]
+fn the_budget_ladder_is_the_values_of_the_table_and_until_the_context_is_full() {
+    assert_eq!(
+        MAX_TOKEN_LADDER.to_vec(),
+        vec![
+            (256, "256"),
+            (512, "512"),
+            (1024, "1K"),
+            (2048, "2K"),
+            (4096, "4K"),
+            (8192, "8K"),
+            (16384, "16K"),
+            (32768, "32K"),
+        ]
+    );
+    assert_eq!(UNTIL_FULL_LABEL, "Until context is full");
+    assert_eq!(UNTIL_FULL_NUMBER, -1);
+}
+
+#[test]
+fn an_entry_writes_the_exact_value_under_its_label() {
+    let mut model = facts();
+    model.native_context = Some(1_048_576);
+    let choices = context_choices(&model, None, usize::MAX);
+    assert_eq!(entry(&choices, "8K").value.as_deref(), Some("8192"));
+    assert_eq!(entry(&choices, "1M").value.as_deref(), Some("1048576"));
+
+    let budgets = budget_choices(None);
+    assert_eq!(entry(&budgets, "2K").value.as_deref(), Some("2048"));
+    assert_eq!(
+        entry(&budgets, UNTIL_FULL_LABEL).value.as_deref(),
+        Some("-1"),
+        "the last option maps to -1, as llama.cpp writes it"
+    );
+}
+
+#[test]
+fn only_the_options_up_to_the_native_context_are_offered() {
+    // A model of 32K of context stops at 32K.
+    let mut model = facts();
+    model.native_context = Some(32_768);
+    let choices = context_choices(&model, None, usize::MAX);
+    assert_eq!(
+        labels(&choices),
+        vec!["auto", "2K", "4K", "8K", "16K", "32K", "Custom"]
+    );
+}
+
+#[test]
+fn a_model_of_a_million_tokens_of_context_goes_to_1m() {
+    let mut model = facts();
+    model.native_context = Some(1_048_576);
+    let choices = context_choices(&model, None, usize::MAX);
+    assert!(entry(&choices, "1M").enabled);
+    assert_eq!(
+        labels(&choices),
+        vec![
+            "auto", "2K", "4K", "8K", "16K", "32K", "64K", "128K", "256K", "512K", "1M", "Custom"
+        ]
+    );
+}
+
+#[test]
+fn a_model_whose_context_is_not_known_yet_is_offered_the_whole_ladder() {
+    let choices = context_choices(&Facts::unknown(), None, usize::MAX);
+    assert_eq!(choices.len(), CONTEXT_LADDER.len() + 2);
+    assert!(entry(&choices, "1M").enabled);
+}
+
+#[test]
+fn an_option_above_what_this_build_supports_cannot_be_picked() {
+    // This build supports 12288 positions, so 16K and above are not offered as
+    // something to pick, and the reason is written beside them.
+    let mut model = facts();
+    model.native_context = Some(1_048_576);
+    let choices = context_choices(&model, None, 12_288);
+    assert!(entry(&choices, "8K").enabled);
+    let above = entry(&choices, "16K");
+    assert!(!above.enabled);
+    assert!(
+        above
+            .refusal
+            .as_deref()
+            .is_some_and(|reason| reason.contains("12288")),
+        "{above:?}"
+    );
+}
+
+#[test]
+fn the_estimate_beside_an_option_is_the_bytes_per_token_times_the_context() {
+    let choices = context_choices(&facts(), None, usize::MAX);
+    // 4 KiB a token x 8192 tokens is 32 MiB.
+    let note = entry(&choices, "8K").note.clone().expect("the estimate");
+    assert!(note.contains("32 MiB"), "{note}");
+    // 4 KiB a token x 2048 tokens is 8 MiB.
+    let note = entry(&choices, "2K").note.clone().expect("the estimate");
+    assert!(note.contains("8 MiB"), "{note}");
+}
+
+#[test]
+fn an_option_that_does_not_fit_is_warned_about_and_still_offered() {
+    // 32 MiB of cache at 8K against 16 MiB of room.
+    let choices = context_choices(&facts(), Some(16 * 1024 * 1024), usize::MAX);
+    let eight = entry(&choices, "8K");
+    assert!(eight.enabled, "asking for it is the decision to try it");
+    let note = eight.note.clone().expect("the estimate");
+    assert!(note.contains("more than"), "{note}");
+    // The option that does fit is not warned about.
+    let note = entry(&choices, "2K").note.clone().expect("the estimate");
+    assert!(!note.contains("more than"), "{note}");
+}
+
+#[test]
+fn an_estimate_is_never_shown_when_the_cost_of_a_token_is_not_known() {
+    let mut model = facts();
+    model.kv_bytes_per_token = None;
+    let choices = context_choices(&model, None, usize::MAX);
+    assert_eq!(entry(&choices, "8K").note, None);
+}
+
+#[test]
+fn a_budget_must_be_below_the_context_window() {
+    let budgets = budget_choices(Some(4096));
+    assert!(entry(&budgets, "2K").enabled);
+    let too_long = entry(&budgets, "4K");
+    assert!(!too_long.enabled);
+    assert!(
+        too_long
+            .refusal
+            .as_deref()
+            .is_some_and(|reason| reason.contains("4096")),
+        "{too_long:?}"
+    );
+    // No cap but the window is always allowed: it is the window that caps it.
+    assert!(entry(&budgets, UNTIL_FULL_LABEL).enabled);
+}
+
+#[test]
+fn every_budget_is_offered_when_the_context_is_not_known() {
+    let budgets = budget_choices(None);
+    assert!(budgets.iter().all(|choice| choice.enabled));
+    assert_eq!(budgets.len(), MAX_TOKEN_LADDER.len() + 1);
+}
+
+#[test]
+fn the_budget_that_was_asked_for_is_clamped_when_the_context_shrinks() {
+    assert_eq!(clamp_budget(8192, 4096), 2048, "the largest option below");
+    assert_eq!(clamp_budget(8192, 200), 199, "no option fits, so one less");
+    assert_eq!(clamp_budget(512, 4096), 512, "a budget that fits is kept");
+    assert_eq!(clamp_budget(-1, 4096), -1, "no cap stays no cap");
+}
+
+#[test]
+fn the_default_context_is_8k_or_the_longest_the_model_supports() {
+    let cap = 1_048_576;
+    assert_eq!(default_context(Some(32_768), cap), 8192);
+    assert_eq!(default_context(Some(1_048_576), cap), 8192);
+    assert_eq!(default_context(Some(4096), cap), 4096);
+    assert_eq!(default_context(Some(1000), cap), 1000);
+    assert_eq!(default_context(None, cap), 8192);
+}
+
+#[test]
+fn the_default_context_is_never_above_what_this_build_can_load() {
+    // A default that the build refuses would make the first load fail with a
+    // refusal the user never asked for.
+    assert_eq!(default_context(Some(32_768), 12_288), 8192);
+    assert_eq!(default_context(Some(1_048_576), 12_288), 8192);
+    assert_eq!(default_context(None, 12_288), 8192);
+    // A build that cannot even load 8K gets the longest it can load.
+    assert_eq!(default_context(Some(32_768), 4096), 4096);
+    assert_eq!(default_context(Some(32_768), 1000), 1000);
+}
+
+#[test]
+fn a_model_that_thinks_gets_a_longer_budget() {
+    assert_eq!(default_budget(Some(true), None), 8192);
+    assert_eq!(default_budget(Some(false), None), 2048);
+    // A file that says nothing about it is not assumed to think.
+    assert_eq!(default_budget(None, None), 2048);
+    // The budget stays below the window whatever the model is.
+    assert_eq!(default_budget(Some(true), Some(4096)), 2048);
+    assert_eq!(default_budget(Some(false), Some(1000)), 512);
+}
+
+#[test]
+fn a_model_that_thinks_gets_the_window_its_budget_needs() {
+    let cap = 1_048_576;
+    // 8192 tokens of budget do not fit beside a prompt in 8192 tokens of
+    // window, so the window is the shortest one that holds them.
+    assert_eq!(defaults(Some(32_768), Some(true), cap), (16_384, 8192));
+    assert_eq!(defaults(Some(1_048_576), Some(true), cap), (16_384, 8192));
+    // A model that was trained for a shorter window keeps it, and the budget
+    // is brought below it.
+    assert_eq!(defaults(Some(4096), Some(true), cap), (4096, 2048));
+    // A model that does not think is happy in 8K.
+    assert_eq!(defaults(Some(32_768), Some(false), cap), (8192, 2048));
+    assert_eq!(defaults(None, None, cap), (8192, 2048));
+}
+
+#[test]
+fn the_defaults_are_always_a_pair_this_build_can_load() {
+    // The window a thinking model wants for its budget is above what this
+    // build supports, so it keeps the window it can load and the budget is
+    // brought below it.
+    assert_eq!(defaults(Some(32_768), Some(true), 12_288), (8192, 4096));
+    assert_eq!(defaults(Some(1_048_576), Some(true), 12_288), (8192, 4096));
+    assert_eq!(defaults(None, Some(true), 12_288), (8192, 4096));
+    assert_eq!(defaults(Some(32_768), Some(false), 12_288), (8192, 2048));
+    // Whatever the build supports, the budget is below the window.
+    for (native, thinks, cap) in [
+        (Some(32_768), Some(true), 12_288),
+        (Some(32_768), Some(true), 1_048_576),
+        (Some(2048), Some(true), 1_048_576),
+        (Some(1000), Some(true), 1_048_576),
+        (None, None, 12_288),
+    ] {
+        let (context, budget) = defaults(native, thinks, cap);
+        assert!(context <= cap, "{native:?}/{thinks:?}/{cap}: the window {context}");
+        if let Some(native) = native {
+            assert!(context <= native, "{native:?}: the window {context} is above the model");
+        }
+        assert!(budget < context as i64, "{native:?}/{thinks:?}/{cap}: {budget} in {context}");
+    }
+}
+
+#[test]
+fn a_size_is_written_in_the_unit_that_reads_best() {
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(2048), "2 KiB");
+    assert_eq!(format_bytes(1536), "1.5 KiB");
+    assert_eq!(format_bytes(8 * 1024 * 1024), "8 MiB");
+    assert_eq!(format_bytes(33_554_432), "32 MiB");
+    assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3 GiB");
+    assert_eq!(format_bytes(1_610_612_736), "1.5 GiB");
+}
+
+#[test]
+fn the_facts_of_a_model_are_read_from_its_header_alone() {
+    let kv = vec![
+        ("general.architecture", Value::String("qwen3".to_owned())),
+        ("general.alignment", Value::U32(32)),
+        ("qwen3.block_count", Value::U32(2)),
+        ("qwen3.embedding_length", Value::U32(64)),
+        ("qwen3.attention.head_count", Value::U32(4)),
+        ("qwen3.attention.head_count_kv", Value::U32(2)),
+        ("qwen3.attention.key_length", Value::U32(16)),
+        ("qwen3.attention.value_length", Value::U32(16)),
+        ("qwen3.context_length", Value::U32(32_768)),
+        (
+            "tokenizer.ggml.tokens",
+            Value::Array(vec![
+                Value::String("a".to_owned()),
+                Value::String("<think>".to_owned()),
+                Value::String("</think>".to_owned()),
+            ]),
+        ),
+    ];
+    let dir = tempdir().unwrap();
+    let path: PathBuf = dir.path().join("model.gguf");
+    fs::write(&path, gguf_bytes(&kv, &[])).unwrap();
+
+    let facts = Facts::read(&path).expect("the header is read");
+    assert_eq!(facts.native_context, Some(32_768));
+    // 2 layers x 2 kv heads x (16 + 16) x 2 bytes.
+    assert_eq!(facts.kv_bytes_per_token, Some(256));
+    assert_eq!(facts.thinks, Some(true));
+}
+
+#[test]
+fn a_file_that_is_not_a_model_is_refused_with_its_path() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    fs::write(&path, b"not a model").unwrap();
+    let reason = Facts::read(&path).expect_err("the file is refused");
+    assert!(reason.contains("model.gguf"), "{reason}");
+}

@@ -37,6 +37,50 @@ const CALIBRATION_PROMPT: &str = "Hello, world.";
 /// names a budget.
 pub const DEFAULT_MAX_TOKENS: usize = 64;
 
+/// The budget that has no cap but the context window.
+///
+/// A call that asks for it produces every token the window has left after its
+/// prompt. It is written as `-1` in a field, in the settings file and in a
+/// request, as llama.cpp writes it: [`budget_to_number`] and
+/// [`budget_from_number`] are the two ends of that.
+pub const UNTIL_CONTEXT_FULL: usize = usize::MAX;
+
+/// The number a budget is written as: -1 when it has no cap but the window.
+pub fn budget_to_number(tokens: usize) -> i64 {
+    if tokens == UNTIL_CONTEXT_FULL {
+        -1
+    } else {
+        i64::try_from(tokens).unwrap_or(i64::MAX)
+    }
+}
+
+/// The budget a number names.
+///
+/// `None` when the number is negative and is not -1: only -1 is a budget that
+/// is not a count.
+pub fn budget_from_number(value: i64) -> Option<usize> {
+    if value == -1 {
+        return Some(UNTIL_CONTEXT_FULL);
+    }
+    usize::try_from(value).ok()
+}
+
+/// The values of the calls of a session that is already loaded.
+///
+/// The context window and the device are values of the load, and a session
+/// keeps what it was loaded with. The budget and the sampling are values of
+/// the calls, so they change at once, without a load: a caller that names
+/// nothing takes these from the next call on.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CallDefaults {
+    /// The tokens a call may produce when the call names none.
+    pub max_tokens: Option<usize>,
+    /// The temperature a call runs at when the call names none.
+    pub temperature: Option<f32>,
+    /// The top-p a call samples with when the call names none.
+    pub top_p: Option<f32>,
+}
+
 /// The temperature a call runs at when neither the call nor its session names
 /// one. Zero is greedy.
 pub const DEFAULT_TEMPERATURE: f32 = 0.0;
@@ -384,6 +428,8 @@ enum Command {
         params: CallParams,
         sink: Option<Sender<CallEvent>>,
     },
+    /// The values the calls of the session take from now on.
+    SetDefaults(CallDefaults),
     Shutdown,
 }
 
@@ -511,6 +557,30 @@ impl Runtime {
         sink: Sender<CallEvent>,
     ) -> Result<(), RuntimeError> {
         self.queue(id, prompt, params, Some(sink))
+    }
+
+    /// Changes the values the calls of a session take when they name nothing.
+    ///
+    /// The context window and the device are values of the load and stay what
+    /// the session was loaded with; the budget and the sampling are values of
+    /// the calls, so this takes effect from the next call on, without a load.
+    /// The command is queued behind whatever the session is doing, so a call
+    /// that is running keeps the values it started with.
+    pub fn set_call_defaults(
+        &self,
+        id: TraceId,
+        defaults: CallDefaults,
+    ) -> Result<(), RuntimeError> {
+        let sessions = self.lock();
+        let Some(session) = sessions.get(&id) else {
+            return Err(RuntimeError::NoSuchTrace);
+        };
+        session
+            .sender
+            .send(Command::SetDefaults(defaults))
+            .map_err(|_| {
+                RuntimeError::Invalid("the worker of this session is gone".to_string())
+            })
     }
 
     /// Queues a call for the worker of a session.
@@ -712,6 +782,27 @@ impl Worker {
                     call_id += 1;
                     self.call(&mut loaded, call_id, &prompt, &params, sink.as_ref());
                     self.state.store(IDLE, Ordering::SeqCst);
+                }
+                Command::SetDefaults(defaults) => {
+                    loaded.options.max_tokens = defaults.max_tokens;
+                    loaded.options.temperature = defaults.temperature;
+                    loaded.options.top_p = defaults.top_p;
+                    self.record(|report| report.max_tokens = defaults.max_tokens);
+                    self.handle.emit(EventKind::Note {
+                        text: match defaults.max_tokens {
+                            Some(tokens) if tokens == UNTIL_CONTEXT_FULL => {
+                                "the calls of this session now produce until the context is full"
+                                    .to_string()
+                            }
+                            Some(tokens) => format!(
+                                "the calls of this session now produce at most {tokens} tokens"
+                            ),
+                            None => {
+                                "the calls of this session now produce the default of the runtime"
+                                    .to_string()
+                            }
+                        },
+                    });
                 }
                 Command::Shutdown => break,
             }
@@ -1221,7 +1312,10 @@ impl Worker {
             )));
         }
         let remaining = ctx - ids.len();
-        if resolved.max_tokens > remaining && !params.fit_to_context {
+        // No cap but the window is what the window is for: it is never refused,
+        // and the window is what bounds it.
+        let until_full = resolved.max_tokens == UNTIL_CONTEXT_FULL;
+        if !until_full && resolved.max_tokens > remaining && !params.fit_to_context {
             // The limit is named, so the caller can see what the session
             // allows.
             return Err(CallFailure::Refused(format!(
@@ -1585,10 +1679,14 @@ fn describe(params: &CallParams, resolved: &ResolvedParams) -> String {
             resolved.temperature, resolved.top_k, resolved.top_p
         )
     };
+    let budget = if resolved.max_tokens == UNTIL_CONTEXT_FULL {
+        "until the context is full".to_string()
+    } else {
+        format!("{} tokens", resolved.max_tokens)
+    };
     format!(
-        "ctx {}, {sampling}, {} tokens{}, seed {}",
+        "ctx {}, {sampling}, {budget}{}, seed {}",
         resolved.ctx,
-        resolved.max_tokens,
         if params.fit_to_context {
             " or the context"
         } else {
@@ -1620,10 +1718,53 @@ fn draw_seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        describe, CallParams, LoadOptions, ResolvedParams, StopReason, DEFAULT_MAX_TOKENS,
-        DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P,
+        budget_from_number, budget_to_number, describe, CallDefaults, CallParams, LoadOptions,
+        ResolvedParams, StopReason, DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_K,
+        DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
     };
     use crate::tuning::ATTENTION_POSITION_CAP;
+
+    #[test]
+    fn the_number_of_a_budget_is_the_one_llama_cpp_writes() {
+        assert_eq!(budget_to_number(UNTIL_CONTEXT_FULL), -1);
+        assert_eq!(budget_to_number(2048), 2048);
+        assert_eq!(budget_from_number(-1), Some(UNTIL_CONTEXT_FULL));
+        assert_eq!(budget_from_number(2048), Some(2048));
+        // Only -1 is a budget that is not a count.
+        assert_eq!(budget_from_number(-2), None);
+    }
+
+    #[test]
+    fn a_budget_of_until_the_context_is_full_is_described_in_words() {
+        let params = CallParams {
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..CallParams::default()
+        };
+        let resolved = ResolvedParams::of(&params, 4096, &LoadOptions::default());
+        assert_eq!(
+            describe(&params, &resolved),
+            "ctx 4096, greedy, until the context is full, seed drawn"
+        );
+    }
+
+    #[test]
+    fn a_session_that_was_asked_for_no_cap_but_the_window_passes_it_on() {
+        let options = LoadOptions {
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..LoadOptions::default()
+        };
+        assert!(options.refusal().is_ok());
+        let resolved = ResolvedParams::of(&CallParams::default(), 4096, &options);
+        assert_eq!(resolved.max_tokens, UNTIL_CONTEXT_FULL);
+    }
+
+    #[test]
+    fn the_defaults_of_a_call_hold_nothing_until_a_session_says_otherwise() {
+        let defaults = CallDefaults::default();
+        assert_eq!(defaults.max_tokens, None);
+        assert_eq!(defaults.temperature, None);
+        assert_eq!(defaults.top_p, None);
+    }
 
     #[test]
     fn a_reason_the_api_names_is_read_back() {

@@ -518,6 +518,45 @@ fn a_count_that_is_not_a_whole_number_of_tokens_is_reported() {
 }
 
 #[test]
+fn a_budget_of_until_the_context_is_full_is_kept_as_minus_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut s = Settings::default();
+    remember_model_settings(
+        &mut s,
+        "m",
+        None,
+        Some(barracuda::runtime::UNTIL_CONTEXT_FULL),
+        None,
+        None,
+        None,
+    );
+    s.save(&path).unwrap();
+
+    // The file says what a person would type: -1, as llama.cpp writes it.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"max_tokens\": -1"), "{text}");
+
+    let back = Settings::load(&path).unwrap();
+    assert_eq!(
+        model_settings(&back, "m").expect("the model is remembered").max_tokens,
+        Some(barracuda::runtime::UNTIL_CONTEXT_FULL)
+    );
+}
+
+#[test]
+fn a_budget_that_is_negative_and_not_minus_one_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(
+        &path,
+        "{\n  \"model_settings\": [\n    {\"model\": \"m\", \"max_tokens\": -2}\n  ]\n}\n",
+    )
+    .unwrap();
+    assert!(Settings::load(&path).is_err());
+}
+
+#[test]
 fn a_load_setting_that_is_not_a_list_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");

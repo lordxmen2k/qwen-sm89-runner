@@ -809,6 +809,7 @@ fn dense_detection() -> model::detect::Detection {
             head_count_kv: Some(8),
             key_length: None,
             value_length: None,
+            context_length: Some(32_768),
             vocab_size: Some(151_936),
             expert_blocks: None,
             dominant_quantisation: Some("IQ4_XS".into()),

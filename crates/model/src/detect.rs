@@ -105,6 +105,8 @@ pub struct ModelFacts {
     pub key_length: Option<u32>,
     /// `<arch>.attention.value_length`.
     pub value_length: Option<u32>,
+    /// `<arch>.context_length`: the context the model was trained for.
+    pub context_length: Option<u32>,
     /// `<arch>.vocab_size`, or the width of the token embedding matrix when
     /// the metadata does not say.
     pub vocab_size: Option<u32>,
@@ -222,6 +224,60 @@ impl Detection {
     pub fn refusal_reason(&self) -> Option<String> {
         self.support.reason().map(|r| r.to_owned())
     }
+
+    /// How many layers of the model keep a key and value cache.
+    ///
+    /// A hybrid model says which of its layers are attention layers, and only
+    /// those keep a cache: the layers of another kind keep a state of their
+    /// own.  Every layer of a dense or a mixture-of-experts model is an
+    /// attention layer.  `None` when the count could not be read.
+    pub fn attention_layers(&self) -> Option<u32> {
+        match &self.kind {
+            ModelKind::Hybrid {
+                attention_blocks, ..
+            } => *attention_blocks,
+            ModelKind::Dense | ModelKind::MixtureOfExperts { .. } => self.facts.layer_count,
+            ModelKind::Unknown => None,
+        }
+    }
+
+    /// The bytes one token of key and value cache costs in this model.
+    ///
+    /// It is the attention layers, times the key and value heads, times the
+    /// width of a key plus the width of a value, times the two bytes of a half.
+    /// That is the arithmetic of the planner and of the engine, which keeps the
+    /// cache in half precision and refuses a model whose key and value widths
+    /// differ.  `None` when any of those numbers could not be read: a cost is
+    /// never a guess.
+    pub fn kv_bytes_per_token(&self) -> Option<u64> {
+        let layers = u64::from(self.attention_layers()?);
+        let heads = u64::from(self.facts.head_count_kv?);
+        let keys = u64::from(self.facts.key_length?);
+        let values = u64::from(self.facts.value_length?);
+        Some(layers * heads * (keys + values) * KV_ELEMENT_BYTES)
+    }
+}
+
+/// The bytes one element of the key and value cache takes.
+///
+/// The engine keeps the cache in half precision, so this is two.
+pub const KV_ELEMENT_BYTES: u64 = 2;
+
+/// Whether the vocabulary of a model holds the tokens that open and close a
+/// thought.
+///
+/// A model whose vocabulary holds `<think>` and `</think>` spends tokens on
+/// its reasoning before it answers, and those tokens count against the budget
+/// of a reply.  `None` when the file carries no vocabulary: the file says
+/// nothing about it, and nothing is assumed.
+pub fn has_think_tokens(md: &Metadata) -> Option<bool> {
+    let tokens = md.array("tokenizer.ggml.tokens").ok()?;
+    let holds = |needle: &str| {
+        tokens
+            .iter()
+            .any(|token| matches!(token, Value::String(text) if text == needle))
+    };
+    Some(holds("<think>") && holds("</think>"))
 }
 
 /// Detects what a parsed GGUF file holds.
@@ -1326,6 +1382,7 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>, faults: &[String]
         facts.head_count_kv = read_count(md, &key("attention.head_count_kv"), &mut notes);
         facts.key_length = read_count(md, &key("attention.key_length"), &mut notes);
         facts.value_length = read_count(md, &key("attention.value_length"), &mut notes);
+        facts.context_length = read_count(md, &key("context_length"), &mut notes);
         facts.vocab_size = read_count(md, &key("vocab_size"), &mut notes);
     }
 

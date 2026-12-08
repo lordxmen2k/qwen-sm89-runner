@@ -25,12 +25,15 @@ use trace::{Event, TraceId};
 
 use crate::branding;
 use crate::chat;
+use crate::choices::{self, Choice, Facts};
 use crate::dialog;
 use crate::endpoint_client;
 use crate::hardware::Hardware;
 use crate::persist::{Settings, WindowGeometry};
 use crate::resources::{ResourceSample, ResourceWatcher};
-use crate::runtime::{CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason};
+use crate::runtime::{
+    CallDefaults, CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason,
+};
 use crate::server::{self, Server};
 use crate::tuning::BackendChoice;
 use crate::ui::about;
@@ -61,14 +64,6 @@ const IDLE_POLL: Duration = Duration::from_millis(1000);
 /// A reply that is cut says so, so a short reply is never read as a whole one.
 const WINDOW_MAX_TOKENS: usize = 512;
 
-/// The context lengths the dropdown offers. The first is the choice of the
-/// tuner, which is the default: the window shows a value, never a blank.
-pub(crate) const CONTEXT_CHOICES: &[&str] =
-    &["auto", "512", "1024", "2048", "4096", "8192", "12288"];
-
-/// The token budgets the dropdown offers.
-pub(crate) const MAX_TOKEN_CHOICES: &[&str] = &["64", "128", "256", "512", "1024", "2048", "4096"];
-
 /// The temperatures the dropdown offers. Zero is greedy.
 pub(crate) const TEMPERATURE_CHOICES: &[&str] = &["0", "0.2", "0.5", "0.7", "0.9", "1"];
 
@@ -79,13 +74,8 @@ pub(crate) const TOP_P_CHOICES: &[&str] = &["1", "0.95", "0.9", "0.8", "0.7"];
 /// tuner, which is the default.
 pub(crate) const DEVICE_CHOICES: &[&str] = &["auto", "gpu", "cpu"];
 
-/// The text of the context field when nothing was asked for: the tuner
-/// chooses.
+/// The word of the context field that leaves the choice to the tuner.
 pub(crate) const DEFAULT_CONTEXT_TEXT: &str = "auto";
-
-/// The text of the token field when nothing was asked for: the budget the
-/// window always used.
-pub(crate) const DEFAULT_MAX_TOKENS_TEXT: &str = "512";
 
 /// The text of the temperature field when nothing was asked for: greedy.
 pub(crate) const DEFAULT_TEMPERATURE_TEXT: &str = "0";
@@ -126,16 +116,27 @@ fn parse_context(text: &str) -> Result<Option<usize>, String> {
     })
 }
 
-/// The tokens a call may produce that a field asks for. An empty field is the
-/// budget the window always used.
+/// The tokens a call may produce that a field asks for.
+///
+/// The number is a count of tokens, and -1 is the one budget that is not a
+/// count: no cap but the context window. An empty field is the budget the
+/// product asks for when nothing was asked for.
 fn parse_max_tokens(text: &str) -> Result<Option<usize>, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Ok(Some(WINDOW_MAX_TOKENS));
+        return Ok(Some(choices::DEFAULT_BUDGET as usize));
     }
-    text.parse::<usize>()
+    let number = text
+        .parse::<i64>()
+        .map_err(|_| format!("the number of tokens {text:?} is not a whole number of tokens"))?;
+    crate::runtime::budget_from_number(number)
         .map(Some)
-        .map_err(|_| format!("the number of tokens {text:?} is not a whole number of tokens"))
+        .ok_or_else(|| {
+            format!(
+                "the number of tokens {text:?} is not a budget: -1 is the only budget that is \
+                 not a count"
+            )
+        })
 }
 
 /// The temperature a field asks for. An empty field is greedy.
@@ -200,7 +201,9 @@ const LOAD_DROPDOWN_WIDTH: f32 = 24.0;
 /// typed in, and the dropdown of the values that are common.
 ///
 /// The field is always there, so a value that is not on the list can be typed;
-/// the dropdown writes one of the common values into the field.
+/// the dropdown writes one of the common values into the field. The row says
+/// whether a value was picked and whether the field is being typed in, so the
+/// caller can tell a value that was chosen from one that is still being typed.
 fn choice_row(
     ui: &mut egui::Ui,
     id: &str,
@@ -208,10 +211,12 @@ fn choice_row(
     text: &mut String,
     choices: &[&str],
     palette: theme::Palette,
-) {
+) -> RowState {
+    let mut state = RowState::default();
     ui.label(egui::RichText::new(label).color(palette.dim));
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(text).desired_width(LOAD_FIELD_WIDTH));
+        let response = ui.add(egui::TextEdit::singleline(text).desired_width(LOAD_FIELD_WIDTH));
+        state.editing = response.has_focus();
         egui::ComboBox::from_id_salt(id)
             .width(LOAD_DROPDOWN_WIDTH)
             .selected_text("")
@@ -222,11 +227,88 @@ fn choice_row(
                         .clicked()
                     {
                         *text = (*choice).to_string();
+                        state.picked = true;
                     }
                 }
             });
     });
     ui.end_row();
+    state
+}
+
+/// What a row of the section did this frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RowState {
+    /// A value was picked from the dropdown.
+    picked: bool,
+    /// The field is being typed in, so its text is not a value yet.
+    editing: bool,
+}
+
+/// The height of one entry of a ladder: a label and the note beside it.
+const LADDER_ROW_HEIGHT: f32 = 32.0;
+
+/// The height a ladder popup needs to show every entry at once.
+///
+/// A popup that is cut off hides its last entries behind a scroll, and the
+/// last entry of the budget ladder is the one that has no cap but the window.
+fn ladder_height(entries: usize) -> f32 {
+    entries as f32 * LADDER_ROW_HEIGHT + 24.0
+}
+
+/// One row of the section whose dropdown is a ladder: every entry carries a
+/// label, the value it writes, and what is known about it.
+///
+/// An entry that cannot be picked is shown with the reason beside it, so a
+/// value that is not offered is never a mystery. An entry that writes nothing
+/// -- the one that says a value can be typed -- leaves the field as it is.
+fn ladder_row(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    text: &mut String,
+    choices: &[Choice],
+    palette: theme::Palette,
+) -> RowState {
+    let mut state = RowState::default();
+    ui.label(egui::RichText::new(label).color(palette.dim));
+    ui.horizontal(|ui| {
+        let response = ui.add(egui::TextEdit::singleline(text).desired_width(LOAD_FIELD_WIDTH));
+        state.editing = response.has_focus();
+        egui::ComboBox::from_id_salt(id)
+            .width(LOAD_DROPDOWN_WIDTH)
+            .height(ladder_height(choices.len()))
+            .selected_text("")
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    let selected = choice
+                        .value
+                        .as_deref()
+                        .is_some_and(|value| text.trim() == value);
+                    ui.add_enabled_ui(choice.enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            let picked = ui.selectable_label(selected, choice.label.as_str());
+                            if let Some(note) = &choice.note {
+                                ui.label(egui::RichText::new(note).color(palette.dim).small());
+                            }
+                            if let Some(refusal) = &choice.refusal {
+                                ui.label(
+                                    egui::RichText::new(refusal).color(palette.error).small(),
+                                );
+                            }
+                            if picked.clicked() {
+                                if let Some(value) = &choice.value {
+                                    *text = value.clone();
+                                    state.picked = true;
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+    });
+    ui.end_row();
+    state
 }
 
 /// The smallest width of the field a model reference is typed in.
@@ -243,9 +325,24 @@ pub fn model_field_width(available: f32, default_width: f32) -> f32 {
     wanted.min(room).max(MIN_MODEL_FIELD_WIDTH.min(room))
 }
 
+/// What the header of the model a reference names says about the two
+/// dropdowns, when the model is on this machine.
+///
+/// Nothing is downloaded and no weight is read: a reference that names a file
+/// that is not here has no facts, and the dropdowns then say that the context
+/// of the model is not known yet.
+fn model_facts(spec: &str) -> Option<Facts> {
+    let path =
+        crate::download::destination_for(spec, crate::download::DestinationPolicy::default())
+            .ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    Facts::read(&path).ok()
+}
+
 /// The size of the window when the product has no size of its own.
 pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 1000.0);
-
 /// The smallest the window may be.
 ///
 /// The size is the smallest one at which the three rows of a trace — the
@@ -442,6 +539,15 @@ pub struct BarracudaApp {
     top_p_input: String,
     /// The device of the next load, as it is typed.
     device_input: String,
+    /// What the header of the model that is typed says about the two
+    /// dropdowns, when the model is on this machine.
+    facts: Facts,
+    /// The model reference the facts were read for, so the header of a model
+    /// is read once and not once a frame.
+    facts_for: String,
+    /// The values of the calls that were last given to the sessions that are
+    /// loaded, so a change of a field is applied once and not once a frame.
+    applied_calls: Option<(String, String, String)>,
     /// Whether the model of the settings has been loaded.
     started: bool,
     /// Whether the About window is open.
@@ -499,11 +605,11 @@ impl BarracudaApp {
         let context_input = remembered
             .and_then(|entry| entry.context)
             .map(|context| context.to_string())
-            .unwrap_or_else(|| DEFAULT_CONTEXT_TEXT.to_string());
+            .unwrap_or_else(|| choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string());
         let max_tokens_input = remembered
             .and_then(|entry| entry.max_tokens)
-            .map(|tokens| tokens.to_string())
-            .unwrap_or_else(|| DEFAULT_MAX_TOKENS_TEXT.to_string());
+            .map(|tokens| crate::runtime::budget_to_number(tokens).to_string())
+            .unwrap_or_else(|| choices::default_budget(None, None).to_string());
         let temperature_input = remembered
             .and_then(|entry| entry.temperature)
             .map(format_number)
@@ -564,6 +670,9 @@ impl BarracudaApp {
             temperature_input,
             top_p_input,
             device_input,
+            facts: Facts::unknown(),
+            facts_for: String::new(),
+            applied_calls: None,
             started: false,
             // The About panel is opened by the button of the top bar: a
             // window that opens on every start covers the work.
@@ -606,6 +715,9 @@ impl BarracudaApp {
         }
         self.remember_model(spec);
         self.remember_load_settings(spec, options);
+        // The session was loaded with the values of the calls, so they are
+        // the values that were applied.
+        self.applied_calls = Some(self.call_fields());
         // The values are written now and not only when the window closes: a
         // run that ends any other way still starts the next one with them.
         self.save_settings();
@@ -625,7 +737,150 @@ impl BarracudaApp {
             device: parse_device(&self.device_input)?,
         };
         options.refusal()?;
+        // The prompt and the reply share the window, so a budget that is not
+        // below it can never be honoured beside a prompt.
+        if let (Some(context), Some(tokens)) = (options.context, options.max_tokens) {
+            if tokens != crate::runtime::UNTIL_CONTEXT_FULL && tokens >= context {
+                return Err(format!(
+                    "a reply of {tokens} tokens is not below the context window of {context} \
+                     tokens: the prompt and the reply share the window"
+                ));
+            }
+        }
         Ok(options)
+    }
+
+    /// The values the calls of the sessions that are loaded take when they
+    /// name nothing.
+    ///
+    /// The budget and the sampling are values of the calls, so they are read
+    /// from the fields and not from a load.
+    fn call_defaults(&self) -> Result<CallDefaults, String> {
+        Ok(CallDefaults {
+            max_tokens: parse_max_tokens(&self.max_tokens_input)?,
+            temperature: parse_temperature(&self.temperature_input)?,
+            top_p: parse_top_p(&self.top_p_input)?,
+        })
+    }
+
+    /// The three fields of the calls, as they are typed.
+    fn call_fields(&self) -> (String, String, String) {
+        (
+            self.max_tokens_input.trim().to_string(),
+            self.temperature_input.trim().to_string(),
+            self.top_p_input.trim().to_string(),
+        )
+    }
+
+    /// Gives the sessions that are loaded the values of the calls.
+    ///
+    /// A session keeps the context and the device it was loaded with; the
+    /// budget and the sampling change at once, from the next call on. What the
+    /// fields hold is kept for the next run of the model, so the values are
+    /// not typed again.
+    fn apply_call_defaults(&mut self) {
+        let defaults = match self.call_defaults() {
+            Ok(defaults) => defaults,
+            Err(reason) => {
+                self.notice = Some(reason);
+                return;
+            }
+        };
+        for report in self.runtime.reports() {
+            if report.ready {
+                if let Err(e) = self.runtime.set_call_defaults(report.id, defaults) {
+                    self.notice = Some(e.to_string());
+                }
+            }
+        }
+        self.applied_calls = Some(self.call_fields());
+        let spec = self.model_input.trim().to_string();
+        if !spec.is_empty() {
+            if let Ok(options) = self.load_options() {
+                self.remember_load_settings(&spec, options);
+                self.save_settings();
+            }
+        }
+    }
+
+    /// Reads the header of the model that is typed, when it is on this
+    /// machine and it was not read for this reference before.
+    fn refresh_facts(&mut self) {
+        let spec = self.model_input.trim().to_string();
+        if spec == self.facts_for {
+            return;
+        }
+        self.facts_for = spec.clone();
+        self.facts = model_facts(&spec).unwrap_or_else(Facts::unknown);
+    }
+
+    /// Sets the defaults the facts of a model call for.
+    ///
+    /// A model that was loaded before keeps what it was asked for; a model
+    /// that was not gets the context and the budget of its own file: the
+    /// longest option the model was trained for up to 8K, and 8192 tokens when
+    /// its vocabulary holds the tokens of a thought and 2048 when it does not.
+    /// Either way the budget is brought below the context the fields ask for.
+    fn apply_facts(&mut self, facts: Facts, model: &str) {
+        self.facts = facts;
+        let remembered = crate::persist::model_settings(&self.settings, model);
+        if remembered.is_none() {
+            let (context, budget) = choices::defaults(facts.native_context, facts.thinks, crate::tuning::ATTENTION_POSITION_CAP);
+            self.context_input = context.to_string();
+            self.max_tokens_input = budget.to_string();
+        }
+        self.clamp_budget_to_context();
+    }
+
+    /// Brings the budget below the context the fields ask for.
+    ///
+    /// The prompt and the reply share the window, so a budget that is not
+    /// below the context is cut down to the longest budget of the ladder that
+    /// is. A budget of -1 stays -1: the window is what caps it.
+    fn clamp_budget_to_context(&mut self) {
+        let Ok(Some(context)) = parse_context(&self.context_input) else {
+            return;
+        };
+        let Ok(budget) = self.max_tokens_input.trim().parse::<i64>() else {
+            return;
+        };
+        let clamped = choices::clamp_budget(budget, context);
+        if clamped != budget {
+            self.max_tokens_input = clamped.to_string();
+        }
+    }
+
+    /// The context the calls of the loaded sessions really run at, when it is
+    /// known: the shortest of what the fields ask for and what a session that
+    /// is ready was built with.
+    fn budget_context(&self) -> Option<usize> {
+        let asked = parse_context(&self.context_input).ok().flatten();
+        let running = self
+            .runtime
+            .reports()
+            .into_iter()
+            .filter(|report| report.ready)
+            .filter_map(|report| report.context)
+            .min();
+        match (asked, running) {
+            (Some(asked), Some(running)) => Some(asked.min(running)),
+            (Some(asked), None) => Some(asked),
+            (None, Some(running)) => Some(running),
+            (None, None) => None,
+        }
+    }
+
+    /// What the device the sessions run on has free, when it was measured.
+    ///
+    /// The card when the machine has one, the system memory when it does not.
+    /// `None` when nothing was measured: an estimate is then shown without a
+    /// verdict, never with a guessed one.
+    fn room(&self) -> Option<u64> {
+        let machine = self.machine.as_ref()?;
+        match machine.gpus.first() {
+            Some(gpu) => gpu.free_vram_bytes,
+            None => machine.host.free_ram_bytes,
+        }
     }
 
     /// Keeps what a load was asked for, so the next run of the model starts
@@ -646,17 +901,17 @@ impl BarracudaApp {
     }
 
     /// Shows in the fields what was asked for of the last load of a model, and
-    /// the defaults when the model was never loaded.
+    /// the defaults of its own file when the model was never loaded.
     fn fields_of_model(&mut self, model: &str) {
         let remembered = crate::persist::model_settings(&self.settings, model);
         self.context_input = remembered
             .and_then(|entry| entry.context)
             .map(|context| context.to_string())
-            .unwrap_or_else(|| DEFAULT_CONTEXT_TEXT.to_string());
+            .unwrap_or_else(|| choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string());
         self.max_tokens_input = remembered
             .and_then(|entry| entry.max_tokens)
-            .map(|tokens| tokens.to_string())
-            .unwrap_or_else(|| DEFAULT_MAX_TOKENS_TEXT.to_string());
+            .map(|tokens| crate::runtime::budget_to_number(tokens).to_string())
+            .unwrap_or_else(|| choices::default_budget(None, None).to_string());
         self.temperature_input = remembered
             .and_then(|entry| entry.temperature)
             .map(format_number)
@@ -668,6 +923,11 @@ impl BarracudaApp {
         self.device_input = remembered
             .and_then(|entry| entry.device.clone())
             .unwrap_or_else(|| DEFAULT_DEVICE_TEXT.to_string());
+        // What the file of this model says shapes the defaults, and the
+        // budget is brought below the context whatever the fields hold.
+        self.facts_for = model.to_string();
+        let facts = model_facts(model).unwrap_or_else(Facts::unknown);
+        self.apply_facts(facts, model);
     }
 
     /// Starts the thread that wakes the window when a trace has new events.
@@ -1118,6 +1378,7 @@ impl BarracudaApp {
             .collect();
         let selected = self.selected;
         let palette = theme::palette(self.theme);
+        let mut reload: Option<String> = None;
 
         egui::SidePanel::left("side")
             .exact_width(SIDEBAR_WIDTH)
@@ -1136,8 +1397,11 @@ impl BarracudaApp {
                             }
                         }
                     });
-                self.load_settings_section(ui, palette);
+                reload = self.load_settings_section(ui, palette);
             });
+        if let Some(spec) = reload {
+            self.load(&spec);
+        }
     }
 
     /// The section of the values the next load is made with.
@@ -1145,39 +1409,62 @@ impl BarracudaApp {
     /// Every field holds a value: the default when nothing was asked for, and
     /// what was asked for of the last load of the model that is typed. A
     /// value is picked from the dropdown or typed, so a length that is not on
-    /// the list is still available. The values shape the next load and the
-    /// calls of the session it starts; a session that is already running keeps
-    /// what it was loaded with.
-    fn load_settings_section(&mut self, ui: &mut egui::Ui, palette: theme::Palette) {
+    /// the list is still available.
+    ///
+    /// The two kinds of value do not behave the same, and the section says so.
+    /// The context window and the device shape the load itself, so a session
+    /// that is running keeps what it was loaded with and the section offers to
+    /// reload it. The budget and the sampling are values of the calls, so a
+    /// value that was picked, or typed and left, is given to the sessions that
+    /// are loaded and takes effect from the next call on.
+    ///
+    /// The model that is ready is returned when the section asks for it to be
+    /// loaded again.
+    fn load_settings_section(&mut self, ui: &mut egui::Ui, palette: theme::Palette) -> Option<String> {
         ui.add_space(10.0);
         ui.separator();
         ui.label(egui::RichText::new("Before loading").strong());
         ui.label(
-            egui::RichText::new("Used by the next load.")
-                .color(palette.dim)
-                .small(),
+            egui::RichText::new(
+                "The context and the device shape the next load. The budget and the sampling \
+                 take effect now.",
+            )
+            .color(palette.dim)
+            .small(),
         );
+        let facts = self.facts;
+        let room = self.room();
+        let context_choices =
+            choices::context_choices(&facts, room, crate::tuning::ATTENTION_POSITION_CAP);
+        let budget_choices = choices::budget_choices(self.budget_context());
+        let mut context_picked = false;
+        let mut calls_picked = false;
+        let mut calls_editing = false;
+
         egui::Grid::new("load-settings")
             .num_columns(2)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
-                choice_row(
+                context_picked = ladder_row(
                     ui,
                     "load-context",
                     "Context",
                     &mut self.context_input,
-                    CONTEXT_CHOICES,
+                    &context_choices,
                     palette,
-                );
-                choice_row(
+                )
+                .picked;
+                let row = ladder_row(
                     ui,
                     "load-max-tokens",
                     "Max tokens",
                     &mut self.max_tokens_input,
-                    MAX_TOKEN_CHOICES,
+                    &budget_choices,
                     palette,
                 );
-                choice_row(
+                calls_picked |= row.picked;
+                calls_editing |= row.editing;
+                let row = choice_row(
                     ui,
                     "load-temperature",
                     "Temperature",
@@ -1185,7 +1472,9 @@ impl BarracudaApp {
                     TEMPERATURE_CHOICES,
                     palette,
                 );
-                choice_row(
+                calls_picked |= row.picked;
+                calls_editing |= row.editing;
+                let row = choice_row(
                     ui,
                     "load-top-p",
                     "Top-p",
@@ -1193,6 +1482,8 @@ impl BarracudaApp {
                     TOP_P_CHOICES,
                     palette,
                 );
+                calls_picked |= row.picked;
+                calls_editing |= row.editing;
                 choice_row(
                     ui,
                     "load-device",
@@ -1202,6 +1493,57 @@ impl BarracudaApp {
                     palette,
                 );
             });
+
+        if facts.native_context.is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "The context this model was trained for is not known until the model is \
+                     fetched, so the whole ladder is offered.",
+                )
+                .color(palette.dim)
+                .small(),
+            );
+        }
+        if context_picked {
+            // A shorter window brings the budget below it at once.
+            self.clamp_budget_to_context();
+        }
+
+        // A value of a call that was picked, or that was typed and left, is
+        // given to the sessions that are loaded. A field that is still being
+        // typed in is not a value yet.
+        let fields = self.call_fields();
+        if calls_picked || (!calls_editing && self.applied_calls.as_ref() != Some(&fields)) {
+            self.apply_call_defaults();
+        }
+
+        // The context of a session that is ready is the context it was loaded
+        // with, so a different one is a reload away.
+        let ready = self.runtime.ready_report();
+        let asked = parse_context(&self.context_input).ok().flatten();
+        if let Some(report) = &ready {
+            if asked != report.context {
+                let running = report
+                    .context
+                    .map(|context| context.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let text = match asked {
+                    Some(asked) => format!(
+                        "The session that is ready runs at {running} tokens. Reload it to run at \
+                         {asked}."
+                    ),
+                    None => format!(
+                        "The session that is ready runs at {running} tokens. Reload it to leave \
+                         the context to the tuner."
+                    ),
+                };
+                ui.label(egui::RichText::new(text).color(palette.dim).small());
+                if ui.button("Reload").clicked() {
+                    return Some(self.model_input.trim().to_string());
+                }
+            }
+        }
+        None
     }
 
     /// The central panel: the tab of the selected subject.
@@ -1817,6 +2159,16 @@ impl eframe::App for BarracudaApp {
         theme::apply(ctx, self.theme);
         self.remember_window(ctx);
         self.wake_on_new_events(ctx);
+        // The header of the model that is typed is read once, when the window
+        // paints, and never in the constructor: a window that is built does
+        // not touch the disk.
+        let known = self.facts;
+        self.refresh_facts();
+        if self.facts != known {
+            let facts = self.facts;
+            let model = self.model_input.trim().to_string();
+            self.apply_facts(facts, &model);
+        }
 
         let changed = self.poll();
         // The machine is measured for the stats panel, whether or not a trace
@@ -1869,9 +2221,10 @@ mod tests {
         client_request, drain_one, drop_busy_notice, model_field_width, parse_context,
         parse_device, parse_max_tokens, parse_temperature, parse_top_p, startup_model,
         watched_path, window_params, write_log, BarracudaApp, ChatState, ClientTurn, Turn,
-        CONTEXT_CHOICES, DEFAULT_WINDOW, DEVICE_CHOICES, MAX_TOKEN_CHOICES, MIN_WINDOW,
-        TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        DEFAULT_WINDOW, DEVICE_CHOICES, MIN_WINDOW, TEMPERATURE_CHOICES, TOP_P_CHOICES,
+        WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
+    use crate::choices::{self, Facts};
     use crate::chat;
     use crate::endpoint_client;
     use crate::persist::Settings;
@@ -2478,19 +2831,17 @@ mod tests {
     #[test]
     fn every_field_of_the_section_has_a_default() {
         let (_runtime, app) = window();
-        assert_eq!(app.context_input, "auto");
-        assert_eq!(app.max_tokens_input, "512");
+        assert_eq!(app.context_input, "8192");
+        assert_eq!(app.max_tokens_input, "2048");
         assert_eq!(app.temperature_input, "0");
         assert_eq!(app.top_p_input, "1");
         assert_eq!(app.device_input, "auto");
     }
 
-    /// The defaults are the values the product used before the section
-    /// existed: the window asked for 512 tokens that fit the context, greedy,
-    /// over the whole distribution, at the context and on the device the tuner
-    /// chose.
+    /// The values a field falls back to when nothing is known about the model:
+    /// 8K of context and a budget of 2048 tokens.
     #[test]
-    fn the_defaults_are_the_values_the_product_used_before_the_section_existed() {
+    fn the_defaults_of_the_fields_are_the_ones_the_ladders_name() {
         let params = window_params(None);
         assert_eq!(params.max_tokens, Some(512));
         assert!(params.fit_to_context);
@@ -2501,7 +2852,7 @@ mod tests {
         assert_eq!(params.top_p, None);
         assert_eq!(params.ctx, None);
         assert_eq!(parse_context("auto").unwrap(), None);
-        assert_eq!(parse_max_tokens("512").unwrap(), Some(512));
+        assert_eq!(parse_max_tokens("2048").unwrap(), Some(2048));
         assert_eq!(parse_temperature("0").unwrap(), Some(0.0));
         assert_eq!(parse_top_p("1").unwrap(), Some(1.0));
         assert_eq!(parse_device("auto").unwrap(), None);
@@ -2512,13 +2863,163 @@ mod tests {
     #[test]
     fn a_field_that_is_emptied_falls_back_to_its_default() {
         assert_eq!(parse_context("").unwrap(), None);
-        assert_eq!(parse_max_tokens("").unwrap(), Some(512));
+        assert_eq!(parse_max_tokens("").unwrap(), Some(2048));
         assert_eq!(parse_temperature("").unwrap(), Some(0.0));
         assert_eq!(parse_top_p("").unwrap(), Some(1.0));
         assert_eq!(parse_device("").unwrap(), None);
         // The word for the choice of the tuner is read in any case.
         assert_eq!(parse_context("AUTO").unwrap(), None);
         assert_eq!(parse_device("Auto").unwrap(), None);
+    }
+
+    /// The last entry of the budget dropdown is -1: no cap but the window.
+    #[test]
+    fn a_budget_of_minus_one_is_no_cap_but_the_context_window() {
+        assert_eq!(
+            parse_max_tokens("-1").unwrap(),
+            Some(crate::runtime::UNTIL_CONTEXT_FULL)
+        );
+        assert_eq!(
+            parse_max_tokens(" -1 ").unwrap(),
+            Some(crate::runtime::UNTIL_CONTEXT_FULL)
+        );
+        // Only -1 is a budget that is not a count.
+        assert!(parse_max_tokens("-2").is_err());
+    }
+
+    /// A model whose header says what it was trained for and what a token of
+    /// its cache costs sets the defaults of the fields.
+    #[test]
+    fn the_facts_of_a_model_set_the_defaults_of_its_fields() {
+        let (_runtime, mut app) = window();
+        let model = app.model_input.clone();
+        app.apply_facts(
+            Facts {
+                native_context: Some(4096),
+                kv_bytes_per_token: Some(4096),
+                thinks: Some(true),
+            },
+            &model,
+        );
+        // 8K is longer than the model was trained for, so the longest option
+        // below it is the default.
+        assert_eq!(app.context_input, "4096");
+        // A model that thinks wants 8192 tokens, and they do not fit beside a
+        // prompt in 4096.
+        assert_eq!(app.max_tokens_input, "2048");
+    }
+
+    #[test]
+    fn a_model_that_thinks_gets_the_longer_budget_this_build_can_hold() {
+        let (_runtime, mut app) = window();
+        let model = app.model_input.clone();
+        app.apply_facts(
+            Facts {
+                native_context: Some(32_768),
+                kv_bytes_per_token: None,
+                thinks: Some(true),
+            },
+            &model,
+        );
+        // The budget of a model that thinks is 8192 tokens, and the window
+        // that holds them beside a prompt is 16K — which is above the
+        // positions this build supports. The window stays where this build
+        // can load it and the budget is brought below it, so the pair the
+        // fields start with is one that loads.
+        assert_eq!(app.context_input, "8192");
+        assert_eq!(app.max_tokens_input, "4096");
+        assert!(
+            parse_context(&app.context_input)
+                .expect("the field is a number")
+                .is_some_and(|context| context <= crate::tuning::ATTENTION_POSITION_CAP),
+            "the default window is one this build can load"
+        );
+    }
+
+    /// What was asked for of the last load of a model is not replaced by the
+    /// defaults of the file.
+    #[test]
+    fn the_facts_of_a_model_leave_what_was_asked_for_alone() {
+        let (_runtime, mut app) = window();
+        let model = app.model_input.clone();
+        crate::persist::remember_model_settings(
+            &mut app.settings,
+            &model,
+            Some(2048),
+            Some(512),
+            None,
+            None,
+            None,
+        );
+        // The fields show what was asked for of the last load of the model.
+        app.fields_of_model(&model);
+        app.apply_facts(
+            Facts {
+                native_context: Some(32_768),
+                kv_bytes_per_token: None,
+                thinks: Some(true),
+            },
+            &model,
+        );
+        assert_eq!(app.context_input, "2048");
+        assert_eq!(app.max_tokens_input, "512");
+    }
+
+    /// The prompt and the reply share the window, so a budget that is not
+    /// below the context is brought below it when the context shrinks.
+    #[test]
+    fn the_budget_is_brought_below_the_context_when_the_context_shrinks() {
+        let (_runtime, mut app) = window();
+        app.context_input = "4096".to_string();
+        app.max_tokens_input = "8192".to_string();
+        app.clamp_budget_to_context();
+        assert_eq!(app.max_tokens_input, "2048");
+
+        // No cap but the window stays what it is.
+        app.max_tokens_input = "-1".to_string();
+        app.clamp_budget_to_context();
+        assert_eq!(app.max_tokens_input, "-1");
+
+        // A budget that fits is left alone.
+        app.max_tokens_input = "512".to_string();
+        app.clamp_budget_to_context();
+        assert_eq!(app.max_tokens_input, "512");
+
+        // Nothing is known about the context, so nothing is clamped.
+        app.context_input = "auto".to_string();
+        app.max_tokens_input = "8192".to_string();
+        app.clamp_budget_to_context();
+        assert_eq!(app.max_tokens_input, "8192");
+    }
+
+    /// A pair the fields hold that cannot be honoured is refused by the load,
+    /// with both numbers in the reason.
+    #[test]
+    fn a_load_refuses_a_budget_that_is_not_below_its_context() {
+        let (_runtime, mut app) = window();
+        app.context_input = "4096".to_string();
+        app.max_tokens_input = "8192".to_string();
+        let reason = app.load_options().expect_err("the pair is refused");
+        assert!(reason.contains("8192"), "{reason}");
+        assert!(reason.contains("4096"), "{reason}");
+    }
+
+    /// The values of the calls are read from the fields, so they can be given
+    /// to a session that is already loaded.
+    #[test]
+    fn the_values_of_the_calls_are_read_from_the_fields() {
+        let (_runtime, mut app) = window();
+        app.max_tokens_input = "-1".to_string();
+        app.temperature_input = "0.7".to_string();
+        app.top_p_input = "0.9".to_string();
+
+        let defaults = app.call_defaults().expect("the fields are read");
+        assert_eq!(
+            defaults.max_tokens,
+            Some(crate::runtime::UNTIL_CONTEXT_FULL)
+        );
+        assert_eq!(defaults.temperature, Some(0.7));
+        assert_eq!(defaults.top_p, Some(0.9));
     }
 
     #[test]
@@ -2541,18 +3042,27 @@ mod tests {
     /// threshold must never keep a good value out.
     #[test]
     fn every_value_a_dropdown_offers_is_one_the_product_accepts() {
-        for choice in CONTEXT_CHOICES {
+        let facts = Facts::unknown();
+        let cap = crate::tuning::ATTENTION_POSITION_CAP;
+        for choice in choices::context_choices(&facts, None, cap) {
+            if !choice.enabled {
+                continue;
+            }
+            let Some(value) = choice.value.as_deref() else {
+                continue;
+            };
             let options = LoadOptions {
-                context: parse_context(choice).expect("the choice is read"),
+                context: parse_context(value).expect("the choice is read"),
                 ..LoadOptions::default()
             };
             options
                 .refusal()
                 .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
         }
-        for choice in MAX_TOKEN_CHOICES {
+        for choice in choices::budget_choices(None) {
+            let value = choice.value.as_deref().expect("the choice has a value");
             let options = LoadOptions {
-                max_tokens: parse_max_tokens(choice).expect("the choice is read"),
+                max_tokens: parse_max_tokens(value).expect("the choice is read"),
                 ..LoadOptions::default()
             };
             options
@@ -2687,8 +3197,8 @@ mod tests {
 
         // A model that was never loaded shows the defaults.
         app.fields_of_model("other");
-        assert_eq!(app.context_input, "auto");
-        assert_eq!(app.max_tokens_input, "512");
+        assert_eq!(app.context_input, "8192");
+        assert_eq!(app.max_tokens_input, "2048");
         assert_eq!(app.temperature_input, "0");
         assert_eq!(app.top_p_input, "1");
         assert_eq!(app.device_input, "auto");

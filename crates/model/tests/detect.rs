@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use gguf::{GgufModel, Value};
-use model::detect::{detect_file, detect_model, detect_path, Detection, ModelKind, Support};
+use model::detect::{
+    detect_file, detect_model, detect_path, has_think_tokens, Detection, ModelKind, Support,
+};
 use tempfile::tempdir;
 use testutil::{gguf_bytes, gguf_bytes_with_data, qwen3_fixture, TensorSpec};
 
@@ -942,4 +944,148 @@ fn detects_the_real_35b_mixture_of_experts_model() {
         }
         other => panic!("expected a hybrid model, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------
+// The context a model was trained for, and what its cache costs.
+// ---------------------------------------------------------------------
+
+/// The metadata of a model whose cache can be counted: `layers` blocks, of
+/// which the ones `recurrent` marks are not attention blocks.
+fn cache_kv(
+    arch: &str,
+    layers: u32,
+    kv_heads: u32,
+    key_length: u32,
+    value_length: u32,
+    recurrent: Option<&[bool]>,
+) -> Vec<(&'static str, Value)> {
+    let key = |suffix: &str| -> &'static str {
+        Box::leak(format!("{arch}.{suffix}").into_boxed_str())
+    };
+    let mut kv = vec![
+        ("general.architecture", Value::String(arch.to_owned())),
+        ("general.alignment", Value::U32(32)),
+        (key("block_count"), Value::U32(layers)),
+        (key("embedding_length"), Value::U32(64)),
+        (key("feed_forward_length"), Value::U32(128)),
+        (key("attention.head_count"), Value::U32(4)),
+        (key("attention.head_count_kv"), Value::U32(kv_heads)),
+        (key("attention.key_length"), Value::U32(key_length)),
+        (key("attention.value_length"), Value::U32(value_length)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+    ];
+    if let Some(flags) = recurrent {
+        kv.push((
+            key("attention.recurrent_layers"),
+            Value::Array(flags.iter().map(|flag| Value::Bool(*flag)).collect()),
+        ));
+    }
+    kv
+}
+
+/// The tensors of one attention block.
+fn attention_block(index: usize) -> Vec<TensorSpec> {
+    vec![
+        spec(&format!("blk.{index}.attn_norm.weight"), &[64]),
+        spec(&format!("blk.{index}.attn_q.weight"), &[64, 64]),
+        spec(&format!("blk.{index}.attn_k.weight"), &[64, 32]),
+        spec(&format!("blk.{index}.attn_v.weight"), &[64, 32]),
+        spec(&format!("blk.{index}.attn_output.weight"), &[64, 64]),
+        spec(&format!("blk.{index}.ffn_norm.weight"), &[64]),
+        spec(&format!("blk.{index}.ffn_gate.weight"), &[64, 128]),
+        spec(&format!("blk.{index}.ffn_up.weight"), &[64, 128]),
+        spec(&format!("blk.{index}.ffn_down.weight"), &[128, 64]),
+    ]
+}
+
+#[test]
+fn the_context_a_model_was_trained_for_is_read_from_its_metadata() {
+    let mut kv = cache_kv("qwen3", 1, 2, 16, 16, None);
+    kv.push(("qwen3.context_length", Value::U32(32_768)));
+    let detection = detect_bytes(&kv, &dense_tensors());
+    assert_eq!(detection.facts.context_length, Some(32_768));
+}
+
+#[test]
+fn a_model_that_does_not_say_its_context_has_none() {
+    let detection = detect_bytes(&cache_kv("qwen3", 1, 2, 16, 16, None), &dense_tensors());
+    assert_eq!(detection.facts.context_length, None);
+}
+
+#[test]
+fn every_layer_of_a_dense_model_keeps_a_cache() {
+    let detection = detect_bytes(&cache_kv("qwen3", 1, 2, 16, 16, None), &dense_tensors());
+    assert_eq!(detection.attention_layers(), Some(1));
+    // 1 layer x 2 kv heads x (16 keys + 16 values) x 2 bytes.
+    assert_eq!(detection.kv_bytes_per_token(), Some(128));
+}
+
+#[test]
+fn only_the_attention_layers_of_a_hybrid_keep_a_cache() {
+    // Three blocks: one gated delta net and two attention blocks.
+    let mut kv = cache_kv("qwen3", 3, 2, 16, 16, Some(&[true, false, false]));
+    kv.push(("qwen3.ssm.inner_size", Value::U32(64)));
+    let mut tensors = vec![
+        spec("token_embd.weight", &[64, 32]),
+        spec("blk.0.ssm_out.weight", &[64, 64]),
+        spec("output_norm.weight", &[64]),
+        spec("output.weight", &[64, 32]),
+    ];
+    tensors.extend(attention_block(1));
+    tensors.extend(attention_block(2));
+    let detection = detect_bytes(&kv, &tensors);
+    assert!(
+        matches!(detection.kind, ModelKind::Hybrid { .. }),
+        "the model is a hybrid: {:?}",
+        detection.kind
+    );
+    assert_eq!(detection.attention_layers(), Some(2));
+    assert_eq!(detection.kv_bytes_per_token(), Some(256));
+}
+
+#[test]
+fn a_model_that_does_not_say_how_wide_its_cache_is_has_no_cost() {
+    let kv = cache_kv("qwen3", 1, 2, 16, 16, None)
+        .into_iter()
+        .filter(|(key, _)| !key.ends_with("attention.key_length"))
+        .collect::<Vec<_>>();
+    let detection = detect_bytes(&kv, &dense_tensors());
+    assert_eq!(detection.kv_bytes_per_token(), None);
+}
+
+#[test]
+fn a_vocabulary_that_holds_the_think_tokens_is_read() {
+    let vocabulary = |items: &[&str]| {
+        Value::Array(
+            items
+                .iter()
+                .map(|token| Value::String((*token).to_owned()))
+                .collect(),
+        )
+    };
+    let metadata_of = |tokens: Option<Value>| {
+        let mut kv = vec![("general.architecture", Value::String("qwen3".to_owned()))];
+        if let Some(tokens) = tokens {
+            kv.push(("tokenizer.ggml.tokens", tokens));
+        }
+        let file = gguf::parse(&gguf_bytes(&kv, &[])).unwrap();
+        file.metadata
+    };
+
+    assert_eq!(
+        has_think_tokens(&metadata_of(Some(vocabulary(&["a", "<think>", "b", "</think>"])))),
+        Some(true)
+    );
+    // One of the two is not a thought that can be opened and closed.
+    assert_eq!(
+        has_think_tokens(&metadata_of(Some(vocabulary(&["a", "<think>", "b"])))),
+        Some(false)
+    );
+    assert_eq!(
+        has_think_tokens(&metadata_of(Some(vocabulary(&["a", "b"])))),
+        Some(false)
+    );
+    // A file with no vocabulary says nothing about it.
+    assert_eq!(has_think_tokens(&metadata_of(None)), None);
 }
