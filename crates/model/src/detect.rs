@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use gguf::{GgufFile, GgufModel, Metadata, TensorInfo, Value};
+use gguf::{GgufFile, GgufModel, Metadata, TensorFault, TensorInfo, Value};
 use quant::GgmlType;
 
 use crate::behaviour::behaviour_problems;
@@ -229,34 +229,45 @@ impl Detection {
 /// The tensor list is read straight from the file header, so a model that
 /// uses a tensor type this build cannot decode is still detected.
 pub fn detect_file(file: &GgufFile) -> Detection {
-    detect_inner(&file.metadata, Some(&file.tensors))
+    detect_inner(&file.metadata, Some(&file.tensors), &[])
 }
 
 /// Detects what a model opened for inference holds.
 ///
-/// The tensor names are read through the model's tensor list.  When that list
-/// cannot be read -- some models carry a tensor type this build does not know
-/// -- the detection falls back to the metadata alone and says so in its
-/// notes.
+/// The tensor headers are read straight from every shard the model was opened
+/// with, whatever the type of each tensor is, so a model that holds a
+/// quantisation this build does not decode is still read, its roles are still
+/// checked, and the refusal names the quantisation. The data of each tensor is
+/// measured against the file it sits in, so a file that was cut short is said
+/// so rather than called whole.
 ///
 /// The role check is complete only when every shard of the model has been
 /// read: a shard can carry a role the first shard does not, and a model whose
-/// later shard holds one is not a model this build runs.  This reads every
-/// shard the model was opened with; `detect_path` reads the first shard
-/// alone.
+/// later shard holds one is not a model this build runs. `detect_path` reads
+/// the first shard alone.
 pub fn detect_model(model: &GgufModel) -> Detection {
-    match model.tensors() {
-        Ok(tensors) => {
-            let infos: Vec<TensorInfo> = tensors.into_iter().map(|t| t.info.clone()).collect();
-            detect_inner(model.metadata(), Some(&infos))
-        }
-        Err(err) => {
-            let mut detection = detect_inner(model.metadata(), None);
-            detection.notes.push(format!(
-                "the tensor list could not be read ({err}); the detection used the metadata alone"
-            ));
-            detection
-        }
+    let infos: Vec<TensorInfo> = model.tensor_infos().into_iter().cloned().collect();
+    let faults: Vec<String> = model
+        .unreadable_tensors()
+        .into_iter()
+        .map(|(info, fault)| fault_clause(info, fault))
+        .collect();
+    detect_inner(model.metadata(), Some(&infos), &faults)
+}
+
+/// The clause that says why the data of one tensor cannot be read.
+fn fault_clause(info: &TensorInfo, fault: TensorFault) -> String {
+    match fault {
+        TensorFault::Truncated { offset, len, file_len } => format!(
+            "the file ends before the tensor {} does: the tensor starts at byte {offset} and is \
+             {len} bytes long, and the file holds {file_len} bytes",
+            info.name
+        ),
+        TensorFault::NotBlockAligned { count, block } => format!(
+            "the tensor {} holds {count} elements, which is not a multiple of the block of {block} \
+             of its type, so its length cannot be said",
+            info.name
+        ),
     }
 }
 
@@ -953,7 +964,11 @@ fn decodable_label() -> String {
 }
 
 /// The whole detection.
-fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>) -> Detection {
+///
+/// `faults` are the tensors whose data the file cannot hold, as clauses: the
+/// detection of a file read through a model says them, and the detection of a
+/// header read on its own has none to say.
+fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>, faults: &[String]) -> Detection {
     let mut notes: Vec<String> = Vec::new();
     let mut contradictions: Vec<Contradiction> = Vec::new();
 
@@ -1195,6 +1210,7 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>) -> Detection {
         &contradictions,
         &gate,
         undecodable.as_deref(),
+        faults,
     );
 
     Detection {
@@ -1506,12 +1522,14 @@ fn support_for(
     contradictions: &[Contradiction],
     gate: &RoleGate,
     undecodable: Option<&str>,
+    faults: &[String],
 ) -> Support {
     let refused = architecture.is_none()
         || undecodable.is_some()
         || !contradictions.is_empty()
         || !gate.components.is_empty()
-        || !gate.problems.is_empty();
+        || !gate.problems.is_empty()
+        || !faults.is_empty();
     if !refused {
         return Support::Supported;
     }
@@ -1563,6 +1581,7 @@ fn support_for(
         ));
     }
     clauses.extend(gate.problems.iter().cloned());
+    clauses.extend(faults.iter().cloned());
     clauses.push(format!("it runs {RUNS_CLAUSE}"));
     clauses.push(ROTARY_CLAUSE.to_owned());
 

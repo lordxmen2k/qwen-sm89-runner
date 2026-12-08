@@ -7,7 +7,7 @@ mod tensor;
 
 pub use error::GgufError;
 pub use metadata::{Metadata, Value};
-pub use model::{GgufModel, TensorRef};
+pub use model::{GgufModel, TensorFault, TensorRef};
 pub use shard::{align_up, Shard};
 pub use tensor::TensorInfo;
 

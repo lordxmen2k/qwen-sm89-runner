@@ -170,8 +170,12 @@ metadata: a model is detected from the header of its file and refused before
 anything is opened, planned or moved onto the card, with the reason — what the
 model is, which components this build does not run (with how many blocks carry
 each and one tensor that carries it), which blocks are missing an attention
-tensor, and what this build runs. A quantisation this build does not decode is
-named — `IQ3_S`, `IQ1_M` — and never reported as a bare id.
+tensor, and what this build runs. The tensor headers are read whatever the type
+of each tensor is, so a model that holds a quantisation this build does not
+decode is still read, its roles are still checked, and the refusal names every
+quantisation it holds — `IQ3_S`, `IQ1_M` — and never reports a bare id. A file
+that was cut short is refused by the tensor that runs past its end, and a
+tensor that is not a whole number of blocks is refused for that.
 
 The one thing the tensors cannot say is how the queries and keys are rotated,
 because llama.cpp decides that from the name of the architecture. This build
@@ -373,13 +377,17 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-613 passed, 0 failed, 44 ignored at the last code change. The ignored tests need
-a card and the NVIDIA driver, or the real 35B model. One of them can be run on
-purpose:
+624 passed, 0 failed, 45 ignored at the last code change. The ignored tests need
+a card and the NVIDIA driver, the real 35B model, or the models directory of
+this machine. Two of them can be run on purpose:
 
 ```powershell
 cargo test -p model --test detect -- --ignored
+cargo test -p model --test models_on_disk -- --ignored --nocapture
 ```
+
+The second reads every `.gguf` file under the models directory and holds that
+each one is read and judged for a reason that names what is wrong.
 
 ---
 
