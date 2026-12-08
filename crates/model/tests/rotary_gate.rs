@@ -43,9 +43,8 @@ fn dense_block() -> Vec<TensorSpec> {
 
 /// The keys of a model of `arch`, under its own namespace.
 fn keys_of(arch: &str) -> Vec<(&'static str, Value)> {
-    let key = |suffix: &str| -> &'static str {
-        Box::leak(format!("{arch}.{suffix}").into_boxed_str())
-    };
+    let key =
+        |suffix: &str| -> &'static str { Box::leak(format!("{arch}.{suffix}").into_boxed_str()) };
     vec![
         ("general.architecture", Value::String(arch.to_owned())),
         ("general.alignment", Value::U32(32)),
@@ -92,17 +91,35 @@ fn a_model_whose_convention_this_build_runs_is_supported() {
 /// this build implements is refused, and the refusal names the convention.
 #[test]
 fn a_model_whose_convention_this_build_does_not_run_is_refused_by_name() {
-    let model = model_of("qwen4exp", &[]);
+    let model = model_of("qwen2vl", &[]);
     let detection = detect_model(&model);
     assert!(!detection.can_run());
     let reason = detection.refusal_reason().unwrap();
     assert!(
-        reason.contains("IMROPE"),
+        reason.contains("MROPE"),
         "the refusal names the convention: {reason}"
     );
     assert!(
-        reason.contains("qwen4exp"),
+        reason.contains("qwen2vl"),
         "the refusal names the architecture: {reason}"
+    );
+}
+
+/// A text model of an architecture that rotates with interleaved multi-modal
+/// positions is not refused for its convention: a text token carries the
+/// position of the sequence on the first three axes and zero on the fourth,
+/// which is a rotation this build follows section by section.
+///
+/// The model here is refused for its blocks, which are not the blocks of that
+/// architecture; what it is not refused for is the way it rotates.
+#[test]
+fn a_text_model_of_an_imrope_architecture_is_not_refused_for_its_convention() {
+    let model = model_of("qwen4exp", &[]);
+    let detection = detect_model(&model);
+    let reason = detection.refusal_reason().unwrap();
+    assert!(
+        !reason.contains("IMROPE"),
+        "the rotary gate does not refuse a text model of this architecture: {reason}"
     );
 }
 
@@ -155,7 +172,12 @@ fn the_multi_modal_sections_decide_the_refusal() {
         "bailingmoe3",
         &[(
             key("rope.dimension_sections"),
-            Value::Array(vec![Value::I32(4), Value::I32(4), Value::I32(0), Value::I32(0)]),
+            Value::Array(vec![
+                Value::I32(4),
+                Value::I32(4),
+                Value::I32(0),
+                Value::I32(0),
+            ]),
         )],
     );
     let detection = detect_model(&multimodal);
@@ -166,15 +188,11 @@ fn the_multi_modal_sections_decide_the_refusal() {
 /// YaRN is refused, and the refusal says the scaling is the reason.
 #[test]
 fn a_model_that_scales_with_yarn_is_refused() {
-    let key = |suffix: &str| -> &'static str {
-        Box::leak(format!("qwen3.{suffix}").into_boxed_str())
-    };
+    let key =
+        |suffix: &str| -> &'static str { Box::leak(format!("qwen3.{suffix}").into_boxed_str()) };
     let model = model_of(
         "qwen3",
-        &[(
-            key("rope.scaling.type"),
-            Value::String("yarn".into()),
-        )],
+        &[(key("rope.scaling.type"), Value::String("yarn".into()))],
     );
     let detection = detect_model(&model);
     assert!(!detection.can_run());
@@ -185,9 +203,8 @@ fn a_model_that_scales_with_yarn_is_refused() {
 /// Linear scaling is implemented, so a model that asks for it runs.
 #[test]
 fn a_model_that_scales_linearly_runs() {
-    let key = |suffix: &str| -> &'static str {
-        Box::leak(format!("qwen3.{suffix}").into_boxed_str())
-    };
+    let key =
+        |suffix: &str| -> &'static str { Box::leak(format!("qwen3.{suffix}").into_boxed_str()) };
     let model = model_of(
         "qwen3",
         &[

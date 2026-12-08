@@ -258,7 +258,11 @@ pub fn detect_model(model: &GgufModel) -> Detection {
 /// The clause that says why the data of one tensor cannot be read.
 fn fault_clause(info: &TensorInfo, fault: TensorFault) -> String {
     match fault {
-        TensorFault::Truncated { offset, len, file_len } => format!(
+        TensorFault::Truncated {
+            offset,
+            len,
+            file_len,
+        } => format!(
             "the file ends before the tensor {} does: the tensor starts at byte {offset} and is \
              {len} bytes long, and the file holds {file_len} bytes",
             info.name
@@ -293,6 +297,15 @@ enum RoleGroup {
     DenseFeedForward,
     /// The mixture-of-experts feed-forward of a block.
     Experts,
+    /// The mixer that collapses and scatters the parallel residual streams of
+    /// a hyper-connection block.
+    HyperConnection,
+    /// The gated delta net that mixes tokens on a linear layer.
+    LinearAttention,
+    /// The indexer that picks the cells a sparse attention attends to.
+    Indexer,
+    /// The n-gram embedding one layer of a model may carry.
+    Ple,
 }
 
 impl RoleGroup {
@@ -307,9 +320,25 @@ impl RoleGroup {
             RoleGroup::Attention => "attention",
             RoleGroup::DenseFeedForward => "dense",
             RoleGroup::Experts => "mixture-of-experts",
+            RoleGroup::HyperConnection => "hyper-connection",
+            RoleGroup::LinearAttention => "linear",
+            RoleGroup::Indexer => "indexer",
+            RoleGroup::Ple => "n-gram",
         }
     }
 }
+
+/// Every group of a block, which is what the clause has to name.
+#[cfg(test)]
+const BLOCK_GROUPS: &[RoleGroup] = &[
+    RoleGroup::Attention,
+    RoleGroup::DenseFeedForward,
+    RoleGroup::Experts,
+    RoleGroup::HyperConnection,
+    RoleGroup::LinearAttention,
+    RoleGroup::Indexer,
+    RoleGroup::Ple,
+];
 
 /// One tensor role this build runs.
 struct SupportedRole {
@@ -451,7 +480,250 @@ const SUPPORTED_ROLES: &[SupportedRole] = &[
         group: RoleGroup::Experts,
         required: false,
     },
+    // The hyper-connection mixers of a block, which stand in place of the layer
+    // norms a classic block carries.
+    SupportedRole {
+        role: "hc_attn_norm",
+        group: RoleGroup::HyperConnection,
+        required: true,
+    },
+    SupportedRole {
+        role: "hc_attn_up",
+        group: RoleGroup::HyperConnection,
+        required: true,
+    },
+    SupportedRole {
+        role: "hc_attn_down_inject",
+        group: RoleGroup::HyperConnection,
+        required: true,
+    },
+    SupportedRole {
+        role: "hc_ffn_norm",
+        group: RoleGroup::HyperConnection,
+        required: true,
+    },
+    SupportedRole {
+        role: "hc_ffn_up",
+        group: RoleGroup::HyperConnection,
+        required: true,
+    },
+    SupportedRole {
+        role: "hc_ffn_down_inject",
+        group: RoleGroup::HyperConnection,
+        required: true,
+    },
+    // The head mixer of a hyper-connection model, which is its output norm.
+    SupportedRole {
+        role: "output_hc_norm",
+        group: RoleGroup::Global,
+        required: false,
+    },
+    SupportedRole {
+        role: "output_hc_down",
+        group: RoleGroup::Global,
+        required: false,
+    },
+    SupportedRole {
+        role: "output_hc_up",
+        group: RoleGroup::Global,
+        required: false,
+    },
+    // The gated delta net of a linear layer.
+    SupportedRole {
+        role: "attn_qkv_gate",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    SupportedRole {
+        role: "ssm_beta_alpha",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    SupportedRole {
+        role: "ssm_conv1d",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    SupportedRole {
+        role: "ssm_out",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    SupportedRole {
+        role: "ssm_norm",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    SupportedRole {
+        role: "ssm_a",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    SupportedRole {
+        role: "ssm_dt",
+        group: RoleGroup::LinearAttention,
+        required: true,
+    },
+    // The indexer of a sparse attention layer.
+    SupportedRole {
+        role: "indexer.q_proj",
+        group: RoleGroup::Indexer,
+        required: true,
+    },
+    SupportedRole {
+        role: "indexer.k_proj",
+        group: RoleGroup::Indexer,
+        required: true,
+    },
+    SupportedRole {
+        role: "indexer.q_norm",
+        group: RoleGroup::Indexer,
+        required: true,
+    },
+    SupportedRole {
+        role: "indexer.k_norm",
+        group: RoleGroup::Indexer,
+        required: true,
+    },
+    // The n-gram embedding of the one layer that carries it, and the table it
+    // reads out of.
+    SupportedRole {
+        role: "ple_key",
+        group: RoleGroup::Ple,
+        required: true,
+    },
+    SupportedRole {
+        role: "ple_value",
+        group: RoleGroup::Ple,
+        required: true,
+    },
+    SupportedRole {
+        role: "ple_conv1d",
+        group: RoleGroup::Ple,
+        required: true,
+    },
+    SupportedRole {
+        role: "ple_norm_key",
+        group: RoleGroup::Ple,
+        required: true,
+    },
+    SupportedRole {
+        role: "ple_norm_query",
+        group: RoleGroup::Ple,
+        required: true,
+    },
+    SupportedRole {
+        role: "ple_norm_conv",
+        group: RoleGroup::Ple,
+        required: true,
+    },
+    SupportedRole {
+        role: "per_layer_token_embd",
+        group: RoleGroup::Global,
+        required: false,
+    },
 ];
+
+/// The roles whose tensor name does not end in `.weight`.
+///
+/// A gated delta net stores the decay of its heads and the bias of its time
+/// step under names of their own, and both are tensors this build runs.
+const BARE_ROLES: &[(&str, &str)] = &[("ssm_a", "ssm_a"), ("ssm_dt", "ssm_dt.bias")];
+
+/// The roles every trunk block of a qwen4exp model carries, whatever mixes its
+/// tokens.
+const QWEN4EXP_BLOCK_ROLES: &[&str] = &[
+    "hc_attn_norm",
+    "hc_attn_up",
+    "hc_attn_down_inject",
+    "hc_ffn_norm",
+    "hc_ffn_up",
+    "hc_ffn_down_inject",
+];
+
+/// The roles of a qwen4exp block that mixes its tokens with a sparse attention.
+const QWEN4EXP_FULL_ROLES: &[&str] = &[
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_q_norm",
+    "attn_k_norm",
+    "attn_output",
+    "indexer.q_proj",
+    "indexer.k_proj",
+    "indexer.q_norm",
+    "indexer.k_norm",
+];
+
+/// The roles of a qwen4exp block that mixes its tokens with a gated delta net.
+const QWEN4EXP_LINEAR_ROLES: &[&str] = &[
+    "attn_qkv_gate",
+    "ssm_beta_alpha",
+    "ssm_conv1d",
+    "ssm_out",
+    "ssm_norm",
+    "ssm_a",
+    "ssm_dt",
+];
+
+/// Whether an architecture is one this build runs through a path of its own.
+fn is_qwen4exp(arch: Option<&str>) -> bool {
+    arch == Some(crate::qwen4exp::ARCH)
+}
+
+/// How many blocks of the file a forward pass reads.
+///
+/// A qwen4exp file declares the blocks of its multi-token-prediction head as
+/// blocks of the model, and a forward pass reads the trunk alone: the head is
+/// speculative decoding, and a model that carries one is still a model this
+/// build runs.
+fn trunk_blocks(md: &Metadata, arch: Option<&str>, block_count: usize) -> usize {
+    if !is_qwen4exp(arch) {
+        return block_count;
+    }
+    let nextn = md
+        .get(&format!("{}.nextn_predict_layers", crate::qwen4exp::ARCH))
+        .and_then(count_value)
+        .unwrap_or(0);
+    block_count.saturating_sub(nextn)
+}
+
+/// How many blocks of the file a forward pass reads.
+///
+/// `usize::MAX` when the metadata does not say how many blocks the model has:
+/// every block the file names is then a block of the trunk.
+fn trunk_of(md: &Metadata, arch: Option<&str>) -> usize {
+    match arch
+        .and_then(|a| md.get(&format!("{a}.block_count")))
+        .and_then(count_value)
+    {
+        Some(count) => trunk_blocks(md, arch, count),
+        None => usize::MAX,
+    }
+}
+
+/// The roles a block is short of, when the block is a qwen4exp one.
+fn qwen4exp_missing(roles: Option<&BTreeSet<String>>) -> Vec<&'static str> {
+    let has = |role: &str| roles.is_some_and(|set| set.contains(role));
+    let mut missing: Vec<&'static str> = QWEN4EXP_BLOCK_ROLES
+        .iter()
+        .filter(|role| !has(role))
+        .copied()
+        .collect();
+    let full = QWEN4EXP_FULL_ROLES.iter().all(|role| has(role));
+    let linear = QWEN4EXP_LINEAR_ROLES.iter().all(|role| has(role));
+    if !full && !linear {
+        // A block that mixes its tokens neither way is short of both: say so
+        // with the roles of one of them, and not with forty names.
+        missing.extend(
+            QWEN4EXP_LINEAR_ROLES
+                .iter()
+                .filter(|role| !has(role))
+                .copied(),
+        );
+    }
+    missing
+}
 
 /// What this build runs, as one clause.
 ///
@@ -461,12 +733,15 @@ const SUPPORTED_ROLES: &[SupportedRole] = &[
 /// two together: a group this build gains makes the test fail until the
 /// clause names it.
 const RUNS_CLAUSE: &str =
-    "models whose blocks are attention plus a dense or a mixture-of-experts feed-forward";
+    "models whose blocks are attention plus a dense or a mixture-of-experts feed-forward, and \
+     qwen4exp blocks whose hyper-connection mixers feed a mixture-of-experts feed-forward and \
+     whose token mixer is attention or linear, with an indexer on the attention layers and an \
+     n-gram embedding on the layer that carries one";
 
 /// What this build does to the queries and keys of such a model, as one clause.
 const ROTARY_CLAUSE: &str =
-    "it rotates their queries and keys with the normal or the NeoX convention, and scales the \
-     rotation linearly at most";
+    "it rotates their queries and keys with the normal, the NeoX or the interleaved multi-modal \
+     convention, the last for text tokens alone, and scales the rotation linearly at most";
 
 /// Metadata key families that mean "this layer is not an attention layer".
 ///
@@ -551,6 +826,24 @@ fn read_int(md: &Metadata, key: &str) -> IntRead {
             }
         }
         Some(_) => IntRead::Malformed,
+    }
+}
+
+/// The count a metadata value holds, whatever integer type it is stored as.
+///
+/// A value that is not an integer, or one that does not fit, is no count at
+/// all: the caller is told nothing rather than told a wrong number.
+fn count_value(value: &Value) -> Option<usize> {
+    match value {
+        Value::U8(v) => Some(usize::from(*v)),
+        Value::U16(v) => Some(usize::from(*v)),
+        Value::U32(v) => Some(*v as usize),
+        Value::U64(v) => usize::try_from(*v).ok(),
+        Value::I8(v) => usize::try_from(*v).ok(),
+        Value::I16(v) => usize::try_from(*v).ok(),
+        Value::I32(v) => usize::try_from(*v).ok(),
+        Value::I64(v) => usize::try_from(*v).ok(),
+        _ => None,
     }
 }
 
@@ -684,6 +977,26 @@ fn role_group(role: &str) -> Option<RoleGroup> {
         .map(|r| r.group)
 }
 
+/// Whether a role belongs to the shape of a qwen4exp block.
+///
+/// These roles are in the table because a qwen4exp model needs them, and this
+/// build runs them in a model of that architecture alone: a file of another
+/// architecture that carries `hc_attn_up` or `per_layer_token_embd` is not a
+/// model this build knows how to run, and saying that it is would be a refusal
+/// that never comes.
+fn is_qwen4exp_role(role: &str, group: RoleGroup) -> bool {
+    matches!(
+        group,
+        RoleGroup::HyperConnection
+            | RoleGroup::LinearAttention
+            | RoleGroup::Indexer
+            | RoleGroup::Ple
+    ) || matches!(
+        role,
+        "output_hc_norm" | "output_hc_down" | "output_hc_up" | "per_layer_token_embd"
+    )
+}
+
 /// The role of a tensor, and whether this build runs it.
 ///
 /// A block tensor is named `blk.<i>.<role>.weight` and a global tensor is
@@ -691,16 +1004,29 @@ fn role_group(role: &str) -> Option<RoleGroup> {
 /// not have that shape -- a bias, a name with two parts in it, a name this
 /// build has never heard of -- keeps the whole of itself as its role, and
 /// such a role is not one this build runs.
-fn tensor_component(name: &str) -> TensorComponent {
+///
+/// `qwen4exp` says whether the file is a model of that architecture: the roles
+/// of a qwen4exp block are run in a model of that architecture alone.
+fn tensor_component(name: &str, qwen4exp: bool) -> TensorComponent {
     let mut parts = name.split('.');
     if parts.next() == Some("blk") {
         let index = parts.next().and_then(|i| i.parse::<u32>().ok());
         let rest: Vec<&str> = parts.collect();
         if index.is_some() && !rest.is_empty() {
             let rest = rest.join(".");
-            let role = rest.strip_suffix(".weight").unwrap_or(&rest);
-            let runs = rest.ends_with(".weight")
-                && matches!(role_group(role), Some(group) if group != RoleGroup::Global);
+            // A role is named by its tensor: `<role>.weight` for almost all of
+            // them, and the two names of [`BARE_ROLES`] for the ones a gated
+            // delta net stores under a name of their own.
+            let role = match rest.strip_suffix(".weight") {
+                Some(role) => role,
+                None => match BARE_ROLES.iter().find(|(_, bare)| *bare == rest) {
+                    Some((role, _)) => *role,
+                    None => return TensorComponent::Unsupported(rest),
+                },
+            };
+            let runs = matches!(role_group(role), Some(group)
+                if group != RoleGroup::Global
+                    && (qwen4exp || !is_qwen4exp_role(role, group)));
             return if runs {
                 TensorComponent::Supported(role.to_owned())
             } else {
@@ -710,7 +1036,9 @@ fn tensor_component(name: &str) -> TensorComponent {
         return TensorComponent::Unsupported(name.to_owned());
     }
     let role = name.strip_suffix(".weight").unwrap_or(name);
-    let runs = name.ends_with(".weight") && role_group(role) == Some(RoleGroup::Global);
+    let runs = name.ends_with(".weight")
+        && role_group(role) == Some(RoleGroup::Global)
+        && (qwen4exp || !is_qwen4exp_role(role, RoleGroup::Global));
     if runs {
         TensorComponent::Supported(role.to_owned())
     } else {
@@ -731,7 +1059,11 @@ struct BlockEvidence {
 }
 
 /// Reads the block layout out of the tensor names.
-fn read_block_tensors(tensors: &[TensorInfo]) -> BlockEvidence {
+///
+/// Only the blocks of the trunk are counted: the blocks of a prediction head
+/// are not blocks a forward pass reads, and counting them would report a
+/// number of attention layers the model does not have.
+fn read_block_tensors(tensors: &[TensorInfo], trunk: usize) -> BlockEvidence {
     let mut other: Vec<u32> = Vec::new();
     let mut attention: Vec<u32> = Vec::new();
     let mut has_attention = false;
@@ -742,7 +1074,11 @@ fn read_block_tensors(tensors: &[TensorInfo]) -> BlockEvidence {
         let is_other = NON_ATTENTION_TENSOR_PREFIXES
             .iter()
             .any(|p| role.starts_with(p));
-        let is_attention = role.starts_with("attn");
+        // A gated delta net names its merged projection `attn_qkv_gate`, and
+        // the role table is what says that this is a linear layer and not an
+        // attention one.
+        let is_attention =
+            role.starts_with("attn") && role_group(role) != Some(RoleGroup::LinearAttention);
         if is_attention {
             has_attention = true;
         }
@@ -753,6 +1089,9 @@ fn read_block_tensors(tensors: &[TensorInfo]) -> BlockEvidence {
             Some(b) => b,
             None => continue,
         };
+        if (block as usize) >= trunk {
+            continue;
+        }
         if is_other {
             if !other.contains(&block) {
                 other.push(block);
@@ -999,8 +1338,9 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>, faults: &[String]
             shapes_disagree: false,
         },
     };
+    let trunk = trunk_of(md, architecture.as_deref());
     let block_evidence = match tensors {
-        Some(list) => read_block_tensors(list),
+        Some(list) => read_block_tensors(list, trunk),
         None => BlockEvidence {
             other_blocks: 0,
             attention_blocks: 0,
@@ -1115,7 +1455,17 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>, faults: &[String]
         None => false,
     };
     let recurrent_layers = match architecture.as_deref() {
-        Some(arch) => read_recurrent_layers(md, arch),
+        Some(arch) => read_recurrent_layers(md, arch).map(|mut flags| {
+            // The flags of a prediction head are not the flags of a layer a
+            // forward pass reads.  The flags of any other architecture are
+            // left as the file states them: the flags say how many layers
+            // there are, and the metadata of a block count is not a reason to
+            // cut them short.
+            if is_qwen4exp(architecture.as_deref()) {
+                flags.truncate(trunk);
+            }
+            flags
+        }),
         None => None,
     };
     let has_attention = attention_metadata || block_evidence.has_attention;
@@ -1259,21 +1609,31 @@ fn role_gate(
     let mut block_roles: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     let mut problems: Vec<String> = Vec::new();
 
+    // A block beyond the trunk is not a block a forward pass reads, so what it
+    // carries is neither a role this build runs nor a reason to refuse it.
+    let trunk = trunk_of(md, architecture);
+
     match tensors {
         Some(list) => {
+            let qwen4exp = is_qwen4exp(architecture);
             for t in list {
-                match tensor_component(&t.name) {
+                let block = block_index(&t.name);
+                if block.is_some_and(|b| (b as usize) >= trunk) {
+                    continue;
+                }
+                match tensor_component(&t.name, qwen4exp) {
                     TensorComponent::Supported(role) => {
-                        if let Some(block) = block_index(&t.name) {
+                        if let Some(block) = block {
                             block_roles.entry(block).or_default().insert(role);
                         }
                     }
                     TensorComponent::Unsupported(role) => {
-                        let evidence = components.entry(role).or_insert_with(|| ComponentEvidence {
-                            blocks: BTreeSet::new(),
-                            example: t.name.clone(),
-                        });
-                        if let Some(block) = block_index(&t.name) {
+                        let evidence =
+                            components.entry(role).or_insert_with(|| ComponentEvidence {
+                                blocks: BTreeSet::new(),
+                                example: t.name.clone(),
+                            });
+                        if let Some(block) = block {
                             evidence.blocks.insert(block);
                         }
                     }
@@ -1300,16 +1660,26 @@ fn role_gate(
         // together, so that a model of forty blocks does not print forty
         // clauses.
         if let Some(count) = block_count {
+            let qwen4exp = is_qwen4exp(architecture);
             let mut short: Vec<(Vec<&str>, Vec<u32>)> = Vec::new();
             let mut without_feed_forward: Vec<u32> = Vec::new();
-            for index in 0..count {
+            // The blocks of a prediction head are not blocks a forward pass
+            // reads, so they are not asked for anything.
+            for index in 0..(count as usize).min(trunk) as u32 {
                 let roles = block_roles.get(&index);
-                let missing: Vec<&str> = SUPPORTED_ROLES
-                    .iter()
-                    .filter(|r| r.group == RoleGroup::Attention && r.required)
-                    .filter(|r| !roles.is_some_and(|s| s.contains(r.role)))
-                    .map(|r| r.role)
-                    .collect();
+                // A qwen4exp block is short of the roles of its own shape; a
+                // block of any other architecture is short of the attention
+                // roles of a classic block.
+                let missing: Vec<&str> = if qwen4exp {
+                    qwen4exp_missing(roles)
+                } else {
+                    SUPPORTED_ROLES
+                        .iter()
+                        .filter(|r| r.group == RoleGroup::Attention && r.required)
+                        .filter(|r| !roles.is_some_and(|s| s.contains(r.role)))
+                        .map(|r| r.role)
+                        .collect()
+                };
                 if !missing.is_empty() {
                     match short.iter_mut().find(|(set, _)| *set == missing) {
                         Some((_, blocks)) => blocks.push(index),
@@ -1323,15 +1693,18 @@ fn role_gate(
                 }
             }
 
+            // The roles a qwen4exp block is short of are not all attention
+            // roles, so the clause does not call them that.
+            let group_word = if qwen4exp {
+                "block"
+            } else {
+                RoleGroup::Attention.label()
+            };
             for (missing, blocks) in short {
                 let tensors = if missing.len() == 1 {
-                    format!("the {} tensor {}", RoleGroup::Attention.label(), missing[0])
+                    format!("the {group_word} tensor {}", missing[0])
                 } else {
-                    format!(
-                        "the {} tensors {}",
-                        RoleGroup::Attention.label(),
-                        missing.join(", ")
-                    )
+                    format!("the {group_word} tensors {}", missing.join(", "))
                 };
                 problems.push(block_clause(
                     &blocks,
@@ -1399,8 +1772,15 @@ fn rotary_problems(md: &Metadata, architecture: Option<&str>) -> Vec<String> {
         }
     };
 
+    // IMROPE is implemented for a text token, and a qwen4exp file is a text
+    // model: a text token carries the position of the sequence on the first
+    // three axes and zero on the fourth, which is a rotation this build
+    // follows section by section.
+    let text_token = is_qwen4exp(architecture);
+
     match rotary_for(arch, uses_mrope) {
         Rotary::Fixed(convention) if convention.implemented() => {}
+        Rotary::Fixed(convention) if text_token && convention.implemented_for_text() => {}
         Rotary::Fixed(RotaryConvention::None) => problems.push(format!(
             "the architecture {arch} applies no rotary embedding, and this build rotates the \
              queries and keys of every attention block"
@@ -1443,7 +1823,11 @@ fn group_is_satisfied(roles: Option<&BTreeSet<String>>, group: RoleGroup) -> boo
 fn block_clause(blocks: &[u32], one: &str, many: &str) -> String {
     match blocks {
         [block] => format!("block {block} {one}"),
-        many_blocks => format!("{} blocks {many} ({})", many_blocks.len(), block_list(many_blocks)),
+        many_blocks => format!(
+            "{} blocks {many} ({})",
+            many_blocks.len(),
+            block_list(many_blocks)
+        ),
     }
 }
 
@@ -1655,11 +2039,7 @@ mod tests {
     /// the blocks of a model.
     #[test]
     fn the_runs_clause_names_every_kind_of_block_this_build_runs() {
-        for group in [
-            RoleGroup::Attention,
-            RoleGroup::DenseFeedForward,
-            RoleGroup::Experts,
-        ] {
+        for group in BLOCK_GROUPS {
             assert!(
                 RUNS_CLAUSE.contains(group.label()),
                 "the clause does not name the {} of a block: {RUNS_CLAUSE}",
@@ -1700,6 +2080,29 @@ mod tests {
                 convention.label(),
                 convention.implemented()
             );
+        }
+    }
+
+    /// A convention this build implements for a text token alone has to be
+    /// said to be for text: a clause that named it as implemented in general
+    /// would tell a reader that this build rotates a multi-modal model, which
+    /// it does not.
+    #[test]
+    fn a_convention_implemented_for_text_alone_is_said_to_be_for_text() {
+        for convention in [
+            RotaryConvention::Norm,
+            RotaryConvention::NeoX,
+            RotaryConvention::ImRope,
+            RotaryConvention::MRope,
+            RotaryConvention::None,
+        ] {
+            if convention.implemented_for_text() && !convention.implemented() {
+                assert!(
+                    ROTARY_CLAUSE.contains("text"),
+                    "the clause names {} without saying it is for text tokens: {ROTARY_CLAUSE}",
+                    convention.label()
+                );
+            }
         }
     }
 }

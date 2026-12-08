@@ -3,7 +3,7 @@ use std::fs;
 use gguf::{GgufModel, Value};
 use model::{validate, ArchConfig};
 use tempfile::tempdir;
-use testutil::{gguf_bytes_with_data, qwen3_fixture, TensorSpec};
+use testutil::{gguf_bytes_with_data, qwen3_fixture, qwen4exp_fixture_seeded, TensorSpec};
 
 fn fixture_model() -> GgufModel {
     let dir = tempdir().unwrap();
@@ -297,5 +297,40 @@ fn a_detection_that_refuses_keeps_the_configuration_refused() {
     assert!(
         err.to_string().contains("ssm_conv1d"),
         "the reason names the role: {err}"
+    );
+}
+
+/// A qwen4exp model is not described by the configuration of a classic
+/// transformer: its blocks carry hyper-connection mixers, a gated delta net,
+/// an indexer and an n-gram embedding, and none of them is a field here.
+///
+/// The refusal says what is true -- the forward pass of the architecture is not
+/// implemented in this build yet -- and not what used to be true, that its
+/// rotary convention is unknown.  A refusal that names the wrong thing sends
+/// the reader after the wrong fix.
+#[test]
+fn a_qwen4exp_model_is_refused_for_the_forward_pass_and_not_for_its_rotary() {
+    let dir = Box::leak(Box::new(tempdir().unwrap()));
+    let path = dir.path().join("qwen4exp.gguf");
+    fs::write(&path, qwen4exp_fixture_seeded(11)).unwrap();
+    let model = GgufModel::open(&path).unwrap();
+
+    let detection = model::detect::detect_model(&model);
+    assert!(
+        detection.can_run(),
+        "the detector knows every tensor of this model: {:?}",
+        detection.refusal_reason()
+    );
+
+    let err = ArchConfig::from_detected(model.metadata(), &model, &detection)
+        .expect_err("the classic configuration cannot describe this model");
+    let reason = err.to_string();
+    assert!(
+        !reason.contains("IMROPE"),
+        "the refusal does not blame a convention this build implements for text: {reason}"
+    );
+    assert!(
+        reason.contains("forward pass"),
+        "the refusal says what is missing: {reason}"
     );
 }

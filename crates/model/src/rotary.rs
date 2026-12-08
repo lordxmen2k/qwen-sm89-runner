@@ -52,6 +52,23 @@ impl RotaryConvention {
     pub fn implemented(self) -> bool {
         matches!(self, RotaryConvention::Norm | RotaryConvention::NeoX)
     }
+
+    /// Whether this build implements the convention for a text token.
+    ///
+    /// A text token carries the position of the sequence on the first three
+    /// axes and zero on the fourth, so a convention that takes the position of
+    /// each section from its own axis is a convention this build can follow
+    /// for text: the sections of the first three axes rotate by the position
+    /// of the token and the fourth does not rotate at all.  That is a
+    /// different set from [`implemented`](Self::implemented), and a build
+    /// that mixed the two up would rotate a model the wrong way with nothing
+    /// to show for it, so the two are kept apart by a test.
+    pub fn implemented_for_text(self) -> bool {
+        matches!(
+            self,
+            RotaryConvention::Norm | RotaryConvention::NeoX | RotaryConvention::ImRope
+        )
+    }
 }
 
 /// What this build can say about the rotary convention of an architecture.
@@ -522,8 +539,57 @@ pub fn read_scaling(md: &Metadata, arch: &str) -> Scaling {
         Err(why) => return Scaling::Unsupported(why),
     };
 
-    Scaling::Plain(RopeScaling {
-        freq_scale,
-        mscale,
-    })
+    Scaling::Plain(RopeScaling { freq_scale, mscale })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The conventions this build implements and the ones it implements for a
+    /// text token alone are different sets, and the difference is the whole
+    /// point of the second: a multi-modal convention needs the position of
+    /// every axis, and a text token has only the position of the sequence.
+    #[test]
+    fn imrope_is_implemented_for_text_tokens_and_not_in_general() {
+        assert!(!RotaryConvention::ImRope.implemented());
+        assert!(RotaryConvention::ImRope.implemented_for_text());
+    }
+
+    /// A convention this build does not implement for text is not smuggled in
+    /// by the text predicate, and neither is the absence of a convention.
+    #[test]
+    fn the_text_predicate_adds_imrope_and_nothing_else() {
+        for convention in [
+            RotaryConvention::Norm,
+            RotaryConvention::NeoX,
+            RotaryConvention::ImRope,
+            RotaryConvention::MRope,
+            RotaryConvention::None,
+        ] {
+            let expected = convention.implemented() || convention == RotaryConvention::ImRope;
+            assert_eq!(
+                convention.implemented_for_text(),
+                expected,
+                "{} is named wrongly",
+                convention.label()
+            );
+        }
+    }
+
+    /// The architecture of the model this build was asked to run rotates with
+    /// interleaved multi-modal positions, whatever the sections of the file
+    /// say: a build that read the sections as the convention would rotate it
+    /// the wrong way.
+    #[test]
+    fn qwen4exp_rotates_with_imrope_whatever_the_sections_say() {
+        assert_eq!(
+            rotary_for("qwen4exp", false),
+            Rotary::Fixed(RotaryConvention::ImRope)
+        );
+        assert_eq!(
+            rotary_for("qwen4exp", true),
+            Rotary::Fixed(RotaryConvention::ImRope)
+        );
+    }
 }
