@@ -20,6 +20,12 @@ pub enum GgufError {
     UnknownTensorType(u32),
     #[error("malformed split shard file name")]
     BadShardName,
+    #[error("the file for shard {found} of a split model says it is shard {declared}")]
+    ShardNumber { found: usize, declared: usize },
+    #[error("a split model says it has {declared} shards and a shard says {found}")]
+    ShardCount { found: usize, declared: usize },
+    #[error("a split model declares {declared} tensors and its shards hold {found}")]
+    ShardTensorCount { found: usize, declared: usize },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -3,7 +3,7 @@ use std::path::Path;
 use quant::{byte_len, QuantError};
 
 use crate::error::GgufError;
-use crate::metadata::Metadata;
+use crate::metadata::{Metadata, Value};
 use crate::shard::Shard;
 use crate::tensor::TensorInfo;
 
@@ -17,7 +17,11 @@ pub struct TensorRef<'a> {
 pub enum TensorFault {
     /// The file ends before the tensor does: it holds `file_len` bytes, and the
     /// tensor starts at `offset` and is `len` bytes long.
-    Truncated { offset: u64, len: u64, file_len: u64 },
+    Truncated {
+        offset: u64,
+        len: u64,
+        file_len: u64,
+    },
     /// The tensor holds a number of elements that is not a multiple of the
     /// block size of its type, so its length cannot be said.
     NotBlockAligned { count: u64, block: usize },
@@ -30,22 +34,62 @@ pub struct GgufModel {
 impl GgufModel {
     pub fn open(path: &Path) -> Result<GgufModel, GgufError> {
         let first = Shard::open(path)?;
-        let count = match first.file.metadata.u32("general.split.count") {
-            Ok(v) => v as usize,
-            Err(_) => 1,
-        };
+        // A split model is recognised by `split.count`, which is what
+        // `gguf-split` writes. `general.split.count` is the older spelling, and
+        // is still read so that a file written either way opens.
+        let count = meta_count(&first.file.metadata, "split.count")
+            .or_else(|| meta_count(&first.file.metadata, "general.split.count"))
+            .unwrap_or(1);
 
-        let mut shards = Vec::new();
         if count <= 1 {
-            shards.push(first);
-        } else {
-            let dir = path.parent().unwrap_or_else(|| Path::new("."));
-            let stem = split_stem(path)?;
-            for i in 1..=count {
-                let name = format!("{stem}-{i:05}-of-{count:05}.gguf");
-                shards.push(Shard::open(&dir.join(name))?);
+            return Ok(GgufModel {
+                shards: vec![first],
+            });
+        }
+
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = split_stem(path)?;
+        let mut shards = Vec::with_capacity(count);
+        for i in 1..=count {
+            let name = format!("{stem}-{i:05}-of-{count:05}.gguf");
+            // A shard that is not there is an error, never a shorter model: a
+            // model that is missing a tensor must not open and say nothing.
+            let shard = Shard::open(&dir.join(name))?;
+
+            if let Some(declared) = meta_count(&shard.file.metadata, "split.count")
+                .or_else(|| meta_count(&shard.file.metadata, "general.split.count"))
+            {
+                if declared != count {
+                    return Err(GgufError::ShardCount {
+                        found: declared,
+                        declared: count,
+                    });
+                }
+            }
+            if let Some(no) = meta_count(&shard.file.metadata, "split.no")
+                .or_else(|| meta_count(&shard.file.metadata, "general.split.no"))
+            {
+                // The files count their shards from zero and the names count
+                // them from one.
+                if no + 1 != i {
+                    return Err(GgufError::ShardNumber {
+                        found: i,
+                        declared: no + 1,
+                    });
+                }
+            }
+            shards.push(shard);
+        }
+
+        // A split model says how many tensors its shards hold together, so a
+        // shard that was truncated or replaced by another file is refused.
+        if let Some(declared) = meta_count(&first.file.metadata, "split.tensors.count") {
+            let found: usize = shards.iter().map(|shard| shard.file.tensors.len()).sum();
+            if found != declared {
+                return Err(GgufError::ShardTensorCount { found, declared });
             }
         }
+
         Ok(GgufModel { shards })
     }
 
@@ -84,7 +128,10 @@ impl GgufModel {
                 let len = byte_len(info.ggml_type, info.element_count())
                     .map_err(|_| GgufError::UnknownTensorType(info.ggml_type))?;
                 let start = (shard.data_start + info.offset) as usize;
-                let data = shard.bytes().get(start..start + len).ok_or(GgufError::Truncated)?;
+                let data = shard
+                    .bytes()
+                    .get(start..start + len)
+                    .ok_or(GgufError::Truncated)?;
                 out.push(TensorRef { info, data });
             }
         }
@@ -134,7 +181,14 @@ impl GgufModel {
                     None => false,
                 };
                 if !fits {
-                    out.push((info, TensorFault::Truncated { offset, len, file_len }));
+                    out.push((
+                        info,
+                        TensorFault::Truncated {
+                            offset,
+                            len,
+                            file_len,
+                        },
+                    ));
                 }
             }
         }
@@ -147,9 +201,31 @@ impl GgufModel {
 }
 
 fn split_stem(path: &Path) -> Result<String, GgufError> {
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or(GgufError::BadShardName)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(GgufError::BadShardName)?;
     let of_at = name.rfind("-of-").ok_or(GgufError::BadShardName)?;
     let head = &name[..of_at];
     let dash = head.rfind('-').ok_or(GgufError::BadShardName)?;
     Ok(head[..dash].to_owned())
+}
+
+/// A metadata value that is a count, whatever whole-number type it was written
+/// as. A writer may hold a count in a u16, a u32 or an i32, and a reader that
+/// insists on one of them does not open the file.
+fn meta_count(metadata: &Metadata, key: &str) -> Option<usize> {
+    let value = metadata.get(key)?;
+    let count = match value {
+        Value::U8(v) => *v as i64,
+        Value::U16(v) => *v as i64,
+        Value::U32(v) => *v as i64,
+        Value::U64(v) => i64::try_from(*v).ok()?,
+        Value::I8(v) => *v as i64,
+        Value::I16(v) => *v as i64,
+        Value::I32(v) => *v as i64,
+        Value::I64(v) => *v,
+        _ => return None,
+    };
+    usize::try_from(count).ok()
 }
