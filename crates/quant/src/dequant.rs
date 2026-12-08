@@ -34,13 +34,16 @@ fn check(ty: GgmlType, src: &[u8], dst: &[f32]) -> Result<usize, QuantError> {
     let blocks = dst.len() / block;
     let want = blocks * ty.type_size();
     if src.len() != want {
-        return Err(QuantError::BadLength { got: src.len(), want });
+        return Err(QuantError::BadLength {
+            got: src.len(),
+            want,
+        });
     }
     Ok(blocks)
 }
 
 /// A little-endian half at `at`.
-fn half_at(src: &[u8], at: usize) -> f32 {
+pub(crate) fn half_at(src: &[u8], at: usize) -> f32 {
     f16::from_le_bytes([src[at], src[at + 1]]).to_f32()
 }
 
@@ -154,7 +157,7 @@ fn dequant_q8_0(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
 }
 
 // Mirrors get_scale_min_k4 in ggml/src/ggml-quants.c.
-fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+pub(crate) fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
@@ -360,9 +363,11 @@ fn dequant_q6k(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
             for l in 0..32 {
                 let is = l / 16;
                 let q1 = ((ql[ql_off + l] & 0x0F) | (((qh[qh_off + l] >> 0) & 3) << 4)) as i32 - 32;
-                let q2 = ((ql[ql_off + l + 32] & 0x0F) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32 - 32;
+                let q2 =
+                    ((ql[ql_off + l + 32] & 0x0F) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32 - 32;
                 let q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i32 - 32;
-                let q4 = ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32 - 32;
+                let q4 =
+                    ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32 - 32;
                 let scale = |i: usize| sc[sc_off + i] as i8 as f32;
                 out[n + l] = d * scale(is) * q1 as f32;
                 out[n + l + 32] = d * scale(is + 2) * q2 as f32;
