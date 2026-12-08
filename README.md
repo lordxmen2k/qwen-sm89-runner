@@ -184,6 +184,21 @@ the multi-modal `IMROPE` and `MROPE`, or none at all — is refused by name, and
 so is a model that asks for YaRN or LongRoPE scaling, and an architecture this
 build has never heard of. Guessing would give wrong tokens and no error.
 
+The tensors say nothing about what a model asks to be done to its scores,
+so that is read from the metadata as well. This build attends over the whole
+history, scales the scores by the reciprocal of the square root of the key
+length, applies no cap and adds no bias; a model that asks for something else
+is refused by name, with the key that asked for it — a sliding window
+(`attention.sliding_window`), a per-layer rotary pattern
+(`attention.rope_pattern`), a cap on its logits, its attention scores or its
+routing scores (`final_logit_softcapping`, `final_logit_sigmoid_capping`,
+`attn_logit_softcapping`, `router_logit_softcapping`), another attention scale
+(`attention.scale`), a scale on its values or on its attention output
+(`attention.value_scale`, `attention.output_scale`), attention that is not
+causal (`attention.causal`) or a bias from relative position buckets
+(`attention.relative_buckets_count`). A model that states the scale this build
+already uses, or a scale of one, is not refused for it.
+
 Every one of those decoders is checked against golden vectors produced by
 ggml's own NumPy implementation (`gguf-py/gguf/quants.py`), which shares no code
 with this repository, and every device kernel is checked bit for bit against the
@@ -358,7 +373,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-602 passed, 0 failed, 44 ignored at the last code change. The ignored tests need
+613 passed, 0 failed, 44 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 

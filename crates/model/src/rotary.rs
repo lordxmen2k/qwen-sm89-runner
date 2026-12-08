@@ -424,7 +424,7 @@ pub enum Scaling {
 }
 
 /// Reads a number out of the metadata, refusing anything that is not one.
-fn number(md: &Metadata, key: &str) -> Result<Option<f32>, String> {
+pub(crate) fn number(md: &Metadata, key: &str) -> Result<Option<f32>, String> {
     match md.get(key) {
         None => Ok(None),
         Some(Value::F32(v)) => {

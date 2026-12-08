@@ -28,6 +28,7 @@ use std::path::Path;
 use gguf::{GgufFile, GgufModel, Metadata, TensorInfo, Value};
 use quant::GgmlType;
 
+use crate::behaviour::behaviour_problems;
 use crate::rotary::{
     read_scaling, read_sections, rotary_for, sections_use_mrope, Rotary, RotaryConvention, Scaling,
 };
@@ -1348,6 +1349,9 @@ fn role_gate(
         .collect();
 
     problems.extend(rotary_problems(md, architecture));
+    if let Some(arch) = architecture {
+        problems.extend(behaviour_problems(md, arch));
+    }
 
     RoleGate {
         components,
