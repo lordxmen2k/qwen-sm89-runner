@@ -289,11 +289,17 @@ window, the models directory and the calibration.
 - **The top bar**: the product, the state of the session, the model that is
   ready, the base URL of the endpoint and the model to load.
 - **The sidebar**: one row per trace, newest first.
-- **One tab per load**: three rows. The facts of the session, what the
-  detector found and the numbers of the last call; the conversation with the
-  model; and, as the last row, the log that follows the newest line. The
-  conversation stands above the log and each takes the whole width, so the log
-  never pushes the conversation aside.
+- **One tab per load**: three rows. The **Stats** of the session — what the
+  detector found and the numbers of the last call with them — the conversation
+  with the model; and, as the last row, the log that follows the newest line.
+  The conversation stands above the log and each takes the whole width, so the
+  log never pushes the conversation aside.
+- **The stats**: titled `Stats`, and everything a session measured is on the
+  screen at once — the panel takes the height its content needs and does not
+  scroll. Every pair of facts takes the width it needs and no more, so the
+  short facts of a session share a row and a session with four groups of facts
+  is eleven rows rather than seventeen. The log is the only row of the tab that
+  scrolls.
 - **The log**: a terminal of whole rows. It shows rows from a first row and
   never part of one, at the top or at the bottom, and a row that would not fit
   whole is left out rather than cut. The wheel moves it by whole rows, and
@@ -306,11 +312,16 @@ window, the models directory and the calibration.
   whole width of the panel; Send and Clear stand together under it at the
   right. Enter starts a new line; Ctrl+Enter sends, and the panel says so
   under the field.
-- **How the height is shared**: the facts take their share of the height and
-  no more, so the conversation and the log always keep the smallest heights
-  they need, and what is left under the facts is shared evenly between the
-  two. A session with many facts cannot squeeze the field a message is typed
-  in off the bottom of the window.
+- **How the height is shared**: the stats take the height they need, so the
+  smallest window the product opens is 900 × 800 — measured, not guessed: at
+  that width the stats of a session with every group need 394 px, and with the
+  conversation, the floor of the log and the gaps the tab needs 678 px. Under
+  the stats the conversation keeps the height it needs and the log is the row
+  that gives way, so a session with many facts cannot squeeze the field a
+  message is typed in off the bottom of the window. A monitor that cannot give
+  the window that height gets a window as tall as it can give: there the stats
+  scroll rather than push the conversation off the screen, which is the only
+  case in which anything but the log scrolls.
 - **The look**: one small radius for every widget, panels that are boxes with
   a line of their own, a cyan accent for whatever the pointer touches, and
   headings and buttons in the family a terminal writes in. The dark palette is
@@ -329,7 +340,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-498 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
+497 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 

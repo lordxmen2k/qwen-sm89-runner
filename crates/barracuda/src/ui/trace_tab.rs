@@ -70,23 +70,10 @@ pub const PANEL_GAP: f32 = 8.0;
 /// The gap the product adds between two rows of the tab.
 pub const ROW_GAP: f32 = 6.0;
 
-/// The share of the height the facts may take.
-///
-/// The facts are capped, so the conversation and the log always get their
-/// share of the window however many facts a session has. Under the cap the
-/// facts take the height they need and no more. The share is small because
-/// the facts are a reference a user reads once, while the conversation and
-/// the log are what a user works in: a taller facts panel would take rows
-/// from the terminal.
-const FACTS_SHARE: f32 = 0.30;
+/// The title of the panel of the stats.
+pub const STATS_TITLE: &str = "Stats";
 
-/// The smallest height of the facts.
-pub const MIN_FACTS_HEIGHT: f32 = 72.0;
-
-/// The largest height of the facts.
-const MAX_FACTS_HEIGHT: f32 = 320.0;
-
-/// The share of the height under the facts that the conversation takes.
+/// The share of the height under the stats that the conversation takes.
 ///
 /// The two panels share what is left of the window evenly: the conversation
 /// carries the field a message is written in, the buttons under it and the
@@ -105,9 +92,16 @@ pub const MIN_CHAT_HEIGHT: f32 = 180.0;
 /// `the_smallest_log_still_shows_several_whole_rows` measures.
 pub const MIN_LOG_HEIGHT: f32 = 180.0;
 
-/// The smallest height of the panel of the facts: its title and its margins,
-/// with nothing in the part that scrolls.
-pub const MIN_FACTS_PANEL: f32 = 44.0;
+/// The smallest height of the panel of the stats: its title and its margins.
+pub const MIN_STATS_PANEL: f32 = 44.0;
+
+/// The smallest height the log may be squeezed to.
+///
+/// The stats take the height they need, so the log is the row that gives way:
+/// it is the one that scrolls. Below its own smallest height the conversation
+/// takes what there is, so the field a message is typed in never leaves the
+/// window.
+pub const LOG_FLOOR: f32 = 60.0;
 
 /// The smallest height a panel that scrolls.
 const MIN_SCROLL_HEIGHT: f32 = 60.0;
@@ -127,7 +121,11 @@ const ROW_TOLERANCE: f32 = 1e-3;
 const LOG_EPS: f32 = 0.01;
 
 /// The gap between two rows of facts.
-const FACT_ROW_GAP: f32 = 3.0;
+///
+/// The rows of the stats are the lines of a table and not the fields of a
+/// form: they stand closer than the widgets of the rest of the window, because
+/// the panel shows everything a session measured at once.
+const FACT_ROW_GAP: f32 = 4.0;
 
 /// The gap between the label and the value of one pair of facts.
 const FACT_LABEL_GAP: f32 = 12.0;
@@ -135,22 +133,17 @@ const FACT_LABEL_GAP: f32 = 12.0;
 /// The gap between two pairs of facts that share a row.
 const FACT_PAIR_GAP: f32 = 28.0;
 
-/// The gap between two groups of facts that sit side by side.
-const FACT_GROUP_GAP: f32 = 32.0;
+/// The gap between two groups of facts.
+const FACT_GROUP_GAP: f32 = 6.0;
 
-/// The smallest width of one pair of facts.
-const FACT_PAIR_MIN: f32 = 240.0;
-
-/// The largest width of one pair of facts.
-///
-/// A pair that is wider than this reads as a table whose columns drift apart,
-/// so the pairs of a group are capped and the group is left aligned.
-const FACT_PAIR_MAX: f32 = 460.0;
+/// The margin the panel of the stats draws above and below its content.
+const STATS_MARGIN: f32 = 8.0;
 
 /// The smallest width of the value of a pair of facts.
 ///
 /// A value narrower than this would break words in the middle, which is how a
-/// model name becomes unreadable.
+/// model name becomes unreadable: a label never takes so much of the panel
+/// that the value is squeezed below this.
 const FACT_VALUE_MIN: f32 = 96.0;
 
 /// The fewest rows of text the input of the conversation shows.
@@ -205,67 +198,18 @@ pub fn paint(
     // Every panel of a trace carries the id of the trace in the salt of its
     // scroll area, so two traces never share the scroll offset of a panel.
     let salt = |name: &str| format!("{name}-{}", trace.0);
-
-    // The facts of the session: muted labels and aligned values, under a cap
-    // of their own. The cap never takes the height the rows under the facts
-    // need, so a session with many facts cannot squeeze the conversation.
     let spacing = ui.spacing().item_spacing.y;
-    let facts_height = facts_height(ui.available_height(), min_tab_height(spacing));
-    theme::panel(ui.style(), palette)
-        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(short_label(&summary.title)).strong());
-                ui.add_space(8.0);
-                ui.colored_label(palette.dim, format!("[{}]", summary.state.label()));
-            });
-            if let Some(report) = report {
-                egui::ScrollArea::vertical()
-                    .id_salt(salt("trace-facts"))
-                    .max_height(facts_height)
-                    // A scroll area is never shorter than 64 px unless it is
-                    // told otherwise, and a cap of nothing would then take
-                    // 64 px of the height the rows below need.
-                    .min_scrolled_height(0.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        // The session and the last call sit side by side when
-                        // both fit; a window too narrow for two columns gets
-                        // one group a row rather than a group that is cut off.
-                        // The decision of the tuner, whose reason is a sentence,
-                        // takes a line of its own.
-                        let (tuner, facts): (Vec<_>, Vec<_>) = view_model::session_groups(report)
-                            .into_iter()
-                            .partition(|(title, _)| *title == "Tuner");
-                        if fact_groups_fit(ui.available_width(), facts.len()) {
-                            let group_width = fact_group_width(ui.available_width(), facts.len());
-                            ui.horizontal_top(|ui| {
-                                for (index, (title, rows)) in facts.iter().enumerate() {
-                                    if index > 0 {
-                                        ui.add_space(FACT_GROUP_GAP);
-                                    }
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(group_width, ui.available_height()),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| paint_facts(ui, palette, title, rows, false),
-                                    );
-                                }
-                            });
-                        } else {
-                            for (index, (title, rows)) in facts.iter().enumerate() {
-                                if index > 0 {
-                                    ui.add_space(6.0);
-                                }
-                                paint_facts(ui, palette, title, rows, false);
-                            }
-                        }
-                        for (title, rows) in &tuner {
-                            ui.add_space(6.0);
-                            paint_facts(ui, palette, title, rows, true);
-                        }
-                    });
-            }
-        });
+
+    // The stats of the session: everything the product measured, shown at
+    // once. The panel takes the height its content needs and never scrolls in
+    // a window the product can open, so the log is the only row of the tab
+    // that scrolls. The height it may take is what is left once the rows under
+    // it have the heights they need, which only bites on a monitor that cannot
+    // give the window the height it asks for: there the stats scroll rather
+    // than push the conversation off the screen.
+    let below = MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 4.0 * spacing;
+    let stats_height = (ui.available_height() - below).max(0.0);
+    paint_stats(ui, palette, summary, report, stats_height);
 
     ui.add_space(ROW_GAP);
 
@@ -306,154 +250,208 @@ pub fn paint(
     action
 }
 
-/// The smallest height the tab of a trace needs: the panel of the facts with
-/// nothing in the part that scrolls, the conversation, the log, and the gaps
+/// The smallest height the tab of a trace needs: the panel of the stats with
+/// nothing but its title, the conversation, the floor of the log, and the gaps
 /// between them.
 ///
 /// `spacing` is the vertical gap egui puts before every widget. The column
-/// holds five widgets — the facts, the space under them, the conversation, the
+/// holds five widgets — the stats, the space under them, the conversation, the
 /// space between the two rows and the log — and each of them takes a gap of
 /// its own.
 pub fn min_tab_height(spacing: f32) -> f32 {
-    MIN_FACTS_PANEL + MIN_CHAT_HEIGHT + MIN_LOG_HEIGHT + ROW_GAP + PANEL_GAP + 5.0 * spacing
+    MIN_STATS_PANEL + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 5.0 * spacing
 }
 
-/// The height the facts may take, from the height there is and the height the
-/// rows under them need.
+/// Paints the stats of a session: everything the product measured, at once.
 ///
-/// The facts take their share of the height, under their cap, but never more
-/// than what is left once the conversation and the log have the smallest
-/// heights they need: a session with many facts must not push the field a
-/// message is typed in off the bottom of the window.
-fn facts_height(available: f32, below: f32) -> f32 {
-    (available * FACTS_SHARE)
-        .min(MAX_FACTS_HEIGHT)
-        .max(MIN_FACTS_HEIGHT.min(available))
-        .min((available - below).max(0.0))
-}
-
-/// Paints one group of facts: a muted name and rows of labels and values.
+/// The panel takes the height its content needs and does not scroll in a
+/// window the product can open: the pairs of every group are packed into rows
+/// at the width they need, so a session with many facts is a table and not a
+/// scroll, and the window is never smaller than what the stats of a session
+/// need — which `the_stats_of_a_full_session_are_shown_all_at_once` measures.
 ///
-/// The pairs are laid out with widths of their own instead of a grid, because
-/// a grid hands a wrapping value whatever width is left of the row and a long
-/// model name is then broken in the middle. Every value gets at least
-/// [`FACT_VALUE_MIN`] of width and wraps at the edge of its own column.
-///
-/// `stretch` lets the single pair of a group whose value is a sentence take
-/// the width of the panel; a group of short facts is capped so its columns do
-/// not drift apart.
-fn paint_facts(
+/// `max_height` is the height the panel may take. The window always gives it
+/// more than the stats need, so the area never scrolls; it is there for a
+/// monitor that cannot give the window the height it asks for, where the stats
+/// scroll rather than push the conversation off the screen.
+pub fn paint_stats(
     ui: &mut Ui,
     palette: &theme::Palette,
-    title: &str,
-    rows: &[(String, String)],
-    stretch: bool,
+    summary: &TraceSummary,
+    report: Option<&SessionReport>,
+    max_height: f32,
 ) {
+    theme::panel(ui.style(), palette)
+        .inner_margin(egui::Margin::symmetric(10.0, STATS_MARGIN))
+        .show(ui, |ui| {
+            // Every gap in the panel is one this module adds: the rows of the
+            // stats are the lines of a table, and the width a row of pairs
+            // takes is exactly the width the packing of the rows counted.
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, FACT_ROW_GAP);
+            egui::ScrollArea::vertical()
+                .id_salt(format!("trace-stats-{}", summary.id.0))
+                .max_height((max_height - 2.0 * STATS_MARGIN).max(0.0))
+                // A scroll area is never shorter than 64 px unless it is told
+                // so, which would make a session that has measured nothing
+                // taller than the panel it stands in.
+                .min_scrolled_height(0.0)
+                // The panel keeps the width it was given and takes the height
+                // of its content, so it is exactly as tall as the stats.
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(STATS_TITLE).strong());
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(short_label(&summary.title)).strong());
+                        ui.add_space(8.0);
+                        ui.colored_label(palette.dim, format!("[{}]", summary.state.label()));
+                    });
+                    if let Some(report) = report {
+                        for (index, (title, rows)) in
+                            view_model::session_groups(report).iter().enumerate()
+                        {
+                            if index > 0 {
+                                ui.add_space(FACT_GROUP_GAP);
+                            }
+                            paint_facts(ui, palette, title, rows);
+                        }
+                    }
+                });
+        });
+}
+
+/// One pair of facts, measured: the width of its label and of its value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fact<'a> {
+    /// The name of the fact.
+    label: &'a str,
+    /// What the product measured, or read from the file.
+    value: &'a str,
+    /// The width of the column of the labels of the group the pair is in.
+    label_width: f32,
+    /// The width the value is painted in.
+    value_width: f32,
+}
+
+impl Fact<'_> {
+    /// The width the pair takes in a row.
+    fn width(&self) -> f32 {
+        self.label_width + FACT_LABEL_GAP + self.value_width
+    }
+}
+
+/// Paints one group of facts: a muted name and rows of pairs.
+///
+/// Every pair takes the width it needs and no more, so the short facts of a
+/// session stand together in one row and a group of ten facts is three rows
+/// rather than five. The pairs are laid out with widths of their own instead
+/// of a grid, because a grid hands a wrapping value whatever width is left of
+/// the row and a long model name is then broken in the middle; a value that is
+/// wider than the panel wraps at the edge of the panel instead.
+fn paint_facts(ui: &mut Ui, palette: &theme::Palette, title: &str, rows: &[(String, String)]) {
     ui.colored_label(palette.dim, title);
     let available = ui.available_width();
-    let pairs = if stretch { 1 } else { fact_pairs(available) };
-    let pair = fact_pair_width(available, pairs, stretch);
     let widest_label = rows
         .iter()
         .map(|(label, _)| text_width(ui, label))
         .fold(0.0, f32::max);
-    let label_width = fact_label_width(pair, widest_label);
-    let value_width = fact_value_width(pair, label_width);
+    let label_width = fact_label_width(available, widest_label);
+    let facts: Vec<Fact<'_>> = rows
+        .iter()
+        .map(|(label, value)| Fact {
+            label: label.as_str(),
+            value: value.as_str(),
+            label_width,
+            value_width: fact_value_width(available, label_width, text_width(ui, value)),
+        })
+        .collect();
 
-    for row in rows.chunks(pairs) {
+    for line in fact_lines(&facts, available) {
         ui.horizontal_top(|ui| {
-            for (index, (label, value)) in row.iter().enumerate() {
+            for (index, fact) in line.iter().enumerate() {
                 if index > 0 {
                     ui.add_space(FACT_PAIR_GAP);
                 }
-                ui.allocate_ui_with_layout(
-                    egui::vec2(label_width, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        // The label wraps in its own column, so a label that is
-                        // longer than the column reads whole instead of
-                        // pushing the value off the panel.
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(label.as_str()).color(palette.dim))
-                                .wrap(),
-                        );
-                    },
-                );
-                ui.add_space(FACT_LABEL_GAP);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(value_width, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.add(egui::Label::new(value.as_str()).wrap());
-                    },
-                );
+                paint_pair(ui, palette, &facts[*fact]);
             }
         });
-        ui.add_space(FACT_ROW_GAP);
     }
 }
 
-/// How many pairs of facts may share a row at this width.
+/// Paints one pair of facts: a muted label and the value beside it.
 ///
-/// Two pairs need their own width and the gap between them; a narrower panel
-/// gets one pair a row rather than values that are broken in the middle.
-fn fact_pairs(available: f32) -> usize {
-    if available >= FACT_PAIR_MIN * 2.0 + FACT_PAIR_GAP {
-        2
-    } else {
-        1
-    }
+/// The label wraps in its own column, so a label that is longer than the
+/// column reads whole instead of pushing the value off the panel.
+fn paint_pair(ui: &mut Ui, palette: &theme::Palette, fact: &Fact<'_>) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(fact.label_width, ui.available_height()),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(fact.label).color(palette.dim)).wrap());
+        },
+    );
+    ui.add_space(FACT_LABEL_GAP);
+    ui.allocate_ui_with_layout(
+        egui::vec2(fact.value_width, ui.available_height()),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.add(egui::Label::new(fact.value).wrap());
+        },
+    );
 }
 
-/// The width of one pair of facts, from the width of the group.
-fn fact_pair_width(available: f32, pairs: usize, stretch: bool) -> f32 {
-    let pairs = pairs.max(1) as f32;
-    let width = (available - FACT_PAIR_GAP * (pairs - 1.0)) / pairs;
-    if stretch {
-        width.max(FACT_PAIR_MIN)
-    } else {
-        width.clamp(FACT_PAIR_MIN, FACT_PAIR_MAX)
-    }
-}
-
-/// Whether the groups of facts fit side by side at this width.
+/// The rows the pairs of a group are painted in, from the pairs themselves.
 ///
-/// Every group needs the smallest width of a pair, and the gaps between the
-/// groups are part of what has to fit. A window too narrow for that gets one
-/// group a row: a group that is cut off at the edge is worse than a group that
-/// takes a row of its own.
-fn fact_groups_fit(available: f32, groups: usize) -> bool {
-    if groups <= 1 {
-        // One group is a row of its own whatever the width: there is nothing
-        // to put beside it.
-        return true;
+/// A pair takes the width it needs and no more, so short facts share a row and
+/// the panel is as short as the facts allow. A pair that is wider than the
+/// panel takes a row of its own and wraps there: it is never cut, and it never
+/// pushes the row it stands in out of the panel. Every pair is in a row, in
+/// the order it was given, and no row is wider than the panel.
+fn fact_lines(facts: &[Fact<'_>], available: f32) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut used = 0.0_f32;
+    for (index, fact) in facts.iter().enumerate() {
+        let need = fact.width();
+        if current.is_empty() {
+            current.push(index);
+            used = need;
+            continue;
+        }
+        if used + FACT_PAIR_GAP + need <= available {
+            current.push(index);
+            used += FACT_PAIR_GAP + need;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push(index);
+            used = need;
+        }
     }
-    let groups = groups as f32;
-    available >= FACT_PAIR_MIN * groups + FACT_GROUP_GAP * (groups - 1.0)
-}
-
-/// The width of one group of facts when several groups sit side by side.
-///
-/// The width never exceeds what there is: a floor that is wider than the
-/// panel would push the last group off the screen.
-fn fact_group_width(available: f32, groups: usize) -> f32 {
-    let groups = groups.max(1) as f32;
-    let share = (available - FACT_GROUP_GAP * (groups - 1.0)) / groups;
-    share.max(FACT_PAIR_MIN.min(available))
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 /// The width of the column of the labels of a group.
 ///
-/// A label is never allowed to take so much of a pair that the value would be
-/// squeezed below its own minimum: the label wraps instead.
-fn fact_label_width(pair: f32, widest_label: f32) -> f32 {
-    widest_label.min((pair - FACT_LABEL_GAP - FACT_VALUE_MIN).max(0.0))
+/// A label is never allowed to take so much of the panel that the value would
+/// be squeezed below its own minimum: the label wraps instead.
+fn fact_label_width(available: f32, widest_label: f32) -> f32 {
+    widest_label.min((available - FACT_LABEL_GAP - FACT_VALUE_MIN).max(0.0))
 }
 
-/// The width of the value of a pair, from the width of the pair and the width
-/// of the column of the labels.
-fn fact_value_width(pair: f32, label_width: f32) -> f32 {
-    (pair - label_width - FACT_LABEL_GAP).max(FACT_VALUE_MIN)
+/// The width the value of a pair is painted in, from the width of the panel,
+/// the width of the column of the labels and the width the value needs.
+///
+/// A value takes the width it needs and never more than the panel has: a value
+/// that is wider than the panel wraps instead of pushing the row it stands in
+/// out of the panel. The window never gives the stats a panel narrower than
+/// the smallest value, so a value is never squeezed below
+/// [`FACT_VALUE_MIN`] in a window the product can open.
+fn fact_value_width(available: f32, label_width: f32, natural: f32) -> f32 {
+    let room = (available - label_width - FACT_LABEL_GAP).max(FACT_VALUE_MIN);
+    natural.min(room)
 }
 
 /// The width a text takes on one line.
@@ -472,7 +470,9 @@ fn text_width(ui: &Ui, text: &str) -> f32 {
 /// gaps egui puts between two widgets. Each panel takes its smallest height
 /// first and the two share what is left, so a panel that is taller than its
 /// share can never push the field a message is typed in off the bottom of the
-/// window, and a window too short for both still shows both.
+/// window. When there is not enough for both to have their smallest height,
+/// the conversation keeps the height it needs and the log is the row that
+/// gives way: it is the one that scrolls.
 fn stacked_heights(height: f32, gap: f32) -> (f32, f32) {
     let room = (height - gap).max(0.0);
     let wanted = MIN_CHAT_HEIGHT + MIN_LOG_HEIGHT;
@@ -480,10 +480,7 @@ fn stacked_heights(height: f32, gap: f32) -> (f32, f32) {
         let chat = MIN_CHAT_HEIGHT + (room - wanted) * CHAT_SHARE;
         return (chat, room - chat);
     }
-    // Too short for both to have their smallest height: what there is is
-    // shared in the proportion of the smallest heights, so neither panel
-    // vanishes.
-    let chat = room * MIN_CHAT_HEIGHT / wanted;
+    let chat = room.min(MIN_CHAT_HEIGHT);
     (chat, room - chat)
 }
 
@@ -1061,14 +1058,14 @@ pub fn short_label(reference: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_layout, fact_group_width, fact_groups_fit, fact_label_width, fact_pair_width,
-        fact_pairs, fact_value_width, facts_height, input_height, log_rows, min_tab_height, paint,
-        paint_chat, paint_log, rows_of, scrolled_first, send_shortcut, short_label,
-        stacked_heights, tail_first, LogPainted, LogScroll, FACTS_SHARE, FACT_GROUP_GAP,
-        FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_PAIR_MAX, FACT_PAIR_MIN, FACT_VALUE_MIN, INPUT_FRAME,
-        INPUT_ROWS, MAX_FACTS_HEIGHT, MAX_INPUT_ROWS, MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT,
-        MIN_SCROLL_HEIGHT,
+        chat_layout, fact_label_width, fact_lines, fact_value_width, input_height, log_rows,
+        min_tab_height, paint, paint_chat, paint_log, paint_stats, rows_of,
+        scrolled_first, send_shortcut, short_label, stacked_heights, tail_first, Fact, LogPainted,
+        LogScroll, FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS,
+        LOG_FLOOR, MAX_INPUT_ROWS, MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT, PANEL_GAP,
+        ROW_GAP, STATS_TITLE,
     };
+    use crate::runtime::SessionReport;
     use crate::ui::view_model::{TimelineRow, TraceDetail, TraceState, TraceSummary};
 
     #[test]
@@ -1156,25 +1153,21 @@ mod tests {
         (content, size)
     }
 
-    /// Paints the whole tab of a trace in a panel of this size and answers
-    /// the size of what it painted and the size it was given.
-    ///
-    /// The tab is painted in a share of the panel and not in the whole of it,
-    /// the way the window paints it beside the side panel: a row that grows
-    /// past its share pushes its own border out of the window.
-    fn painted_tab(size: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
-        let ctx = egui::Context::default();
-        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
-        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
-        let summary = TraceSummary {
+    /// The summary of a trace that is ready.
+    fn summary() -> TraceSummary {
+        TraceSummary {
             id: trace::TraceId(1),
             title: "Qwen3-0.6B-IQ4_XS.gguf — unsloth/Qwen3-0.6B-GGUF".to_string(),
             state: TraceState::Ready,
             calls: 1,
             events: 200,
             dropped: 0,
-        };
-        let detail = TraceDetail {
+        }
+    }
+
+    /// The detail of a trace of two hundred rows of the same text.
+    fn detail() -> TraceDetail {
+        TraceDetail {
             header: Vec::new(),
             timeline: (0..200)
                 .map(|seq| TimelineRow {
@@ -1188,7 +1181,30 @@ mod tests {
                 .collect(),
             calls: Vec::new(),
             errors: Vec::new(),
-        };
+        }
+    }
+
+    /// Paints the whole tab of a trace in a panel of this size and answers
+    /// the size of what it painted and the size it was given.
+    ///
+    /// The tab is painted in a share of the panel and not in the whole of it,
+    /// the way the window paints it beside the side panel: a row that grows
+    /// past its share pushes its own border out of the window.
+    fn painted_tab(size: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
+        painted_tab_with(size, None)
+    }
+
+    /// Paints the whole tab of a trace that has a report, in a panel of this
+    /// size, and answers what it painted.
+    fn painted_tab_with(
+        size: egui::Vec2,
+        report: Option<&SessionReport>,
+    ) -> (egui::Vec2, egui::Vec2) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let summary = summary();
+        let detail = detail();
         let mut conversation = crate::chat::Conversation::new();
         conversation.push_user("a message that was sent");
         let mut input = String::new();
@@ -1213,7 +1229,7 @@ mod tests {
                                 &palette,
                                 &summary,
                                 &detail,
-                                None,
+                                report,
                                 &mut conversation,
                                 &mut input,
                                 &mut log,
@@ -1329,28 +1345,216 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // The stats: everything a session measured, shown at once.
+    // ---------------------------------------------------------------------
+
+    /// A session with every group of stats the product shows: the session
+    /// itself, what the detector found, the last call and the tuner.
+    fn full_report() -> SessionReport {
+        SessionReport {
+            id: trace::TraceId(1),
+            model_ref: "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf".into(),
+            path: Some(r"G:\models\Qwen3-0.6B-IQ4_XS.gguf".into()),
+            architecture: Some("qwen3".into()),
+            quantisation: Some("iq4_xs".into()),
+            backend: Some("cuda".into()),
+            context: Some(2048),
+            device_bytes: Some(597_422_592),
+            ready: true,
+            failure: None,
+            started_at: None,
+            ready_at: None,
+            calibration: Some(crate::runtime::Calibration {
+                chosen: "cuda ctx 2048".into(),
+                tokens_per_second: Some(9.96),
+                reason: "fastest measured: 9.96 tok/s over 16 calibration tokens".into(),
+            }),
+            calls: 1,
+            prompt_tokens: 24,
+            generated_tokens: 64,
+            last_call: Some(trace::CallTimings {
+                prompt_tokens: 24,
+                prefill_ms: 1768.9,
+                prefill_tokens_per_second: Some(13.57),
+                decode_tokens: 64,
+                decode_ms: 6422.6,
+                decode_tokens_per_second: Some(9.96),
+                total_ms: 8191.5,
+            }),
+            last_stop: Some(trace::StopReason::Length),
+            detection: Some(model::detect::Detection {
+                architecture: Some("qwen3".into()),
+                kind: model::detect::ModelKind::Dense,
+                facts: model::detect::ModelFacts {
+                    layer_count: Some(28),
+                    embedding_length: Some(1024),
+                    feed_forward_length: Some(3072),
+                    head_count: Some(16),
+                    head_count_kv: Some(8),
+                    key_length: Some(128),
+                    value_length: Some(128),
+                    vocab_size: Some(151_936),
+                    expert_blocks: None,
+                    dominant_quantisation: Some("IQ4_XS".into()),
+                    dominant_quantisation_share: Some(0.97),
+                    tensor_count: 310,
+                },
+                support: model::detect::Support::Supported,
+                contradictions: Vec::new(),
+                notes: Vec::new(),
+            }),
+        }
+    }
+
+    /// The width of the tab in the smallest window the product opens.
+    fn smallest_tab_width() -> f32 {
+        crate::ui::app::MIN_WINDOW.0 - crate::ui::app::SIDEBAR_WIDTH
+    }
+
+    /// The height of the tab in the smallest window the product opens.
+    fn smallest_tab_height() -> f32 {
+        crate::ui::app::MIN_WINDOW.1 - crate::ui::app::WINDOW_CHROME
+    }
+
+    /// Paints the stats of a session in a panel of this width and answers the
+    /// height they took.
+    ///
+    /// The panel is given more height than the stats of a session can need, so
+    /// what is measured is the height the stats take and not a cap.
+    fn painted_stats(width: f32, report: &SessionReport) -> f32 {
+        painted_stats_in(width, 1000.0, Some(report))
+    }
+
+    /// Paints the stats of a session in a panel of this width that may take
+    /// this height, and answers the height the panel took.
+    fn painted_stats_in(width: f32, max_height: f32, report: Option<&SessionReport>) -> f32 {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let summary = summary();
+        let mut height = 0.0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width * 2.0, 2000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 1000.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            paint_stats(ui, &palette, &summary, report, max_height);
+                            height = ui.min_rect().height();
+                        },
+                    );
+                });
+            },
+        );
+        height
+    }
+
+    /// The panel is the one the user asked for by name.
     #[test]
-    fn the_facts_never_take_the_height_the_rows_below_them_need() {
-        // A cap is not a right: however many facts a session has, the
-        // conversation and the log keep the smallest heights they need, or the
-        // field a message is typed in leaves the window.
-        for available in [0.0, 200.0, 400.0, 600.0, 1200.0] {
-            for below in [0.0, 100.0, 300.0, 600.0] {
-                let facts = facts_height(available, below);
-                assert!(facts >= 0.0, "facts {facts}");
-                assert!(facts <= available + 0.01, "facts {facts} in {available} px");
-                assert!(
-                    facts <= (available - below).max(0.0) + 0.01,
-                    "facts {facts} took the height of rows that need {below} px in {available} px"
-                );
+    fn the_stats_panel_is_named_stats() {
+        assert_eq!(STATS_TITLE, "Stats");
+    }
+
+    /// Everything a session measured is on the screen at once: the stats take
+    /// the height they need, and the smallest window the product opens leaves
+    /// room for them, for the conversation and for the floor of the log.
+    #[test]
+    fn the_stats_of_a_full_session_are_shown_all_at_once() {
+        let report = full_report();
+        let spacing = crate::ui::app::WINDOW_ITEM_SPACING;
+        let smallest = smallest_tab_width();
+        for width in [smallest, smallest * 1.5, smallest * 2.0] {
+            let stats = painted_stats(width, &report);
+            let needed =
+                stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 5.0 * spacing;
+            assert!(
+                needed <= smallest_tab_height() + 0.5,
+                "the stats take {stats} px at {width} px wide, and with the conversation \
+                 and the log the tab needs {needed} px, but the smallest window leaves \
+                 {} px",
+                smallest_tab_height()
+            );
+        }
+    }
+
+    /// The stats only scroll on a monitor that cannot give the window the
+    /// height it asks for: there they take the height they are given and
+    /// scroll, rather than push the conversation off the screen.
+    #[test]
+    fn the_stats_take_the_height_they_are_given_when_it_is_less_than_they_need() {
+        let report = full_report();
+        let width = smallest_tab_width();
+        let stats = painted_stats(width, &report);
+        for max_height in [60.0, 120.0, stats - 1.0] {
+            let painted = painted_stats_in(width, max_height, Some(&report));
+            assert!(
+                painted <= max_height + 0.5,
+                "the stats painted {painted} px in a panel that may take {max_height} px"
+            );
+        }
+        // And with the height the window gives them, they take what they need.
+        let painted = painted_stats_in(width, stats + 10.0, Some(&report));
+        assert!(
+            (painted - stats).abs() < 0.5,
+            "the stats painted {painted} px where they need {stats} px"
+        );
+    }
+
+    /// The tab really reserves the height of the stats: a panel that scrolled
+    /// inside a cap would paint a shorter tab than the stats need.
+    #[test]
+    fn the_tab_reserves_the_whole_height_of_the_stats() {
+        let report = full_report();
+        let width = smallest_tab_width();
+        let stats = painted_stats(width, &report);
+        let size = egui::vec2(width, smallest_tab_height());
+        let (content, panel) = painted_tab_with(size, Some(&report));
+
+        assert!(
+            content.y + 0.5 >= stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP,
+            "the tab painted {} px and the stats alone need {stats} px",
+            content.y
+        );
+        assert!(
+            content.y <= panel.y + 0.5,
+            "painted {} px high in a panel of {} px",
+            content.y,
+            panel.y
+        );
+    }
+
+    /// The log is the row that gives way: it is the one that scrolls, so it
+    /// takes what is left once the conversation has the height it needs.
+    #[test]
+    fn the_log_is_the_row_that_gives_way() {
+        for height in [0.0, 60.0, 120.0, 200.0, 290.0, 800.0] {
+            for gap in [0.0, 8.0, 20.0] {
+                let (chat, log) = stacked_heights(height, gap);
+                let room = (height - gap).max(0.0);
+                assert!(chat + log <= room + 0.01, "chat {chat}, log {log}");
+                assert!(log >= -0.01, "the log never has a negative height: {log}");
+                if room < MIN_CHAT_HEIGHT {
+                    assert!(
+                        (chat - room).abs() < 0.01,
+                        "the conversation takes what there is: {chat} of {room}"
+                    );
+                } else {
+                    assert!(
+                        chat >= MIN_CHAT_HEIGHT - 0.01,
+                        "the conversation keeps the height it needs: {chat}"
+                    );
+                }
             }
         }
-        // With room to spare the facts take their share, under their cap.
-        assert_eq!(facts_height(1200.0, 0.0), MAX_FACTS_HEIGHT);
-        assert_eq!(facts_height(400.0, 0.0), 400.0 * FACTS_SHARE);
-        // A window too short for the rows below gives the facts nothing rather
-        // than push the conversation off the bottom.
-        assert_eq!(facts_height(300.0, 400.0), 0.0);
     }
 
     #[test]
@@ -1493,112 +1697,132 @@ mod tests {
         assert!(!send_shortcut(egui::Modifiers::default(), false));
     }
 
-    #[test]
-    fn a_wide_panel_shows_two_pairs_a_row() {
-        assert_eq!(fact_pairs(1300.0), 2);
-        assert_eq!(fact_pairs(FACT_PAIR_MIN * 2.0 + FACT_PAIR_GAP), 2);
+    /// A pair of facts of a given width, for the packing of the rows.
+    fn fact<'a>(label: &'a str, value: &'a str, label_width: f32, value_width: f32) -> Fact<'a> {
+        Fact {
+            label,
+            value,
+            label_width,
+            value_width,
+        }
     }
 
     #[test]
-    fn a_narrow_panel_shows_one_pair_a_row_rather_than_broken_values() {
-        assert_eq!(fact_pairs(FACT_PAIR_MIN * 2.0 + FACT_PAIR_GAP - 1.0), 1);
-        assert_eq!(fact_pairs(200.0), 1);
+    fn every_pair_is_in_a_row_in_the_order_it_was_given() {
+        // Nothing is dropped and nothing is reordered: the reader finds every
+        // fact where the product put it.
+        let facts: Vec<Fact<'_>> = (0..10)
+            .map(|index| fact("label", "value", 40.0, 20.0 + index as f32 * 7.0))
+            .collect();
+        for available in [240.0, 400.0, 640.0, 1300.0] {
+            let lines = fact_lines(&facts, available);
+            let order: Vec<usize> = lines.iter().flatten().copied().collect();
+            assert_eq!(order, (0..10).collect::<Vec<_>>(), "at {available} px");
+        }
     }
 
     #[test]
-    fn a_pair_is_capped_so_the_columns_do_not_drift_apart() {
-        assert_eq!(fact_pair_width(1400.0, 2, false), FACT_PAIR_MAX);
-        assert_eq!(fact_pair_width(1400.0, 1, false), FACT_PAIR_MAX);
+    fn short_facts_share_a_row_so_the_panel_is_as_short_as_the_facts_allow() {
+        // Three pairs of 100 px and a gap of 28 px: two pairs fit in 240 px and
+        // the third starts a row of its own; in 400 px all three share a row.
+        let facts = vec![
+            fact("a", "1", 40.0, 48.0),
+            fact("b", "2", 40.0, 48.0),
+            fact("c", "3", 40.0, 48.0),
+        ];
+        assert_eq!(fact_lines(&facts, 240.0), vec![vec![0, 1], vec![2]]);
+        assert_eq!(fact_lines(&facts, 400.0), vec![vec![0, 1, 2]]);
+        // A group of nothing has no row at all.
+        assert!(fact_lines(&[], 400.0).is_empty());
     }
 
     #[test]
-    fn two_groups_side_by_side_still_give_every_pair_its_smallest_width() {
-        let group = fact_group_width(1300.0, 2);
-        assert!(group >= FACT_PAIR_MIN, "group {group}");
-        assert!(fact_pair_width(group, 2, false) >= FACT_PAIR_MIN);
+    fn a_pair_that_is_wider_than_the_panel_takes_a_row_of_its_own() {
+        // The middle pair needs 452 px in a panel of 300 px: it is painted
+        // alone and wraps there, and the pairs around it are not pushed out of
+        // the panel.
+        let facts = vec![
+            fact("a", "1", 40.0, 40.0),
+            fact("b", "2", 40.0, 400.0),
+            fact("c", "3", 40.0, 40.0),
+        ];
+        assert_eq!(
+            fact_lines(&facts, 300.0),
+            vec![vec![0], vec![1], vec![2]]
+        );
     }
 
     #[test]
-    fn a_pair_shares_the_width_of_its_group() {
-        // A group narrow enough that neither pair reaches the cap: the gap is
-        // taken once and what is left is shared.
-        let available = 700.0;
-        let width = fact_pair_width(available, 2, false);
-        assert_eq!(width, (available - FACT_PAIR_GAP) / 2.0);
-        assert!(width >= FACT_PAIR_MIN && width <= FACT_PAIR_MAX);
-    }
-
-    #[test]
-    fn a_value_keeps_its_smallest_width_whatever_the_label_takes() {
-        // The width of the value is what the constant protects, so it is the
-        // width of the value that is checked — with a label far wider than any
-        // pair the product lays out.
-        for pair in [FACT_PAIR_MIN, 300.0, FACT_PAIR_MAX] {
-            for widest in [0.0, 60.0, 120.0, 400.0, 4000.0] {
-                let label = fact_label_width(pair, widest);
-                let value = fact_value_width(pair, label);
-                assert!(
-                    value >= FACT_VALUE_MIN,
-                    "value {value} for pair {pair} and label {widest}"
-                );
-                assert!(
-                    label + FACT_LABEL_GAP + value <= pair + f32::EPSILON,
-                    "the row is wider than the pair: {} for pair {pair}",
-                    label + FACT_LABEL_GAP + value
-                );
+    fn no_row_of_pairs_is_wider_than_the_panel_it_is_in() {
+        // A row that reached past the panel would push the border of the stats
+        // out of the window. A row of one pair may be wider than the panel —
+        // that pair wraps — and every other row fits.
+        let facts: Vec<Fact<'_>> = (0..12)
+            .map(|index| fact("label", "value", 60.0, 30.0 + 25.0 * index as f32))
+            .collect();
+        for available in [240.0, 400.0, 640.0, 860.0, 1300.0] {
+            for line in fact_lines(&facts, available) {
+                let width = line.iter().map(|index| facts[*index].width()).sum::<f32>()
+                    + FACT_PAIR_GAP * (line.len() as f32 - 1.0);
+                if line.len() > 1 {
+                    assert!(
+                        width <= available + 0.01,
+                        "a row of {} pairs takes {width} px in a panel of {available} px",
+                        line.len()
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn a_label_that_is_wider_than_its_column_wraps_instead_of_pushing_the_value_out() {
-        let pair = FACT_PAIR_MIN;
-        let label = fact_label_width(pair, 4000.0);
-        assert_eq!(label, pair - FACT_LABEL_GAP - FACT_VALUE_MIN);
-        assert_eq!(fact_value_width(pair, label), FACT_VALUE_MIN);
+    fn a_value_takes_the_width_it_needs_and_never_more_than_the_panel() {
+        // The value is never wider than the text it holds, and never narrower
+        // than the text unless the panel forces it down to its smallest width.
+        for available in [240.0, 400.0, 1300.0] {
+            for label in [0.0, 60.0, 120.0] {
+                for natural in [0.0, 40.0, 200.0, 4000.0] {
+                    let value = fact_value_width(available, label, natural);
+                    assert!(
+                        value <= natural + 0.01,
+                        "value {value} is wider than the {natural} px it needs"
+                    );
+                    assert!(
+                        value >= natural.min(FACT_VALUE_MIN) - 0.01,
+                        "value {value} is under the {natural} px it needs"
+                    );
+                }
+            }
+        }
+        // And in a panel the window can give, the pair it belongs to fits.
+        for available in [240.0, 400.0, 640.0, 1300.0] {
+            let label = fact_label_width(available, 4000.0);
+            let value = fact_value_width(available, label, 4000.0);
+            assert!(
+                label + FACT_LABEL_GAP + value <= available + 0.01,
+                "a pair of {} px in a panel of {available} px",
+                label + FACT_LABEL_GAP + value
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_that_is_wider_than_the_panel_wraps_instead_of_pushing_the_value_out() {
+        let available = 240.0;
+        let label = fact_label_width(available, 4000.0);
+        assert_eq!(label, available - FACT_LABEL_GAP - FACT_VALUE_MIN);
+        assert_eq!(fact_value_width(available, label, 4000.0), FACT_VALUE_MIN);
     }
 
     #[test]
     fn a_label_that_fits_takes_the_width_it_needs() {
         assert_eq!(fact_label_width(400.0, 100.0), 100.0);
-        assert_eq!(fact_value_width(400.0, 100.0), 400.0 - 100.0 - FACT_LABEL_GAP);
-    }
-
-    #[test]
-    fn a_stretched_pair_takes_the_width_of_the_panel() {
-        assert_eq!(fact_pair_width(1300.0, 1, true), 1300.0);
-        assert_eq!(fact_pair_width(100.0, 1, true), FACT_PAIR_MIN);
-    }
-
-    #[test]
-    fn a_group_that_shares_the_panel_takes_its_share() {
-        assert_eq!(fact_group_width(1300.0, 2), (1300.0 - FACT_GROUP_GAP) / 2.0);
-        assert_eq!(fact_group_width(1300.0, 1), 1300.0);
-    }
-
-    #[test]
-    fn a_group_is_never_wider_than_the_panel_it_is_in() {
-        // A floor that is wider than the panel would push the last group off
-        // the screen, which is what the check for the fit is there to prevent.
-        for available in [0.0, 60.0, 200.0, 480.0, 1300.0] {
-            for groups in [0usize, 1, 2, 3] {
-                assert!(
-                    fact_group_width(available, groups) <= available.max(1.0),
-                    "group wider than {available} for {groups} groups"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn groups_sit_side_by_side_only_when_every_one_of_them_fits() {
-        // Two groups and the gap between them need 2 * 240 + 32 = 512.
-        assert!(fact_groups_fit(1300.0, 2));
-        assert!(fact_groups_fit(FACT_PAIR_MIN * 2.0 + FACT_GROUP_GAP, 2));
-        assert!(!fact_groups_fit(FACT_PAIR_MIN * 2.0 + FACT_GROUP_GAP - 1.0, 2));
-        // One group always fits side by side with nothing: it is a row.
-        assert!(fact_groups_fit(0.0, 1));
-        assert!(fact_groups_fit(0.0, 0));
+        assert_eq!(fact_value_width(400.0, 100.0, 40.0), 40.0);
+        // A value that needs more than the panel has takes what there is.
+        assert_eq!(
+            fact_value_width(400.0, 100.0, 4000.0),
+            400.0 - 100.0 - FACT_LABEL_GAP
+        );
     }
 
     #[test]

@@ -62,7 +62,7 @@ fn window_params() -> CallParams {
 }
 
 /// The width of the sidebar.
-const SIDEBAR_WIDTH: f32 = 240.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
 
 /// The smallest width of the field a model reference is typed in.
 const MIN_MODEL_FIELD_WIDTH: f32 = 160.0;
@@ -79,29 +79,38 @@ pub fn model_field_width(available: f32, default_width: f32) -> f32 {
 }
 
 /// The size of the window when the product has no size of its own.
-pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 720.0);
+pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 820.0);
 
 /// The smallest the window may be.
 ///
 /// The size is the smallest one at which the three rows of a trace — the
-/// facts, the conversation and the log — still get the smallest heights they
-/// need. A smaller window would squeeze the conversation until the field a
+/// stats, the conversation and the log — still get the smallest heights they
+/// need, and at which the stats of a session that has all of them are shown at
+/// once. A smaller window would squeeze the conversation until the field a
 /// message is typed in leaves the screen, so the product says what it needs
 /// instead of showing a window whose chat cannot be reached.
 /// `the_smallest_window_leaves_room_for_every_row_of_a_trace` keeps the
-/// arithmetic honest.
-pub const MIN_WINDOW: (f32, f32) = (900.0, 600.0);
+/// arithmetic honest, and `the_stats_of_a_full_session_are_shown_all_at_once`
+/// measures the height the stats really take: at this width they need 394 px,
+/// and with the conversation, the floor of the log and the gaps the tab needs
+/// 678 px, which the 800 px of this window leave.
+///
+/// A monitor that cannot give the window this height — a small laptop, or a
+/// display scaled up — gets a window as tall as it can give: there the stats
+/// scroll rather than push the conversation off the screen, which is the only
+/// case in which anything but the log scrolls.
+pub const MIN_WINDOW: (f32, f32) = (900.0, 800.0);
 
 /// The height the top bar and the margins of the central panel take.
 ///
 /// Measured on the running window: the top bar is three rows of text and a
 /// field, and the central panel has a margin of its own.
 #[cfg(test)]
-const WINDOW_CHROME: f32 = 100.0;
+pub(crate) const WINDOW_CHROME: f32 = 100.0;
 
 /// The vertical gap egui puts between two widgets of the theme.
 #[cfg(test)]
-const WINDOW_ITEM_SPACING: f32 = 6.0;
+pub(crate) const WINDOW_ITEM_SPACING: f32 = 6.0;
 
 /// The settings the product starts with, and the problem with them.
 pub struct Startup {
