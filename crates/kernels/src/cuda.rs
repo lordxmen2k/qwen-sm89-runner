@@ -541,6 +541,38 @@ impl Backend for CudaBackend {
         self.download_bytes(src, dst)
     }
 
+    fn upload_at(&self, dst: &mut CudaBuf, offset: usize, src: &[u8]) -> Result<(), KernelError> {
+        let len = dst.data.len();
+        let end = offset
+            .checked_add(src.len())
+            .ok_or(KernelError::BadSize {
+                name: "upload_at",
+                got: src.len(),
+                want: len,
+            })?;
+        if end > len {
+            return Err(KernelError::BadSize {
+                name: "upload_at",
+                got: end,
+                want: len,
+            });
+        }
+        let mut view = dst.data.try_slice_mut(offset..end).ok_or(KernelError::BadSize {
+            name: "upload_at",
+            got: end,
+            want: len,
+        })?;
+        let started = Instant::now();
+        self.stream.memcpy_htod(src, &mut view).map_err(|e| {
+            KernelError::Backend(format!("upload {} bytes at {offset}: {e}", src.len()))
+        })?;
+        self.measure(|stats| {
+            stats.upload_bytes += src.len() as u64;
+            stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        });
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemv_at(
         &self,

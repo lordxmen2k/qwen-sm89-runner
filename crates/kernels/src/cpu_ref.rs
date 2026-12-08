@@ -127,6 +127,24 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn upload_at(&self, dst: &mut CpuBuf, offset: usize, src: &[u8]) -> Result<(), KernelError> {
+        let len = dst.bytes.len();
+        let end = offset
+            .checked_add(src.len())
+            .ok_or(KernelError::BadSize {
+                name: "upload_at",
+                got: src.len(),
+                want: len,
+            })?;
+        let target = dst.bytes.get_mut(offset..end).ok_or(KernelError::BadSize {
+            name: "upload_at",
+            got: end,
+            want: len,
+        })?;
+        target.copy_from_slice(src);
+        Ok(())
+    }
+
     fn download(&self, src: &CpuBuf, dst: &mut [u8]) -> Result<(), KernelError> {
         if dst.len() != src.len() {
             return Err(KernelError::BadSize {

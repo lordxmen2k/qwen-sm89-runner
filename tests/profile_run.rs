@@ -115,6 +115,15 @@ fn the_seconds_of_a_token_are_attributed() {
         wall / tokens as f64
     );
     println!("resident tensors at the end: {}", engine.resident_tensors());
+    println!(
+        "resident experts at the end: {} ({} MiB of a budget of {} MiB)",
+        engine.resident_experts(),
+        engine.resident_expert_bytes() / (1024 * 1024),
+        engine
+            .expert_budget()
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0)
+    );
 
     let Some(stats) = engine.stats() else {
         println!("this device does not measure, so the attribution is unknown");

@@ -119,6 +119,15 @@ pub trait Backend {
     fn upload(&self, dst: &mut Self::Buf, src: &[u8]) -> Result<(), KernelError>;
     fn download(&self, src: &Self::Buf, dst: &mut [u8]) -> Result<(), KernelError>;
 
+    /// Copy `src` into `dst` at `offset` bytes, leaving the rest of `dst` as
+    /// it was.
+    ///
+    /// A copy that would run past the end of the buffer is refused and writes
+    /// nothing: a buffer of the wrong size must never be written out of
+    /// bounds.
+    fn upload_at(&self, dst: &mut Self::Buf, offset: usize, src: &[u8])
+        -> Result<(), KernelError>;
+
     /// Compute `y = W·x` for the `rows × cols` block of the weight tensor `w`
     /// that starts `offset` BYTES into `w`.
     ///

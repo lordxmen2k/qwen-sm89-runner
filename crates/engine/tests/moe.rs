@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use engine::{sample_greedy, Engine};
+use engine::{sample_greedy, Engine, EngineError};
 use gguf::GgufModel;
 use half::f16;
 use kernels::CpuRefBackend;
@@ -19,7 +19,8 @@ use quant::GgmlType;
 use tempfile::tempdir;
 use testutil::{
     moe_fixture_seeded, moe_fixture_seeded_with_quantised_down_experts,
-    moe_fixture_seeded_without_shared_expert, MOE_VOCAB,
+    moe_fixture_seeded_without_shared_expert, MOE_EXPERT_FFN, MOE_EXPERTS_USED, MOE_HIDDEN,
+    MOE_VOCAB,
 };
 
 fn write(bytes: Vec<u8>) -> (tempfile::TempDir, PathBuf) {
@@ -410,18 +411,165 @@ fn a_mixture_of_experts_model_streams_the_same_answers_under_a_small_budget() {
     let map = validate(&model, &cfg).unwrap();
 
     let mut whole = Engine::new(CpuRefBackend::new(), &model, &cfg, &map, 16).unwrap();
-    // Room for the experts one token uses and one attention matrix, against a
-    // model several times that size: every layer has to give its weights back
-    // before the next one takes theirs.
-    let mut streamed =
-        Engine::with_weight_budget(CpuRefBackend::new(), &model, &cfg, &map, 16, 56 * 1024)
-            .unwrap();
+    // Room for a couple of tensors and for the two experts a token uses of one
+    // layer, against a model several times that size: every layer has to give
+    // its weights and its experts back before the next one takes theirs.
+    let mut streamed = Engine::with_budgets(
+        CpuRefBackend::new(),
+        &model,
+        &cfg,
+        &map,
+        16,
+        Some(96 * 1024),
+        Some(2 * one_expert_bytes()),
+    )
+    .unwrap();
 
     for pos in 0..3 {
         let expected = whole.forward(2, pos).unwrap();
         let got = streamed.forward(2, pos).unwrap();
         assert_eq!(expected, got, "streaming changed the logits of position {pos}");
     }
+}
+
+/// The bytes of one expert of the fixture: a gate, an up and a down projection
+/// of f32 values.
+fn one_expert_bytes() -> usize {
+    (MOE_HIDDEN * MOE_EXPERT_FFN) as usize * 4 * 3
+}
+
+/// A token routes to the same experts when it is computed again, and the device
+/// keeps them, so nothing crosses the bus a second time.
+#[test]
+fn an_expert_the_device_already_holds_is_not_uploaded_again() {
+    let (_dir, path) = write(moe_fixture_seeded(7));
+    let mut engine = engine_for(&path, 16);
+
+    engine.forward(3, 0).unwrap();
+    let held = engine.resident_experts();
+    assert_eq!(
+        held,
+        2 * MOE_EXPERTS_USED as usize,
+        "two layers of {} experts each are on the device",
+        MOE_EXPERTS_USED
+    );
+    assert_eq!(engine.resident_expert_bytes(), held * one_expert_bytes());
+
+    engine.forward(3, 0).unwrap();
+    assert_eq!(
+        engine.resident_experts(),
+        held,
+        "the same token routes to the same experts, and they were already there"
+    );
+}
+
+/// The device is never handed more experts than its budget allows, and giving
+/// them back changes nothing about the answer.
+#[test]
+fn a_budget_for_two_experts_evicts_and_still_matches_the_reference() {
+    let (_dir, path) = write(moe_fixture_seeded(7));
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    let map = validate(&model, &cfg).unwrap();
+
+    let budget = 2 * one_expert_bytes();
+    let mut engine = Engine::with_budgets(
+        CpuRefBackend::new(),
+        &model,
+        &cfg,
+        &map,
+        16,
+        None,
+        Some(budget),
+    )
+    .unwrap();
+    assert_eq!(engine.expert_budget(), Some(budget));
+
+    let mut cache = Vec::new();
+    let mut token = 3u32;
+    for pos in 0..5 {
+        let expected = reference(&path, token, pos, &mut cache);
+        let got = engine.forward(token, pos).unwrap();
+        for (index, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "position {pos} logit {index}: the engine gave {a} and the reference {b}"
+            );
+        }
+        assert!(
+            engine.resident_experts() <= 2,
+            "position {pos} left {} experts on a device that holds 2",
+            engine.resident_experts()
+        );
+        assert!(engine.resident_expert_bytes() <= budget);
+        token = sample_greedy(&expected);
+    }
+}
+
+/// A budget that cannot hold one expert can never work, whatever is evicted, so
+/// the model is refused when it is loaded rather than at the first token.
+#[test]
+fn a_budget_that_cannot_hold_one_expert_is_refused_and_says_so() {
+    let (_dir, path) = write(moe_fixture_seeded(7));
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    let map = validate(&model, &cfg).unwrap();
+
+    let err = Engine::with_budgets(
+        CpuRefBackend::new(),
+        &model,
+        &cfg,
+        &map,
+        16,
+        None,
+        Some(1024),
+    )
+    .err()
+    .expect("a budget of 1024 bytes cannot hold an expert of 24576 bytes");
+
+    match err {
+        EngineError::WeightTooLarge { name, bytes, budget } => {
+            assert!(name.contains("expert"), "the refusal names the expert: {name}");
+            assert_eq!(bytes, one_expert_bytes());
+            assert_eq!(budget, 1024);
+        }
+        other => panic!("expected an expert that is too large, got {other}"),
+    }
+}
+
+/// One budget for the whole device, split between the weights that stream and
+/// the experts that stay: the split is stated, and the answers do not change.
+#[test]
+fn a_total_budget_is_split_between_the_weights_and_the_experts() {
+    let (_dir, path) = write(moe_fixture_seeded(7));
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    let map = validate(&model, &cfg).unwrap();
+
+    let mut whole = Engine::new(CpuRefBackend::new(), &model, &cfg, &map, 16).unwrap();
+    let mut engine =
+        Engine::with_weight_budget(CpuRefBackend::new(), &model, &cfg, &map, 16, 512 * 1024)
+            .unwrap();
+
+    let weights = engine.weight_budget().expect("a budget was given");
+    let experts = engine.expert_budget().expect("a mixture of experts gets an expert budget");
+    assert_eq!(
+        weights + experts,
+        512 * 1024,
+        "the two shares together are the budget the device was given"
+    );
+
+    for pos in 0..3 {
+        let expected = whole.forward(2, pos).unwrap();
+        let got = engine.forward(2, pos).unwrap();
+        assert_eq!(expected, got, "the split budget changed the logits of position {pos}");
+    }
+    assert!(
+        engine.resident_bytes() + engine.resident_expert_bytes() <= 512 * 1024,
+        "the device holds {} weight bytes and {} expert bytes",
+        engine.resident_bytes(),
+        engine.resident_expert_bytes()
+    );
 }
 
 /// The same model on the card. The expert weights are addressed inside one
@@ -456,4 +604,40 @@ fn a_mixture_of_experts_model_on_the_card_matches_the_cpu_reference() {
         token = sample_greedy(&expected);
     }
     assert!(worst < 1e-2, "the logits drifted by {worst}");
+}
+
+/// The card counts the bytes that cross the bus, so this is the measurement
+/// that says an expert the device holds is not uploaded again.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn an_expert_the_card_already_holds_is_not_uploaded_again() {
+    use kernels::CudaBackend;
+
+    let (_dir, path) = write(moe_fixture_seeded(7));
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    let map = validate(&model, &cfg).unwrap();
+
+    let mut gpu = Engine::new(CudaBackend::new().unwrap(), &model, &cfg, &map, 16).unwrap();
+
+    gpu.reset_stats();
+    gpu.forward(3, 0).unwrap();
+    let first = gpu.stats().expect("the card measures its uploads");
+    let held = gpu.resident_experts();
+    let expert_bytes = (held * one_expert_bytes()) as u64;
+    assert!(
+        first.upload_bytes >= expert_bytes,
+        "the first pass uploaded {} bytes and the experts alone are {expert_bytes}",
+        first.upload_bytes
+    );
+
+    gpu.reset_stats();
+    gpu.forward(3, 0).unwrap();
+    let second = gpu.stats().expect("the card measures its uploads");
+    assert_eq!(gpu.resident_experts(), held);
+    assert!(
+        second.upload_bytes < expert_bytes,
+        "the second pass uploaded {} bytes, and the experts it already held are {expert_bytes}",
+        second.upload_bytes
+    );
 }
