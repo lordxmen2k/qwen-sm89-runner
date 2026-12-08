@@ -11,13 +11,16 @@
 //! scrolled away, and it says so. A user that scrolls up is never fought
 //! with, and the newest line is never silently left off the screen.
 
+use std::time::SystemTime;
+
 use egui::Ui;
 use trace::{Level, TraceId};
 
 use crate::chat::{self, Conversation};
+use crate::resources::ResourceSample;
 use crate::runtime::SessionReport;
 use crate::ui::theme;
-use crate::ui::view_model::{self, TraceDetail, TraceSummary};
+use crate::ui::view_model::{self, LiveCall, TraceDetail, TraceSummary};
 
 /// What the tab of a trace asks the application to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +31,46 @@ pub enum Action {
     ClearChat,
     /// Follow the newest line of the log again.
     Follow,
+    /// Save what happened in this session to a file the user chooses.
+    ExportLog,
     /// Ask the endpoint of the product about itself.
     ClientConnect,
+}
+
+/// The title of the group of the call that is running.
+pub const LIVE_TITLE: &str = "Live";
+
+/// The title of the group of the resources of the machine.
+pub const RESOURCES_TITLE: &str = "Resources";
+
+/// The words of the button that saves what happened in a session.
+pub const EXPORT_LABEL: &str = "Export Log";
+
+/// What the stats show besides the report of the session.
+///
+/// The live numbers of the call that is running and the resources of the
+/// machine are not in the report: the report is what a session measured when it
+/// was last asked, and these are what the product sees right now.
+#[derive(Debug, Clone, Copy)]
+pub struct StatsExtras<'a> {
+    /// The call that is running, when one is.
+    pub live: Option<&'a LiveCall>,
+    /// The newest sample of the machine, when one has arrived.
+    pub resources: Option<&'a ResourceSample>,
+    /// The moment the panel is painted at, which the live numbers count to.
+    pub now: SystemTime,
+}
+
+impl StatsExtras<'_> {
+    /// Extras that hold nothing: a session that is not running and a machine
+    /// that has not been measured.
+    pub fn none() -> StatsExtras<'static> {
+        StatsExtras {
+            live: None,
+            resources: None,
+            now: SystemTime::UNIX_EPOCH,
+        }
+    }
 }
 
 /// Where the log of a trace stands.
@@ -189,6 +230,7 @@ pub fn paint(
     summary: &TraceSummary,
     detail: &TraceDetail,
     report: Option<&SessionReport>,
+    extras: StatsExtras<'_>,
     conversation: &mut Conversation,
     input: &mut String,
     log: &mut LogScroll,
@@ -209,7 +251,9 @@ pub fn paint(
     // than push the conversation off the screen.
     let below = MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 4.0 * spacing;
     let stats_height = (ui.available_height() - below).max(0.0);
-    paint_stats(ui, palette, summary, report, stats_height);
+    if let Some(asked) = paint_stats(ui, palette, summary, report, extras, stats_height) {
+        action = Some(asked);
+    }
 
     ui.add_space(ROW_GAP);
 
@@ -279,8 +323,10 @@ pub fn paint_stats(
     palette: &theme::Palette,
     summary: &TraceSummary,
     report: Option<&SessionReport>,
+    extras: StatsExtras<'_>,
     max_height: f32,
-) {
+) -> Option<Action> {
+    let mut action: Option<Action> = None;
     theme::panel(ui.style(), palette)
         .inner_margin(egui::Margin::symmetric(10.0, STATS_MARGIN))
         .show(ui, |ui| {
@@ -305,19 +351,72 @@ pub fn paint_stats(
                         ui.label(egui::RichText::new(short_label(&summary.title)).strong());
                         ui.add_space(8.0);
                         ui.colored_label(palette.dim, format!("[{}]", summary.state.label()));
+                        // Saving what happened is asked for from the panel that
+                        // shows what happened, at the far end of its title.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(EXPORT_LABEL).clicked() {
+                                action = Some(Action::ExportLog);
+                            }
+                        });
                     });
                     if let Some(report) = report {
-                        for (index, (title, rows)) in
-                            view_model::session_groups(report).iter().enumerate()
+                        for (index, (title, rows, title_colour, value_colour)) in
+                            stats_groups(report, extras, palette).iter().enumerate()
                         {
                             if index > 0 {
                                 ui.add_space(FACT_GROUP_GAP);
                             }
-                            paint_facts(ui, palette, title, rows);
+                            paint_facts(ui, palette, title, rows, *title_colour, *value_colour);
                         }
                     }
                 });
         });
+    action
+}
+
+/// One group of the stats: its name, its rows, and the colours of its title
+/// and of its values.
+type StatsGroup = (
+    &'static str,
+    Vec<(String, String)>,
+    egui::Color32,
+    egui::Color32,
+);
+
+/// The groups of the stats, in the order they are painted, with the colour of
+/// the title and of the values of each.
+///
+/// The call that is running comes first and in a colour of its own — it is the
+/// one number a reader watches — and the resources of the machine stand under
+/// it, so what the model uses is visible whether or not a call is running.
+/// Everything else keeps the colours of the rest of the window.
+fn stats_groups(
+    report: &SessionReport,
+    extras: StatsExtras<'_>,
+    palette: &theme::Palette,
+) -> Vec<StatsGroup> {
+    let mut groups: Vec<StatsGroup> = Vec::new();
+    if let Some(live) = extras.live {
+        groups.push((
+            LIVE_TITLE,
+            view_model::live_rows(live, extras.now),
+            palette.accent,
+            palette.accent,
+        ));
+    }
+    groups.push((
+        RESOURCES_TITLE,
+        view_model::resource_rows(
+            extras.resources.map(|sample| &sample.hardware),
+            extras.resources.and_then(|sample| sample.disk.as_ref()),
+        ),
+        palette.dim,
+        palette.text,
+    ));
+    for (title, rows) in view_model::session_groups(report) {
+        groups.push((title, rows, palette.dim, palette.text));
+    }
+    groups
 }
 
 /// One pair of facts, measured: the width of its label and of its value.
@@ -348,8 +447,15 @@ impl Fact<'_> {
 /// of a grid, because a grid hands a wrapping value whatever width is left of
 /// the row and a long model name is then broken in the middle; a value that is
 /// wider than the panel wraps at the edge of the panel instead.
-fn paint_facts(ui: &mut Ui, palette: &theme::Palette, title: &str, rows: &[(String, String)]) {
-    ui.colored_label(palette.dim, title);
+fn paint_facts(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    title: &str,
+    rows: &[(String, String)],
+    title_colour: egui::Color32,
+    value_colour: egui::Color32,
+) {
+    ui.colored_label(title_colour, title);
     let available = ui.available_width();
     let widest_label = rows
         .iter()
@@ -372,7 +478,7 @@ fn paint_facts(ui: &mut Ui, palette: &theme::Palette, title: &str, rows: &[(Stri
                 if index > 0 {
                     ui.add_space(FACT_PAIR_GAP);
                 }
-                paint_pair(ui, palette, &facts[*fact]);
+                paint_pair(ui, palette, &facts[*fact], value_colour);
             }
         });
     }
@@ -382,7 +488,12 @@ fn paint_facts(ui: &mut Ui, palette: &theme::Palette, title: &str, rows: &[(Stri
 ///
 /// The label wraps in its own column, so a label that is longer than the
 /// column reads whole instead of pushing the value off the panel.
-fn paint_pair(ui: &mut Ui, palette: &theme::Palette, fact: &Fact<'_>) {
+fn paint_pair(
+    ui: &mut Ui,
+    palette: &theme::Palette,
+    fact: &Fact<'_>,
+    value_colour: egui::Color32,
+) {
     ui.allocate_ui_with_layout(
         egui::vec2(fact.label_width, ui.available_height()),
         egui::Layout::top_down(egui::Align::Min),
@@ -395,7 +506,7 @@ fn paint_pair(ui: &mut Ui, palette: &theme::Palette, fact: &Fact<'_>) {
         egui::vec2(fact.value_width, ui.available_height()),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
-            ui.add(egui::Label::new(fact.value).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(fact.value).color(value_colour)).wrap());
         },
     );
 }
@@ -1060,13 +1171,15 @@ mod tests {
     use super::{
         chat_layout, fact_label_width, fact_lines, fact_value_width, input_height, log_rows,
         min_tab_height, paint, paint_chat, paint_log, paint_stats, rows_of,
-        scrolled_first, send_shortcut, short_label, stacked_heights, tail_first, Fact, LogPainted,
-        LogScroll, FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS,
-        LOG_FLOOR, MAX_INPUT_ROWS, MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT, PANEL_GAP,
-        ROW_GAP, STATS_TITLE,
+        scrolled_first, send_shortcut, short_label, stacked_heights, stats_groups, tail_first, Action,
+        Fact, LogPainted, LogScroll, StatsExtras, EXPORT_LABEL, FACT_LABEL_GAP, FACT_PAIR_GAP,
+        FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS, LIVE_TITLE, LOG_FLOOR, MAX_INPUT_ROWS,
+        MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT, PANEL_GAP, RESOURCES_TITLE, ROW_GAP,
+        STATS_TITLE,
     };
+    use crate::resources::ResourceSample;
     use crate::runtime::SessionReport;
-    use crate::ui::view_model::{TimelineRow, TraceDetail, TraceState, TraceSummary};
+    use crate::ui::view_model::{LiveCall, TimelineRow, TraceDetail, TraceState, TraceSummary};
 
     #[test]
     fn the_input_of_the_conversation_shows_at_least_three_rows() {
@@ -1191,7 +1304,7 @@ mod tests {
     /// the way the window paints it beside the side panel: a row that grows
     /// past its share pushes its own border out of the window.
     fn painted_tab(size: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
-        painted_tab_with(size, None)
+        painted_tab_with(size, None, StatsExtras::none())
     }
 
     /// Paints the whole tab of a trace that has a report, in a panel of this
@@ -1199,6 +1312,7 @@ mod tests {
     fn painted_tab_with(
         size: egui::Vec2,
         report: Option<&SessionReport>,
+        extras: StatsExtras<'_>,
     ) -> (egui::Vec2, egui::Vec2) {
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
@@ -1230,6 +1344,7 @@ mod tests {
                                 &summary,
                                 &detail,
                                 report,
+                                extras,
                                 &mut conversation,
                                 &mut input,
                                 &mut log,
@@ -1423,13 +1538,18 @@ mod tests {
     ///
     /// The panel is given more height than the stats of a session can need, so
     /// what is measured is the height the stats take and not a cap.
-    fn painted_stats(width: f32, report: &SessionReport) -> f32 {
-        painted_stats_in(width, 1000.0, Some(report))
+    fn painted_stats(width: f32, report: &SessionReport, extras: StatsExtras<'_>) -> f32 {
+        painted_stats_in(width, 1000.0, Some(report), extras)
     }
 
     /// Paints the stats of a session in a panel of this width that may take
     /// this height, and answers the height the panel took.
-    fn painted_stats_in(width: f32, max_height: f32, report: Option<&SessionReport>) -> f32 {
+    fn painted_stats_in(
+        width: f32,
+        max_height: f32,
+        report: Option<&SessionReport>,
+        extras: StatsExtras<'_>,
+    ) -> f32 {
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
         let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
@@ -1449,7 +1569,7 @@ mod tests {
                         egui::vec2(width, 1000.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            paint_stats(ui, &palette, &summary, report, max_height);
+                            let _ = paint_stats(ui, &palette, &summary, report, extras, max_height);
                             height = ui.min_rect().height();
                         },
                     );
@@ -1457,6 +1577,75 @@ mod tests {
             },
         );
         height
+    }
+
+    /// A call that is running, for the stats that show one.
+    fn live_call() -> LiveCall {
+        LiveCall {
+            prompt_tokens: Some(24),
+            tokens: 12,
+            started: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100),
+        }
+    }
+
+    /// A machine that was measured, for the stats that show one.
+    fn resource_sample() -> ResourceSample {
+        ResourceSample {
+            hardware: crate::hardware::Hardware::from_parts(
+                vec![crate::hardware::GpuInfo {
+                    index: 0,
+                    name: "RTX 4070 SUPER".into(),
+                    compute_capability: Some((8, 9)),
+                    total_vram_bytes: Some(12 << 30),
+                    free_vram_bytes: Some(2 << 30),
+                }],
+                crate::hardware::HostInfo {
+                    logical_cores: Some(16),
+                    physical_cores: Some(8),
+                    total_ram_bytes: Some(32 << 30),
+                    free_ram_bytes: Some(8 << 30),
+                },
+            ),
+            disk: Some(crate::hardware::DiskInfo {
+                free_bytes: 300 << 30,
+                total_bytes: 1000 << 30,
+            }),
+        }
+    }
+
+    /// The moment the stats of a call that is running are painted at.
+    fn painted_at() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(102)
+    }
+
+    /// The shapes the extras of the stats can take: a call that is running and
+    /// a machine that was measured, a call whose prompt was never counted and a
+    /// machine that measured nothing, a machine of several cards, and a session
+    /// with no call running at all.
+    fn stats_shapes() -> Vec<(&'static str, Option<LiveCall>, ResourceSample)> {
+        let unmeasured = LiveCall {
+            prompt_tokens: None,
+            tokens: 0,
+            started: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let nothing = ResourceSample {
+            hardware: crate::hardware::Hardware::default(),
+            disk: None,
+        };
+        let mut several = resource_sample();
+        several.hardware.gpus.push(crate::hardware::GpuInfo {
+            index: 1,
+            name: "RTX 4070 SUPER".into(),
+            compute_capability: Some((8, 9)),
+            total_vram_bytes: Some(12 << 30),
+            free_vram_bytes: Some(2 << 30),
+        });
+        vec![
+            ("measured", Some(live_call()), resource_sample()),
+            ("nothing measured", Some(unmeasured), nothing),
+            ("several cards", Some(live_call()), several),
+            ("no call running", None, resource_sample()),
+        ]
     }
 
     /// The panel is the one the user asked for by name.
@@ -1468,22 +1657,34 @@ mod tests {
     /// Everything a session measured is on the screen at once: the stats take
     /// the height they need, and the smallest window the product opens leaves
     /// room for them, for the conversation and for the floor of the log.
+    ///
+    /// The tallest stats the product paints are the ones of a session that has
+    /// every group, a call that is running and a machine that was measured.
+    /// The other shapes the extras can take are measured too, so the smallest
+    /// window holds whichever of them is on the screen.
     #[test]
     fn the_stats_of_a_full_session_are_shown_all_at_once() {
         let report = full_report();
         let spacing = crate::ui::app::WINDOW_ITEM_SPACING;
         let smallest = smallest_tab_width();
-        for width in [smallest, smallest * 1.5, smallest * 2.0] {
-            let stats = painted_stats(width, &report);
-            let needed =
-                stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 5.0 * spacing;
-            assert!(
-                needed <= smallest_tab_height() + 0.5,
-                "the stats take {stats} px at {width} px wide, and with the conversation \
-                 and the log the tab needs {needed} px, but the smallest window leaves \
-                 {} px",
-                smallest_tab_height()
-            );
+        for (name, live, sample) in stats_shapes() {
+            let extras = StatsExtras {
+                live: live.as_ref(),
+                resources: Some(&sample),
+                now: painted_at(),
+            };
+            for width in [smallest, smallest * 1.5, smallest * 2.0] {
+                let stats = painted_stats(width, &report, extras);
+                let needed =
+                    stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 5.0 * spacing;
+                assert!(
+                    needed <= smallest_tab_height() + 0.5,
+                    "the {name} stats take {stats} px at {width} px wide, and with the \
+                     conversation and the log the tab needs {needed} px, but the smallest \
+                     window leaves {} px",
+                    smallest_tab_height()
+                );
+            }
         }
     }
 
@@ -1494,16 +1695,23 @@ mod tests {
     fn the_stats_take_the_height_they_are_given_when_it_is_less_than_they_need() {
         let report = full_report();
         let width = smallest_tab_width();
-        let stats = painted_stats(width, &report);
+        let live = live_call();
+        let sample = resource_sample();
+        let extras = StatsExtras {
+            live: Some(&live),
+            resources: Some(&sample),
+            now: painted_at(),
+        };
+        let stats = painted_stats(width, &report, extras);
         for max_height in [60.0, 120.0, stats - 1.0] {
-            let painted = painted_stats_in(width, max_height, Some(&report));
+            let painted = painted_stats_in(width, max_height, Some(&report), extras);
             assert!(
                 painted <= max_height + 0.5,
                 "the stats painted {painted} px in a panel that may take {max_height} px"
             );
         }
         // And with the height the window gives them, they take what they need.
-        let painted = painted_stats_in(width, stats + 10.0, Some(&report));
+        let painted = painted_stats_in(width, stats + 10.0, Some(&report), extras);
         assert!(
             (painted - stats).abs() < 0.5,
             "the stats painted {painted} px where they need {stats} px"
@@ -1516,9 +1724,16 @@ mod tests {
     fn the_tab_reserves_the_whole_height_of_the_stats() {
         let report = full_report();
         let width = smallest_tab_width();
-        let stats = painted_stats(width, &report);
+        let live = live_call();
+        let sample = resource_sample();
+        let extras = StatsExtras {
+            live: Some(&live),
+            resources: Some(&sample),
+            now: painted_at(),
+        };
+        let stats = painted_stats(width, &report, extras);
         let size = egui::vec2(width, smallest_tab_height());
-        let (content, panel) = painted_tab_with(size, Some(&report));
+        let (content, panel) = painted_tab_with(size, Some(&report), extras);
 
         assert!(
             content.y + 0.5 >= stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP,
@@ -1531,6 +1746,201 @@ mod tests {
             content.y,
             panel.y
         );
+    }
+
+    /// The call that is running is the first thing the stats show, in a colour
+    /// of its own, and the resources of the machine stand under it.
+    #[test]
+    fn the_live_numbers_are_painted_in_a_colour_of_their_own() {
+        let report = full_report();
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let live = live_call();
+        let sample = resource_sample();
+        let extras = StatsExtras {
+            live: Some(&live),
+            resources: Some(&sample),
+            now: painted_at(),
+        };
+
+        let groups = stats_groups(&report, extras, &palette);
+
+        assert_eq!(groups[0].0, LIVE_TITLE, "the call that is running comes first");
+        assert_eq!(
+            groups[0].2, palette.accent,
+            "the title of the live numbers is the accent"
+        );
+        assert_eq!(
+            groups[0].3, palette.accent,
+            "the values of the live numbers are the accent"
+        );
+        let live_labels: Vec<&str> = groups[0].1.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            live_labels,
+            vec!["Prompt tokens", "Generated tokens", "Elapsed", "Tokens per second"],
+            "the live numbers are the ones a reader watches while a call runs"
+        );
+        assert_eq!(
+            groups[0].1[0].1, "24",
+            "the prompt tokens the call counted are shown"
+        );
+        assert_eq!(groups[0].1[1].1, "12", "the tokens produced so far are shown");
+
+        assert_eq!(groups[1].0, RESOURCES_TITLE);
+        let kinds: Vec<&str> = groups[1].1.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["GPU memory", "System memory", "Disk"],
+            "every kind of resource is a row of its own"
+        );
+
+        // Every other group keeps the colours of the rest of the window, so the
+        // live numbers are the only ones that stand out.
+        for (title, _, title_colour, value_colour) in &groups[2..] {
+            assert_eq!(*title_colour, palette.dim, "{title}");
+            assert_eq!(*value_colour, palette.text, "{title}");
+        }
+    }
+
+    /// A session with nothing running shows the machine and nothing live: a
+    /// group that has nothing to say is not there.
+    #[test]
+    fn a_session_with_nothing_running_shows_no_live_group() {
+        let report = full_report();
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+
+        let groups = stats_groups(&report, StatsExtras::none(), &palette);
+
+        assert_eq!(groups[0].0, RESOURCES_TITLE);
+        for (_, value) in &groups[0].1 {
+            assert_eq!(
+                value, "not measured",
+                "a machine that was not measured claims no number"
+            );
+        }
+        assert!(
+            !groups.iter().any(|(title, ..)| *title == LIVE_TITLE),
+            "no call is running, so there are no live numbers"
+        );
+    }
+
+    /// A machine that was measured shows what it uses, and a session that has
+    /// run no call still shows it: the resources are there at all times.
+    #[test]
+    fn the_resources_are_shown_even_when_no_call_is_running() {
+        let report = full_report();
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let sample = resource_sample();
+        let extras = StatsExtras {
+            live: None,
+            resources: Some(&sample),
+            now: painted_at(),
+        };
+
+        let groups = stats_groups(&report, extras, &palette);
+
+        assert_eq!(groups[0].0, RESOURCES_TITLE);
+        assert_eq!(groups[0].1[0].1, "10.00 GiB of 12.00 GiB used");
+        assert_eq!(groups[0].1[1].1, "24.00 GiB of 32.00 GiB used");
+        assert_eq!(groups[0].1[2].1, "700.00 GiB of 1000.00 GiB used");
+    }
+
+    /// The button that saves what happened is at the far end of the title of
+    /// the stats, and pressing it asks for the log to be saved.
+    #[test]
+    fn the_export_button_asks_for_the_log_to_be_saved() {
+        let report = full_report();
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let summary = summary();
+        let width = smallest_tab_width();
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width * 2.0, 2000.0));
+
+        // The stats are painted once to find where the panel really stands.
+        let mut panel = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 1000.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            let _ = paint_stats(
+                                ui,
+                                &palette,
+                                &summary,
+                                Some(&report),
+                                StatsExtras::none(),
+                                1000.0,
+                            );
+                            panel = ui.min_rect();
+                        },
+                    );
+                });
+            },
+        );
+
+        // The button stands at the far end of the title row of the panel: the
+        // press lands inside it, and inside nothing else.
+        let press = egui::pos2(panel.max.x - 30.0, panel.min.y + 20.0);
+        let mut action = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(press),
+                    egui::Event::PointerButton {
+                        pos: press,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: press,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 1000.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            action = paint_stats(
+                                ui,
+                                &palette,
+                                &summary,
+                                Some(&report),
+                                StatsExtras::none(),
+                                1000.0,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+
+        assert_eq!(
+            action,
+            Some(Action::ExportLog),
+            "pressing the button of the stats asks for the log to be saved"
+        );
+    }
+
+    /// The words of the button are the ones the product shows.
+    #[test]
+    fn the_export_button_is_named_export_log() {
+        assert_eq!(EXPORT_LABEL, "Export Log");
+        assert_eq!(LIVE_TITLE, "Live");
+        assert_eq!(RESOURCES_TITLE, "Resources");
     }
 
     /// The log is the row that gives way: it is the one that scrolls, so it

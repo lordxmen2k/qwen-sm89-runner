@@ -25,16 +25,24 @@ use trace::{Event, TraceId};
 
 use crate::branding;
 use crate::chat;
+use crate::dialog;
 use crate::endpoint_client;
 use crate::hardware::Hardware;
 use crate::persist::{Settings, WindowGeometry};
+use crate::resources::{ResourceSample, ResourceWatcher};
 use crate::runtime::{CallEvent, CallParams, Runtime, StopReason};
 use crate::server::{self, Server};
 use crate::ui::about;
 use crate::ui::run_tab::{self, RunView};
 use crate::ui::theme::{self, ThemeChoice};
 use crate::ui::trace_tab::{self, Action};
-use crate::ui::view_model::{self, TraceDetail, TraceState, TraceSummary};
+use crate::ui::view_model::{self, LiveCall, TraceDetail, TraceState, TraceSummary};
+
+/// How often the machine is measured for the resources of the stats panel.
+///
+/// A probe starts a process and opens a CUDA context, so it is never done per
+/// frame: twice a second is often enough to watch a model run.
+const RESOURCE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How often the interface looks for work while a load or a call is running.
 const BUSY_POLL: Duration = Duration::from_millis(100);
@@ -79,7 +87,7 @@ pub fn model_field_width(available: f32, default_width: f32) -> f32 {
 }
 
 /// The size of the window when the product has no size of its own.
-pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 820.0);
+pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 900.0);
 
 /// The smallest the window may be.
 ///
@@ -91,15 +99,19 @@ pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 820.0);
 /// instead of showing a window whose chat cannot be reached.
 /// `the_smallest_window_leaves_room_for_every_row_of_a_trace` keeps the
 /// arithmetic honest, and `the_stats_of_a_full_session_are_shown_all_at_once`
-/// measures the height the stats really take: at this width they need 394 px,
-/// and with the conversation, the floor of the log and the gaps the tab needs
-/// 678 px, which the 800 px of this window leave.
+/// measures the height the stats really take — a session with every group, a
+/// call that is running and a machine that was measured. The width matters as
+/// much as the height: the pairs of the stats share a row when there is room
+/// for them, so the panel of a narrow window is taller. At the 760 px this
+/// window leaves for the tab the tallest stats take 469 px, and with the
+/// conversation, the floor of the log and the gaps the tab needs 753 px, which
+/// the 780 px of this window leave.
 ///
 /// A monitor that cannot give the window this height — a small laptop, or a
 /// display scaled up — gets a window as tall as it can give: there the stats
 /// scroll rather than push the conversation off the screen, which is the only
 /// case in which anything but the log scrolls.
-pub const MIN_WINDOW: (f32, f32) = (900.0, 800.0);
+pub const MIN_WINDOW: (f32, f32) = (1000.0, 880.0);
 
 /// The height the top bar and the margins of the central panel take.
 ///
@@ -164,6 +176,8 @@ struct ChatState {
     input: String,
     /// The turn that is running.
     turn: Option<Turn>,
+    /// The numbers of the call that is running, while one is.
+    live: Option<LiveCall>,
 }
 
 /// The turn that is running.
@@ -268,6 +282,13 @@ pub struct BarracudaApp {
     notice: Option<String>,
     /// The size of the window, as it was last painted.
     window: Option<WindowGeometry>,
+    /// The thread that measures the machine for the stats panel.
+    resources: Option<ResourceWatcher>,
+    /// The model file the thread was started for, which is the volume its disk
+    /// row is about.
+    watched: Option<PathBuf>,
+    /// The newest measurement of the machine, when one has arrived.
+    sample: Option<ResourceSample>,
     /// Whether the thread that wakes the window for new events was started.
     notifier: bool,
 }
@@ -353,6 +374,9 @@ impl BarracudaApp {
             about_open: false,
             notice: None,
             window: None,
+            resources: None,
+            watched: None,
+            sample: None,
             notifier: false,
         };
         app.tabs.push(Tab::new(TabKind::Endpoints, TraceId(0)));
@@ -482,6 +506,55 @@ impl BarracudaApp {
         changed
     }
 
+    /// Reads the newest measurement of the machine, and says whether a new one
+    /// arrived.
+    ///
+    /// The machine is measured on a thread of its own: a probe starts a
+    /// process and opens a CUDA context, which is far too much to do while a
+    /// frame is painted. The window takes the newest sample that thread has
+    /// delivered and never blocks for one.
+    fn poll_resources(&mut self) -> bool {
+        self.watch_resources();
+        let Some(watcher) = &self.resources else {
+            return false;
+        };
+        match watcher.latest() {
+            Some(sample) => {
+                self.sample = Some(sample);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Starts the thread that measures the machine, and starts it again when
+    /// the model that is ready is another file.
+    ///
+    /// The disk row of the stats is the volume of the file the model was read
+    /// from, so a watcher is bound to the model that is ready. The watcher it
+    /// replaces is stopped and dropped on a thread of its own: a probe that is
+    /// in flight must never hold a frame.
+    fn watch_resources(&mut self) {
+        let path = self
+            .runtime
+            .ready_report()
+            .and_then(|report| report.path)
+            .map(PathBuf::from);
+        if self.resources.is_some() && self.watched == path {
+            return;
+        }
+        if let Some(old) = self.resources.take() {
+            old.stop();
+            let _ = std::thread::Builder::new()
+                .name("barracuda-resources-retire".to_string())
+                .spawn(move || drop(old));
+        }
+        self.watched = path.clone();
+        self.resources = Some(ResourceWatcher::start(path, RESOURCE_INTERVAL));
+        // The sample of the watcher that was replaced is about another model.
+        self.sample = None;
+    }
+
     /// Reads what the running turns of the conversations report.
     fn drain_turns(&mut self) -> bool {
         let mut changed = false;
@@ -489,7 +562,7 @@ impl BarracudaApp {
             let Some(mut turn) = tab.chat.turn.take() else {
                 continue;
             };
-            let (reported, ended) = drain_one(&mut turn, &mut tab.chat.conversation);
+            let (reported, ended) = drain_one(&mut turn, &mut tab.chat);
             changed |= reported;
             if !ended {
                 tab.chat.turn = Some(turn);
@@ -500,7 +573,7 @@ impl BarracudaApp {
         // endpoint would never reach the conversation, and the turn would
         // stay set for ever.
         if let Some(mut turn) = self.client.chat.turn.take() {
-            let (reported, ended) = drain_one(&mut turn, &mut self.client.chat.conversation);
+            let (reported, ended) = drain_one(&mut turn, &mut self.client.chat);
             changed |= reported;
             if !ended {
                 self.client.chat.turn = Some(turn);
@@ -823,6 +896,24 @@ impl BarracudaApp {
         let summary = self.tabs[index].summary.clone();
         let detail = self.tabs[index].detail.clone();
         let report = self.runtime.report(id);
+        // The call that is running. The one the window started carries the
+        // tokens of its prompt; a call the endpoint of the product serves for
+        // another client is watched through the events of the trace, which do
+        // not say how many tokens the prompt had. Either way the moment the
+        // call started is the one the trace recorded, not the one the window
+        // happened to read the event at.
+        let mut live = self.tabs[index].chat.live;
+        if let Some(from_events) = view_model::running_call(&self.tabs[index].events) {
+            match live.as_mut() {
+                Some(live) => live.started = from_events.started,
+                None => live = Some(from_events),
+            }
+        }
+        let extras = trace_tab::StatsExtras {
+            live: live.as_ref(),
+            resources: self.sample.as_ref(),
+            now: SystemTime::now(),
+        };
         let tab = &mut self.tabs[index];
         let chat = &mut tab.chat;
         let log = &mut tab.log;
@@ -835,6 +926,7 @@ impl BarracudaApp {
                 &summary,
                 &detail,
                 report.as_ref(),
+                extras,
                 &mut chat.conversation,
                 &mut chat.input,
                 log,
@@ -1019,7 +1111,37 @@ impl BarracudaApp {
                     self.tabs[index].log.follow = true;
                 }
             }
+            Action::ExportLog => self.export_log(id),
             Action::ClientConnect => self.probe_client(),
+        }
+    }
+
+    /// Saves what happened in a session to a file the user chooses.
+    ///
+    /// The events written are the ones the registry still holds: a log that
+    /// was full dropped its oldest rows, and the export is of what is there,
+    /// never of rows the product no longer has. A dialog that is cancelled
+    /// saves nothing and says nothing; a file that cannot be written says why.
+    fn export_log(&mut self, id: TraceId) {
+        let Some(handle) = self.runtime.registry().handle(id) else {
+            self.notice = Some("there is no trace to export".to_string());
+            return;
+        };
+        let events = handle.events();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or(0);
+        let offered = dialog::default_file_name(id.0, now);
+        let Some(path) = dialog::save_file("Export log", &offered) else {
+            return;
+        };
+        match write_log(&path, &events) {
+            Ok(()) => self.notice = None,
+            Err(e) => self.notice = Some(format!(
+                "cannot save the log to {}: {e}",
+                path.display()
+            )),
         }
     }
 
@@ -1031,6 +1153,10 @@ impl BarracudaApp {
             Action::ClearChat => self.client.chat.conversation.clear(),
             Action::ClientConnect => self.probe_client(),
             Action::Follow => {}
+            // The panel of the client paints no stats, so it has no button
+            // that asks for a log to be saved: the session it talks to is the
+            // endpoint of the product, whose trace has a tab of its own.
+            Action::ExportLog => {}
         }
     }
 
@@ -1151,6 +1277,15 @@ fn client_request(
     }
 }
 
+/// Writes the events of a trace to a file, as JSON Lines.
+///
+/// One event is one line, so the file can be read by anything that reads JSON
+/// and compared with another export of the same trace. A path that cannot be
+/// written is an error the caller reports; nothing here panics.
+fn write_log(path: &Path, events: &[Event]) -> std::io::Result<()> {
+    std::fs::write(path, trace::to_jsonl(events))
+}
+
 impl Tab {
     /// A tab of a subject.
     fn new(kind: TabKind, id: TraceId) -> Tab {
@@ -1174,40 +1309,57 @@ impl ChatState {
             conversation: chat::Conversation::new(),
             input: String::new(),
             turn: None,
+            live: None,
         }
     }
 }
 
-/// What a call of the local runtime reports, applied to a conversation.
+/// What a call of the local runtime reports, applied to a chat.
 ///
 /// The answer says whether the event ended the turn. A turn that already
 /// reported its end is never failed afterwards.
-fn apply_local(conversation: &mut chat::Conversation, event: CallEvent) -> bool {
+///
+/// The live numbers of the call are kept beside the conversation: the tokens
+/// of the prompt the runtime counted, the tokens produced so far and the
+/// moment the call began. They are there while the call runs and gone when it
+/// ends, so the stats never show a call that is not running.
+fn apply_local(chat: &mut ChatState, event: CallEvent) -> bool {
     match event {
-        CallEvent::Started { .. } => false,
+        CallEvent::Started { prompt_tokens } => {
+            chat.live = Some(LiveCall {
+                prompt_tokens: Some(prompt_tokens),
+                tokens: 0,
+                started: SystemTime::now(),
+            });
+            false
+        }
         CallEvent::Token { text, .. } => {
-            conversation.push_token(&text);
+            chat.conversation.push_token(&text);
+            if let Some(live) = chat.live.as_mut() {
+                live.tokens = live.tokens.saturating_add(1);
+            }
             false
         }
         CallEvent::Finished { timings, stop, .. } => {
-            conversation.finish(chat::Timings::measured(&timings), Some(stop));
+            chat.conversation.finish(chat::Timings::measured(&timings), Some(stop));
+            chat.live = None;
             true
         }
         CallEvent::Refused(reason) | CallEvent::Failed(reason) => {
-            conversation.fail(&reason);
+            chat.conversation.fail(&reason);
+            chat.live = None;
             true
         }
     }
 }
 
-/// What a turn of the endpoint of the product reports, applied to a
-/// conversation.
+/// What a turn of the endpoint of the product reports, applied to a chat.
 ///
 /// The answer says whether the event ended the turn.
-fn apply_client_turn(conversation: &mut chat::Conversation, event: ClientTurn) -> bool {
+fn apply_client_turn(chat: &mut ChatState, event: ClientTurn) -> bool {
     match event {
         ClientTurn::Token(text) => {
-            conversation.push_token(&text);
+            chat.conversation.push_token(&text);
             false
         }
         ClientTurn::Done(Ok(reply)) => {
@@ -1217,11 +1369,11 @@ fn apply_client_turn(conversation: &mut chat::Conversation, event: ClientTurn) -
                 .finish_reason
                 .as_deref()
                 .and_then(StopReason::parse);
-            conversation.finish(reply.timings(), stop);
+            chat.conversation.finish(reply.timings(), stop);
             true
         }
         ClientTurn::Done(Err(e)) => {
-            conversation.fail(&e.to_string());
+            chat.conversation.fail(&e.to_string());
             true
         }
     }
@@ -1234,23 +1386,24 @@ fn apply_client_turn(conversation: &mut chat::Conversation, event: ClientTurn) -
 /// already reported its end is never failed by the sender going away: the
 /// sender of a finished call is dropped as soon as the call is over, and that
 /// is not a failure. Only a turn that ended without saying anything is failed.
-fn drain_one(turn: &mut Turn, conversation: &mut chat::Conversation) -> (bool, bool) {
+fn drain_one(turn: &mut Turn, chat: &mut ChatState) -> (bool, bool) {
     let mut changed = false;
     let mut ended = false;
     loop {
         match turn.try_next() {
             Ok(TurnEvent::Local(event)) => {
                 changed = true;
-                ended |= apply_local(conversation, event);
+                ended |= apply_local(chat, event);
             }
             Ok(TurnEvent::Client(event)) => {
                 changed = true;
-                ended |= apply_client_turn(conversation, event);
+                ended |= apply_client_turn(chat, event);
             }
             Err(TryRecvError::Empty) => return (changed, ended),
             Err(TryRecvError::Disconnected) => {
                 if !ended {
-                    conversation.fail("the turn ended without an answer");
+                    chat.conversation.fail("the turn ended without an answer");
+                    chat.live = None;
                     changed = true;
                 }
                 return (changed, true);
@@ -1305,6 +1458,9 @@ impl eframe::App for BarracudaApp {
         self.wake_on_new_events(ctx);
 
         let changed = self.poll();
+        // The machine is measured for the stats panel, whether or not a trace
+        // has anything new: what the model uses must be visible at all times.
+        let measured = self.poll_resources();
         if !self.started {
             self.start();
         }
@@ -1318,7 +1474,7 @@ impl eframe::App for BarracudaApp {
         about::window(ctx, &mut about_open, base_url);
         self.about_open = about_open;
 
-        if changed {
+        if changed || measured {
             // Something happened, so the next frame comes at once.
             ctx.request_repaint();
         }
@@ -1349,8 +1505,9 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, model_field_width, startup_model, BarracudaApp, ClientTurn, Turn,
-        DEFAULT_WINDOW, MIN_WINDOW, WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        client_request, drain_one, model_field_width, startup_model, write_log, BarracudaApp,
+        ChatState, ClientTurn, Turn, DEFAULT_WINDOW, MIN_WINDOW, WINDOW_CHROME,
+        WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::endpoint_client;
@@ -1392,8 +1549,8 @@ mod tests {
 
     #[test]
     fn a_finished_call_is_not_failed_when_its_sender_goes_away() {
-        let mut conversation = chat::Conversation::new();
-        conversation.push_user("hello");
+        let mut state = ChatState::new();
+        state.conversation.push_user("hello");
         let (sender, receiver) = channel();
         sender
             .send(CallEvent::Token {
@@ -1411,34 +1568,38 @@ mod tests {
         // The worker drops the sink as soon as the call is over.
         drop(sender);
         let mut turn = Turn::Local(receiver);
-        let (changed, ended) = drain_one(&mut turn, &mut conversation);
+        let (changed, ended) = drain_one(&mut turn, &mut state);
         assert!(changed);
         assert!(ended);
-        assert_eq!(conversation.error(), None, "a finished call is not a failure");
-        assert_eq!(conversation.messages().len(), 2);
-        assert_eq!(conversation.messages()[1].content, "hi");
+        assert_eq!(
+            state.conversation.error(),
+            None,
+            "a finished call is not a failure"
+        );
+        assert_eq!(state.conversation.messages().len(), 2);
+        assert_eq!(state.conversation.messages()[1].content, "hi");
     }
 
     #[test]
     fn a_turn_that_ends_without_a_word_is_a_failure() {
-        let mut conversation = chat::Conversation::new();
-        conversation.push_user("hello");
+        let mut state = ChatState::new();
+        state.conversation.push_user("hello");
         let (sender, receiver) = channel::<CallEvent>();
         drop(sender);
         let mut turn = Turn::Local(receiver);
-        let (changed, ended) = drain_one(&mut turn, &mut conversation);
+        let (changed, ended) = drain_one(&mut turn, &mut state);
         assert!(changed);
         assert!(ended);
         assert_eq!(
-            conversation.error(),
+            state.conversation.error(),
             Some("the turn ended without an answer")
         );
     }
 
     #[test]
     fn the_reply_of_the_endpoint_of_the_product_reaches_the_conversation() {
-        let mut conversation = chat::Conversation::new();
-        conversation.push_user("hello");
+        let mut state = ChatState::new();
+        state.conversation.push_user("hello");
         let (sender, receiver) = channel();
         sender.send(ClientTurn::Token("hi".to_string())).unwrap();
         sender
@@ -1446,18 +1607,18 @@ mod tests {
             .unwrap();
         drop(sender);
         let mut turn = Turn::Client(receiver);
-        let (changed, ended) = drain_one(&mut turn, &mut conversation);
+        let (changed, ended) = drain_one(&mut turn, &mut state);
         assert!(changed);
         assert!(ended);
-        assert_eq!(conversation.error(), None);
-        assert_eq!(conversation.messages().len(), 2);
-        assert_eq!(conversation.messages()[1].content, "hi");
+        assert_eq!(state.conversation.error(), None);
+        assert_eq!(state.conversation.messages().len(), 2);
+        assert_eq!(state.conversation.messages()[1].content, "hi");
     }
 
     #[test]
     fn the_refusal_of_the_endpoint_of_the_product_reaches_the_conversation() {
-        let mut conversation = chat::Conversation::new();
-        conversation.push_user("hello");
+        let mut state = ChatState::new();
+        state.conversation.push_user("hello");
         let (sender, receiver) = channel();
         sender
             .send(ClientTurn::Done(Err(endpoint_client::ClientError::Configuration(
@@ -1466,9 +1627,12 @@ mod tests {
             .unwrap();
         drop(sender);
         let mut turn = Turn::Client(receiver);
-        let (_, ended) = drain_one(&mut turn, &mut conversation);
+        let (_, ended) = drain_one(&mut turn, &mut state);
         assert!(ended);
-        assert_eq!(conversation.error(), Some("the endpoint is not there"));
+        assert_eq!(
+            state.conversation.error(),
+            Some("the endpoint is not there")
+        );
     }
 
     #[test]
@@ -1708,5 +1872,155 @@ mod tests {
     fn the_window_holds_no_measurement_of_the_machine_until_it_takes_one() {
         let (_runtime, app) = window();
         assert!(app.machine.is_none());
+    }
+
+    /// The window measures the machine for the stats panel, on a thread of its
+    /// own, so the panel can show what is used at all times.
+    #[test]
+    fn the_window_measures_the_machine_for_the_stats_panel() {
+        let (_runtime, mut app) = window();
+        let started = std::time::Instant::now();
+        while app.sample.is_none() && started.elapsed() < std::time::Duration::from_secs(20) {
+            app.poll_resources();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            app.sample.is_some(),
+            "the window measures the machine for the stats panel"
+        );
+    }
+
+    /// A call the window started has live numbers while it runs: the tokens of
+    /// the prompt it counted and the tokens it has produced so far.
+    #[test]
+    fn a_call_of_the_window_counts_the_tokens_it_reports() {
+        let (_runtime, mut app) = window();
+        app.ensure_tab(trace::TraceId(1));
+        let index = app.index_of(trace::TraceId(1)).expect("the tab is there");
+        let (sender, receiver) = channel();
+        sender.send(CallEvent::Started { prompt_tokens: 7 }).unwrap();
+        sender
+            .send(CallEvent::Token {
+                index: 0,
+                text: "a".to_string(),
+            })
+            .unwrap();
+        sender
+            .send(CallEvent::Token {
+                index: 1,
+                text: "b".to_string(),
+            })
+            .unwrap();
+        app.tabs[index].chat.turn = Some(Turn::Local(receiver));
+
+        assert!(app.poll());
+
+        let live = app.tabs[index]
+            .chat
+            .live
+            .expect("the call that is running has live numbers");
+        assert_eq!(live.prompt_tokens, Some(7));
+        assert_eq!(live.tokens, 2, "two tokens have been produced so far");
+    }
+
+    /// A call that ended has no live numbers: the panel shows what the call
+    /// measured, and that is in the stats of the session.
+    #[test]
+    fn a_call_that_ended_has_no_live_numbers() {
+        let (_runtime, mut app) = window();
+        app.ensure_tab(trace::TraceId(1));
+        let index = app.index_of(trace::TraceId(1)).expect("the tab is there");
+        let (sender, receiver) = channel();
+        sender.send(CallEvent::Started { prompt_tokens: 7 }).unwrap();
+        sender
+            .send(CallEvent::Token {
+                index: 0,
+                text: "a".to_string(),
+            })
+            .unwrap();
+        sender
+            .send(CallEvent::Finished {
+                tokens: 1,
+                timings: trace::CallTimings::default(),
+                stop: StopReason::EndOfText,
+            })
+            .unwrap();
+        app.tabs[index].chat.turn = Some(Turn::Local(receiver));
+
+        assert!(app.poll());
+
+        assert!(
+            app.tabs[index].chat.live.is_none(),
+            "the call ended, so there is nothing live to show"
+        );
+    }
+
+    /// A turn that never reported its start has no live numbers: the window
+    /// never shows a number it did not receive.
+    #[test]
+    fn a_turn_that_reported_no_start_has_no_live_numbers() {
+        let (_runtime, mut app) = window();
+        app.ensure_tab(trace::TraceId(1));
+        let index = app.index_of(trace::TraceId(1)).expect("the tab is there");
+        let (sender, receiver) = channel();
+        sender
+            .send(CallEvent::Token {
+                index: 0,
+                text: "a".to_string(),
+            })
+            .unwrap();
+        app.tabs[index].chat.turn = Some(Turn::Local(receiver));
+
+        assert!(app.poll());
+
+        assert!(app.tabs[index].chat.live.is_none());
+    }
+
+    /// What the export writes is the trace, as JSON Lines: one event is one
+    /// line, and the file ends with a newline.
+    #[test]
+    fn the_export_writes_the_events_of_a_trace_as_json_lines() {
+        let events = vec![
+            trace::Event {
+                seq: 1,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                level: trace::Level::Info,
+                kind: trace::EventKind::TraceStarted {
+                    model_ref: "owner/name:file.gguf".to_string(),
+                },
+            },
+            trace::Event {
+                seq: 2,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                level: trace::Level::Error,
+                kind: trace::EventKind::CallFailed {
+                    call_id: 1,
+                    reason: "out of memory".to_string(),
+                },
+            },
+        ];
+        let dir = tempfile::tempdir().expect("the directory is there");
+        let path = dir.path().join("log.jsonl");
+
+        write_log(&path, &events).expect("the log is written");
+
+        let text = std::fs::read_to_string(&path).expect("the log is readable");
+        assert_eq!(text, trace::to_jsonl(&events));
+        assert_eq!(text.lines().count(), 2, "one event is one line");
+        assert!(text.ends_with('\n'), "the last line ends like every other");
+        assert!(text.contains("out of memory"), "the reason is kept verbatim");
+    }
+
+    /// An export that cannot be written is reported and never panics.
+    #[test]
+    fn an_export_that_cannot_be_written_is_an_error() {
+        let dir = tempfile::tempdir().expect("the directory is there");
+        // A directory is not a file: writing to it fails whatever the events.
+        let path = dir.path().join("a-directory");
+        std::fs::create_dir(&path).expect("the directory is made");
+
+        let written = write_log(&path, &[]);
+
+        assert!(written.is_err(), "a path that is not a file cannot be written");
     }
 }

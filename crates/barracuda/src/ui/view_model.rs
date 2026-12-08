@@ -7,7 +7,7 @@
 //!
 //! This module knows nothing about a widget. It must stay that way.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use model::detect::{expert_phrase, Detection, ModelFacts, ModelKind};
 use trace::{
@@ -15,6 +15,7 @@ use trace::{
 };
 
 use crate::chat::Timings;
+use crate::hardware::{DiskInfo, Hardware};
 use crate::runtime::{Calibration, SessionReport};
 
 /// The words the window uses for a number that was not measured.
@@ -908,6 +909,170 @@ fn rate_text(value: Option<f64>) -> String {
         Some(value) => format!("{value:.2} tok/s"),
         None => NOT_MEASURED.to_string(),
     }
+}
+
+/// A call that is running right now.
+///
+/// The numbers are the ones the product has: the tokens of the prompt, when
+/// the call was one the window started and the runtime counted them; the
+/// tokens the model has produced since; and the moment the call began. A
+/// number nobody measured is `None`, never a zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveCall {
+    /// The tokens of the prompt, when they were counted.
+    pub prompt_tokens: Option<u32>,
+    /// The tokens the model has produced so far.
+    pub tokens: u32,
+    /// The moment the call started.
+    pub started: SystemTime,
+}
+
+/// The facts of the call that is running, as the window shows them while it
+/// runs.
+///
+/// The rate is the tokens produced divided by the time since the call started.
+/// A call that has produced no token yet has no rate, and says so rather than
+/// showing a zero that looks like a measurement. So does a call whose prompt
+/// was never counted.
+pub fn live_rows(live: &LiveCall, now: SystemTime) -> Vec<(String, String)> {
+    let span = now.duration_since(live.started).ok();
+    let rate = match span {
+        Some(span) if live.tokens > 0 && !span.is_zero() => {
+            Some(live.tokens as f64 / span.as_secs_f64())
+        }
+        _ => None,
+    };
+    vec![
+        (
+            "Prompt tokens".to_string(),
+            count(live.prompt_tokens),
+        ),
+        (
+            "Generated tokens".to_string(),
+            live.tokens.to_string(),
+        ),
+        ("Elapsed".to_string(), span_text(span)),
+        ("Tokens per second".to_string(), rate_text(rate)),
+    ]
+}
+
+/// The call of a trace that is running right now, as the events of the trace
+/// say it.
+///
+/// This is how a call the window did not start — one the endpoint of the
+/// product serves for another client — is watched: the trace carries the
+/// moment the call started and every token it produced. The events of a call
+/// do not say how many tokens its prompt had, so that number is `None` until
+/// the call is measured.
+pub fn running_call(events: &[Event]) -> Option<LiveCall> {
+    // The newest call is looked at first, and a call that has ended is passed
+    // over: what the reader watches is the call that is producing tokens now.
+    call_ids(events)
+        .into_iter()
+        .rev()
+        .find_map(|call_id| running_call_of(events, call_id))
+}
+
+/// One call of a trace, when it has started and has not ended.
+fn running_call_of(events: &[Event], call_id: u64) -> Option<LiveCall> {
+    let mut started = None;
+    let mut ended = false;
+    let mut tokens = 0u32;
+    for event in events {
+        match &event.kind {
+            EventKind::CallStarted {
+                call_id: id, ..
+            } if *id == call_id => started = Some(event.at),
+            EventKind::Token { call_id: id, .. } if *id == call_id => {
+                tokens = tokens.saturating_add(1);
+            }
+            EventKind::CallFinished { call_id: id, .. }
+            | EventKind::CallFailed { call_id: id, .. }
+                if *id == call_id =>
+            {
+                ended = true;
+            }
+            _ => {}
+        }
+    }
+    if ended {
+        return None;
+    }
+    Some(LiveCall {
+        prompt_tokens: None,
+        tokens,
+        started: started?,
+    })
+}
+
+/// A span that was measured, in the units that read best.
+fn span_text(span: Option<Duration>) -> String {
+    match span {
+        Some(span) if span.as_millis() < 1000 => format!("{} ms", span.as_millis()),
+        Some(span) => format!("{:.3} s", span.as_secs_f64()),
+        None => NOT_MEASURED.to_string(),
+    }
+}
+
+/// The resources of the machine, as the window shows them.
+///
+/// Every kind is a row of its own, so a reader can tell what is used where: the
+/// memory of each card, the memory of the system, and the disk the model was
+/// read from. A kind that was not measured says so; it is never a zero.
+pub fn resource_rows(
+    hardware: Option<&Hardware>,
+    disk: Option<&DiskInfo>,
+) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    match hardware {
+        Some(hardware) => {
+            let several = hardware.gpus.len() > 1;
+            for gpu in &hardware.gpus {
+                let label = if several {
+                    format!("GPU {} memory", gpu.index)
+                } else {
+                    "GPU memory".to_string()
+                };
+                rows.push((label, used_text(gpu.free_vram_bytes, gpu.total_vram_bytes)));
+            }
+            if hardware.gpus.is_empty() {
+                rows.push(("GPU memory".to_string(), NOT_MEASURED.to_string()));
+            }
+            rows.push((
+                "System memory".to_string(),
+                used_text(hardware.host.free_ram_bytes, hardware.host.total_ram_bytes),
+            ));
+        }
+        None => {
+            rows.push(("GPU memory".to_string(), NOT_MEASURED.to_string()));
+            rows.push(("System memory".to_string(), NOT_MEASURED.to_string()));
+        }
+    }
+    rows.push((
+        "Disk".to_string(),
+        match disk {
+            Some(disk) => used_text(Some(disk.free_bytes), Some(disk.total_bytes)),
+            None => NOT_MEASURED.to_string(),
+        },
+    ));
+    rows
+}
+
+/// How much of a resource is used, of how much there is.
+fn used_text(free: Option<u64>, total: Option<u64>) -> String {
+    match (free, total) {
+        (Some(free), Some(total)) => format!(
+            "{} of {} used",
+            gibibytes(total.saturating_sub(free)),
+            gibibytes(total)
+        ),
+        _ => NOT_MEASURED.to_string(),
+    }
+}
+
+/// A number of bytes in GiB, to two decimals.
+fn gibibytes(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
 /// A long text, shortened in the middle.

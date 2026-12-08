@@ -9,11 +9,13 @@
 
 pub mod branding;
 pub mod chat;
+pub mod dialog;
 pub mod download;
 pub mod endpoint_client;
 pub mod error;
 pub mod hardware;
 pub mod persist;
+pub mod resources;
 pub mod runtime;
 pub mod server;
 pub mod tuning;

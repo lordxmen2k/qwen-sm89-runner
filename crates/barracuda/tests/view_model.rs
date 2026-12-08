@@ -65,6 +65,246 @@ fn the_view_model_does_not_mention_egui() {
     );
 }
 
+// -------------------------------------------------------------------------
+// The live line: the numbers of the call that is running right now.
+// -------------------------------------------------------------------------
+
+fn value_of(rows: &[(String, String)], label: &str) -> String {
+    rows.iter()
+        .find(|(name, _)| name == label)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| panic!("the rows hold no {label}: {rows:?}"))
+}
+
+#[test]
+fn a_call_that_is_running_shows_its_numbers_so_far() {
+    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let now = started + std::time::Duration::from_secs(2);
+    let live = LiveCall { prompt_tokens: Some(19), tokens: 8, started };
+
+    let rows = live_rows(&live, now);
+    assert_eq!(value_of(&rows, "Prompt tokens"), "19");
+    assert_eq!(value_of(&rows, "Generated tokens"), "8");
+    assert_eq!(value_of(&rows, "Elapsed"), "2.000 s");
+    assert_eq!(value_of(&rows, "Tokens per second"), "4.00 tok/s");
+}
+
+#[test]
+fn a_call_that_has_produced_no_token_yet_claims_no_rate() {
+    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let now = started + std::time::Duration::from_millis(300);
+    let live = LiveCall { prompt_tokens: Some(5), tokens: 0, started };
+
+    let rows = live_rows(&live, now);
+    assert_eq!(value_of(&rows, "Generated tokens"), "0");
+    assert_eq!(value_of(&rows, "Elapsed"), "300 ms");
+    assert_eq!(
+        value_of(&rows, "Tokens per second"),
+        "not measured",
+        "no token has been produced, so no rate was measured"
+    );
+}
+
+#[test]
+fn a_call_whose_prompt_was_not_counted_claims_no_prompt_tokens() {
+    // A call the endpoint of the product serves is not one the window started,
+    // so the window never saw how many tokens its prompt had. That is not a
+    // zero: it is a number nobody measured.
+    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let live = LiveCall { prompt_tokens: None, tokens: 3, started };
+
+    let rows = live_rows(&live, started + std::time::Duration::from_secs(1));
+    assert_eq!(value_of(&rows, "Prompt tokens"), "not measured");
+    assert_eq!(value_of(&rows, "Generated tokens"), "3");
+}
+
+// -------------------------------------------------------------------------
+// The call of a trace that is running, as the events of the trace say it.
+// -------------------------------------------------------------------------
+
+fn ev_at(seq: u64, at: std::time::SystemTime, kind: EventKind) -> Event {
+    Event { seq, at, level: Level::Info, kind }
+}
+
+fn started_call(call_id: u64) -> EventKind {
+    EventKind::CallStarted { call_id, prompt: "hi".into(), params: "greedy".into() }
+}
+
+fn token_of(call_id: u64, index: u32) -> EventKind {
+    EventKind::Token { call_id, index, token_id: index, text: "a".into() }
+}
+
+#[test]
+fn a_call_of_a_trace_that_is_running_shows_the_tokens_it_has_produced() {
+    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let later = started + std::time::Duration::from_millis(500);
+    let events = [
+        ev_at(1, started, started_call(3)),
+        ev_at(2, later, token_of(3, 0)),
+        ev_at(3, later, token_of(3, 1)),
+    ];
+
+    let live = running_call(&events).expect("the call of the trace is running");
+    assert_eq!(live.tokens, 2, "two tokens have been produced so far");
+    assert_eq!(
+        live.started, started,
+        "the call started when the trace says it did, not when the window read it"
+    );
+    assert_eq!(
+        live.prompt_tokens, None,
+        "the events of a call do not say how many tokens its prompt had"
+    );
+
+    let rows = live_rows(&live, started + std::time::Duration::from_secs(2));
+    assert_eq!(value_of(&rows, "Prompt tokens"), "not measured");
+    assert_eq!(value_of(&rows, "Generated tokens"), "2");
+    assert_eq!(value_of(&rows, "Tokens per second"), "1.00 tok/s");
+}
+
+#[test]
+fn a_call_that_has_ended_is_not_running() {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let events = [
+        ev_at(1, at, started_call(3)),
+        ev_at(2, at, token_of(3, 0)),
+        ev_at(
+            3,
+            at,
+            EventKind::CallFinished {
+                call_id: 3,
+                tokens: 1,
+                elapsed_ms: 10,
+                tokens_per_second: Some(100.0),
+                stop: StopReason::EndOfText,
+            },
+        ),
+    ];
+    assert!(running_call(&events).is_none(), "a finished call is not running");
+}
+
+#[test]
+fn a_call_that_failed_is_not_running() {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let events = [
+        ev_at(1, at, started_call(3)),
+        ev_at(2, at, EventKind::CallFailed { call_id: 3, reason: "out of memory".into() }),
+    ];
+    assert!(running_call(&events).is_none(), "a failed call is not running");
+}
+
+#[test]
+fn a_trace_without_a_call_has_nothing_running() {
+    assert!(running_call(&[]).is_none());
+    assert!(running_call(&[ev(1, EventKind::TraceStarted { model_ref: "x".into() })]).is_none());
+}
+
+#[test]
+fn the_call_that_is_running_is_the_one_that_has_not_ended() {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let events = [
+        ev_at(1, at, started_call(1)),
+        ev_at(
+            2,
+            at,
+            EventKind::CallFinished {
+                call_id: 1,
+                tokens: 0,
+                elapsed_ms: 10,
+                tokens_per_second: None,
+                stop: StopReason::EndOfText,
+            },
+        ),
+        ev_at(3, at + std::time::Duration::from_secs(1), started_call(2)),
+        ev_at(4, at + std::time::Duration::from_secs(1), token_of(2, 0)),
+    ];
+    let live = running_call(&events).expect("the second call is running");
+    assert_eq!(live.tokens, 1);
+    assert_eq!(live.started, at + std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn the_tokens_of_the_call_that_is_running_are_its_own() {
+    // The tokens of a call that already ended are never counted again for the
+    // call that is running now.
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let events = [
+        ev_at(1, at, started_call(1)),
+        ev_at(2, at, token_of(1, 0)),
+        ev_at(3, at, token_of(1, 1)),
+        ev_at(
+            4,
+            at,
+            EventKind::CallFinished {
+                call_id: 1,
+                tokens: 2,
+                elapsed_ms: 10,
+                tokens_per_second: Some(200.0),
+                stop: StopReason::EndOfText,
+            },
+        ),
+        ev_at(5, at + std::time::Duration::from_secs(1), started_call(2)),
+        ev_at(6, at + std::time::Duration::from_secs(1), token_of(2, 0)),
+    ];
+    let live = running_call(&events).expect("the second call is running");
+    assert_eq!(live.tokens, 1, "only the tokens of the running call are counted");
+}
+
+// -------------------------------------------------------------------------
+// The resources of the machine, by kind.
+// -------------------------------------------------------------------------
+
+fn gib(value: u64) -> u64 {
+    value * 1024 * 1024 * 1024
+}
+
+fn one_gpu(free: Option<u64>, total: Option<u64>) -> barracuda::hardware::Hardware {
+    barracuda::hardware::Hardware::from_parts(
+        vec![barracuda::hardware::GpuInfo {
+            index: 0,
+            name: "RTX 4070 SUPER".into(),
+            compute_capability: Some((8, 9)),
+            total_vram_bytes: total,
+            free_vram_bytes: free,
+        }],
+        barracuda::hardware::HostInfo {
+            logical_cores: Some(16),
+            physical_cores: Some(8),
+            total_ram_bytes: Some(gib(32)),
+            free_ram_bytes: Some(gib(8)),
+        },
+    )
+}
+
+#[test]
+fn the_resources_of_the_machine_are_shown_by_kind() {
+    let hardware = one_gpu(Some(gib(2)), Some(gib(12)));
+    let disk = barracuda::hardware::DiskInfo { free_bytes: gib(300), total_bytes: gib(1000) };
+
+    let rows = resource_rows(Some(&hardware), Some(&disk));
+    assert_eq!(value_of(&rows, "GPU memory"), "10.00 GiB of 12.00 GiB used");
+    assert_eq!(value_of(&rows, "System memory"), "24.00 GiB of 32.00 GiB used");
+    assert_eq!(value_of(&rows, "Disk"), "700.00 GiB of 1000.00 GiB used");
+}
+
+#[test]
+fn a_resource_that_was_not_measured_says_so() {
+    let hardware = one_gpu(None, Some(gib(12)));
+    let rows = resource_rows(Some(&hardware), None);
+    assert_eq!(
+        value_of(&rows, "GPU memory"),
+        "not measured",
+        "a card that did not report its free memory has no used memory to show"
+    );
+    assert_eq!(value_of(&rows, "Disk"), "not measured");
+}
+
+#[test]
+fn a_machine_that_was_not_probed_has_no_resources_to_show() {
+    let rows = resource_rows(None, None);
+    assert_eq!(value_of(&rows, "GPU memory"), "not measured");
+    assert_eq!(value_of(&rows, "System memory"), "not measured");
+}
+
 #[test]
 fn the_title_of_a_trace_is_its_reference() {
     let s = summarise(trace::TraceId(7), &[
