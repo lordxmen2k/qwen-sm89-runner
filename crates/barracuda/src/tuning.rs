@@ -14,6 +14,9 @@ use crate::hardware::Hardware;
 /// notes. A candidate above it is never offered.
 pub const ATTENTION_POSITION_CAP: usize = 12_288;
 
+/// A mebibyte, for the notes that speak in mebibytes.
+const MIB: usize = 1024 * 1024;
+
 /// The context lengths the candidate list is built from.
 const CONTEXT_LADDER: [usize; 6] = [512, 1024, 2048, 4096, 8192, 12_288];
 
@@ -61,6 +64,13 @@ pub struct Candidate {
     pub fits: bool,
     /// The measured decode rate, in tokens per second, when one was taken.
     pub measured_tps: Option<f64>,
+    /// The memory the engine allocates beside the weights at this context: the
+    /// key and value cache and the activations. It is `None` when the planner
+    /// could not say.
+    ///
+    /// A model whose weights do not fit is read from the file whatever the
+    /// context is, so this is the only cost that tells two contexts apart.
+    pub fixed_bytes: Option<usize>,
 }
 
 /// The configuration the tuner chose.
@@ -138,7 +148,11 @@ pub fn candidates(
                 continue;
             }
             let ctx = ctx.min(ATTENTION_POSITION_CAP);
-            let fits = plan_for(*backend, ctx).map(|plan| plan.fits).unwrap_or(false);
+            let plan = plan_for(*backend, ctx);
+            let fits = plan.as_ref().map(|plan| plan.fits).unwrap_or(false);
+            let fixed_bytes = plan
+                .as_ref()
+                .map(|plan| plan.kv_bytes.saturating_add(plan.activation_bytes));
             out.push(Candidate {
                 name: format!("{} ctx {ctx}", backend.as_str()),
                 backend: *backend,
@@ -146,6 +160,7 @@ pub fn candidates(
                 vram_budget_bytes: budget_bytes,
                 fits,
                 measured_tps: None,
+                fixed_bytes,
             });
         }
     }
@@ -195,22 +210,110 @@ pub fn cpu_skipped_reason(candidates: &[Candidate]) -> Option<String> {
 /// The configuration to attempt when nothing fits.
 ///
 /// The product warns and runs anyway: asking for a model is the decision to
-/// try it. The attempt is the candidate that needs the least memory — the
-/// smallest context on the fastest backend that is there — so a machine that
-/// is only a little short still gets a run, and a machine that is far short
-/// fails once instead of once per candidate.
+/// try it. The attempt is made on the fastest backend that is there, and the
+/// weights are read from the file whatever the context is, so the context is
+/// not what decides whether the model can be attempted.
+///
+/// A model whose weights are larger than the device keeps its context: the
+/// context costs the key and value cache and the activations, and the weights
+/// that stream would cost the same at any context. The longest context of the
+/// list whose cost is at most a quarter of the budget of the device is
+/// attempted, so the weights keep three quarters of the room they are read
+/// into. When no context says what it costs, or none of them leaves that room,
+/// the smallest context is attempted: a machine that is far short fails once
+/// instead of once per candidate.
 pub fn attempt_when_nothing_fits(candidates: &[Candidate]) -> Option<Configuration> {
-    let candidate = candidates
+    let on_card: Vec<&Candidate> = candidates
         .iter()
-        .find(|candidate| candidate.backend == BackendChoice::Cuda)
-        .or_else(|| candidates.first())?;
+        .filter(|candidate| candidate.backend == BackendChoice::Cuda)
+        .collect();
+    let pool: Vec<&Candidate> = if on_card.is_empty() {
+        candidates.iter().collect()
+    } else {
+        on_card
+    };
+
+    let longest = pool
+        .iter()
+        .filter(|candidate| {
+            candidate.fixed_bytes.is_some_and(|fixed| {
+                (fixed as u64).saturating_mul(4) <= candidate.vram_budget_bytes
+            })
+        })
+        .max_by_key(|candidate| candidate.ctx)
+        .copied();
+
+    let (candidate, reason) = match longest {
+        Some(candidate) => (
+            candidate,
+            "nothing fits, so this was attempted anyway at the longest context whose cache and \
+             activations take at most a quarter of the device budget, which leaves the rest for \
+             the weights"
+                .to_string(),
+        ),
+        None => (
+            pool.iter().min_by_key(|candidate| candidate.ctx).copied()?,
+            "nothing fits, and no context leaves the weights three quarters of the device budget, \
+             so this was attempted anyway at the smallest context"
+                .to_string(),
+        ),
+    };
+
     Some(Configuration {
         name: candidate.name.clone(),
         backend: candidate.backend,
         ctx: candidate.ctx,
         vram_budget_bytes: candidate.vram_budget_bytes,
-        reason: "nothing fits, so this was attempted anyway at the smallest context".to_string(),
+        reason,
     })
+}
+
+/// What a device may hold of the weights of a model that does not fit.
+///
+/// The budget of the device is already what is free minus what the system
+/// keeps, so the reserve is not taken again here. What the engine allocates
+/// beside the weights is the key and value cache and the activations, and that
+/// is what is taken: the weights get the rest, and never a negative number.
+pub fn weight_budget(device_budget: usize, plan: &MemoryPlan) -> usize {
+    device_budget.saturating_sub(plan.kv_bytes.saturating_add(plan.activation_bytes))
+}
+
+/// The note about the weights of a model that does not fit, in words.
+///
+/// It says what the engine was really given, because a note that describes
+/// something the engine did not do is a lie the user reads as a measurement.
+/// `weights_budget` is what the engine may hold of the weights every token
+/// uses and `expert_budget` what it may hold of the experts between tokens;
+/// `None` is no budget at all.
+pub fn weights_note(
+    weights_bytes: usize,
+    weights_budget: Option<usize>,
+    expert_budget: Option<usize>,
+) -> String {
+    let all = weights_bytes / MIB;
+    match (weights_budget, expert_budget) {
+        (Some(weights), Some(experts)) => format!(
+            "the weights of this model are {all} MiB; the device keeps up to {} MiB of the \
+             weights every token uses and up to {} MiB of experts between tokens, and reads the \
+             rest from the file when a token routes to it",
+            weights / MIB,
+            experts / MIB
+        ),
+        (Some(weights), None) => format!(
+            "the weights of this model are {all} MiB; the device keeps up to {} MiB of them and \
+             reads the rest from the file as each layer is computed",
+            weights / MIB
+        ),
+        (None, Some(experts)) => format!(
+            "the weights of this model are {all} MiB; the device keeps every weight every token \
+             uses and up to {} MiB of experts between tokens, and reads the rest from the file \
+             when a token routes to it",
+            experts / MIB
+        ),
+        (None, None) => {
+            format!("the weights of this model are {all} MiB and the device keeps all of them")
+        }
+    }
 }
 
 /// The pure selection function.

@@ -594,8 +594,9 @@ impl Worker {
     /// The whole load, one event per step.
     fn load(&mut self) -> Result<Loaded, LoadFailure> {
         let spec = self.spec.clone();
-        self.handle
-            .emit(EventKind::ResolveStarted { model_ref: spec.clone() });
+        self.handle.emit(EventKind::ResolveStarted {
+            model_ref: spec.clone(),
+        });
 
         let resolution =
             download::describe(&spec).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
@@ -634,10 +635,7 @@ impl Worker {
         // types the weights use, so a model this build cannot decode is still
         // detected instead of being described from its metadata alone.
         let detection = detect_path(&path).map_err(|e| {
-            LoadFailure::Unreported(format!(
-                "cannot read the header of {}: {e}",
-                path.display()
-            ))
+            LoadFailure::Unreported(format!("cannot read the header of {}: {e}", path.display()))
         })?;
         self.handle.emit(EventKind::ModelDetected {
             architecture: detection.architecture.clone(),
@@ -871,7 +869,7 @@ impl Worker {
         // every weight on the device, which is the fastest thing to do. A
         // model that does not fit is streamed: the engine is given what is
         // left of the device after the cache and the activations, and it moves
-        // the weights of a layer onto the device while it computes that layer.
+        // the weights a token needs onto the device while it computes them.
         let chosen_plan = plan(
             &model,
             &cfg,
@@ -882,18 +880,10 @@ impl Worker {
         let weight_budget = if chosen_plan.fits {
             None
         } else {
-            let fixed = chosen_plan.total_bytes - chosen_plan.weights_bytes;
-            let left = tuning::budget(&hardware, configuration.backend, reserve)
-                .saturating_sub(fixed);
-            self.handle.emit(EventKind::Note {
-                text: format!(
-                    "the weights of this model are {} MiB and the device can hold {} MiB of \
-                     them, so the weights are streamed from the file as each layer is computed",
-                    chosen_plan.weights_bytes / (1024 * 1024),
-                    left / (1024 * 1024)
-                ),
-            });
-            Some(left)
+            Some(tuning::weight_budget(
+                tuning::budget(&hardware, configuration.backend, reserve),
+                &chosen_plan,
+            ))
         };
 
         let engine = build_engine(
@@ -908,10 +898,20 @@ impl Worker {
             // A model that does not fit is attempted, so the failure says
             // plainly that it could not be run here, with the reason the
             // device gave.
-            LoadFailure::Unreported(format!(
-                "this model could not be run on this machine: {e}"
-            ))
+            LoadFailure::Unreported(format!("this model could not be run on this machine: {e}"))
         })?;
+        // The note is written after the engine is built and from the budgets
+        // the engine was really given, so it can never describe a split the
+        // engine did not make.
+        if !chosen_plan.fits {
+            self.handle.emit(EventKind::Note {
+                text: tuning::weights_note(
+                    chosen_plan.weights_bytes,
+                    engine.weight_budget(),
+                    engine.expert_budget(),
+                ),
+            });
+        }
         let device_bytes = engine.device_bytes();
         self.handle.emit(EventKind::EngineReady {
             ctx: configuration.ctx,
@@ -983,28 +983,26 @@ impl Worker {
                     });
                 }
             }
-            Err(failure) => {
-                match &failure {
-                    CallFailure::Refused(reason) => {
-                        self.handle.emit(EventKind::CallFailed {
-                            call_id,
-                            reason: reason.clone(),
-                        });
-                        if let Some(sink) = sink {
-                            let _ = sink.send(CallEvent::Refused(reason.clone()));
-                        }
-                    }
-                    CallFailure::Failed(reason) => {
-                        self.handle.emit(EventKind::CallFailed {
-                            call_id,
-                            reason: reason.clone(),
-                        });
-                        if let Some(sink) = sink {
-                            let _ = sink.send(CallEvent::Failed(reason.clone()));
-                        }
+            Err(failure) => match &failure {
+                CallFailure::Refused(reason) => {
+                    self.handle.emit(EventKind::CallFailed {
+                        call_id,
+                        reason: reason.clone(),
+                    });
+                    if let Some(sink) = sink {
+                        let _ = sink.send(CallEvent::Refused(reason.clone()));
                     }
                 }
-            }
+                CallFailure::Failed(reason) => {
+                    self.handle.emit(EventKind::CallFailed {
+                        call_id,
+                        reason: reason.clone(),
+                    });
+                    if let Some(sink) = sink {
+                        let _ = sink.send(CallEvent::Failed(reason.clone()));
+                    }
+                }
+            },
         }
     }
 
@@ -1023,9 +1021,10 @@ impl Worker {
                 "the context length must be at least 1".to_string(),
             ));
         }
-        let ids = loaded.tok.encode(prompt).map_err(|e| {
-            CallFailure::Failed(format!("the prompt could not be tokenized: {e}"))
-        })?;
+        let ids = loaded
+            .tok
+            .encode(prompt)
+            .map_err(|e| CallFailure::Failed(format!("the prompt could not be tokenized: {e}")))?;
         if ids.is_empty() {
             return Err(CallFailure::Refused(
                 "the prompt produced no tokens".to_string(),
@@ -1191,6 +1190,22 @@ impl AnyEngine {
             AnyEngine::Cuda(engine) => engine.backend().device_bytes(),
         }
     }
+
+    /// What the engine may hold of the weights every token uses.
+    fn weight_budget(&self) -> Option<usize> {
+        match self {
+            AnyEngine::Cpu(engine) => engine.weight_budget(),
+            AnyEngine::Cuda(engine) => engine.weight_budget(),
+        }
+    }
+
+    /// What the engine may hold of the experts between tokens.
+    fn expert_budget(&self) -> Option<usize> {
+        match self {
+            AnyEngine::Cpu(engine) => engine.expert_budget(),
+            AnyEngine::Cuda(engine) => engine.expert_budget(),
+        }
+    }
 }
 
 /// Builds the engine of a candidate.
@@ -1222,9 +1237,7 @@ fn build_engine(
             let cuda = CudaBackend::new().map_err(|e| format!("cannot open the card: {e}"))?;
             Ok(AnyEngine::Cuda(
                 match weight_budget {
-                    Some(budget) => {
-                        Engine::with_weight_budget(cuda, model, cfg, map, ctx, budget)
-                    }
+                    Some(budget) => Engine::with_weight_budget(cuda, model, cfg, map, ctx, budget),
                     None => Engine::new(cuda, model, cfg, map, ctx),
                 }
                 .map_err(|e| e.to_string())?,
@@ -1248,20 +1261,10 @@ fn measure_candidate(
     handle: &TraceHandle,
 ) {
     handle.emit(EventKind::Note {
-        text: format!(
-            "measuring {} (context {})",
-            candidate.name, candidate.ctx
-        ),
+        text: format!("measuring {} (context {})", candidate.name, candidate.ctx),
     });
     let started = Instant::now();
-    candidate.measured_tps = measure(
-        candidate.backend,
-        model,
-        cfg,
-        map,
-        tok,
-        candidate.ctx,
-    );
+    candidate.measured_tps = measure(candidate.backend, model, cfg, map, tok, candidate.ctx);
     let took = started.elapsed().as_secs_f64();
     handle.emit(EventKind::Note {
         text: match candidate.measured_tps {

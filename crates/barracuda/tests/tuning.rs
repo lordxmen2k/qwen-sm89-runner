@@ -1,7 +1,8 @@
 use barracuda::hardware::{GpuInfo, Hardware, HostInfo};
 use barracuda::tuning::{
     attempt_when_nothing_fits, budget, candidates, choose, cpu_skipped_reason,
-    needs_cpu_measurement, BackendChoice, Candidate, TuningError, ATTENTION_POSITION_CAP,
+    needs_cpu_measurement, weight_budget, weights_note, BackendChoice, Candidate, TuningError,
+    ATTENTION_POSITION_CAP,
 };
 use model::{MemoryPlan, OsReserve, RunMode};
 
@@ -17,6 +18,7 @@ fn on(backend: BackendChoice, fits: bool, tps: Option<f64>) -> Candidate {
         vram_budget_bytes: 1 << 30,
         fits,
         measured_tps: tps,
+        fixed_bytes: None,
     }
 }
 
@@ -28,6 +30,7 @@ fn c(name: &str, fits: bool, tps: Option<f64>) -> Candidate {
         vram_budget_bytes: 1 << 30,
         fits,
         measured_tps: tps,
+        fixed_bytes: None,
     }
 }
 
@@ -116,14 +119,19 @@ fn the_attention_cap_is_the_context_ceiling() {
 #[test]
 fn the_candidate_list_starts_with_the_cuda_backend() {
     let list = candidates(&machine(), balanced(), &|_, _| fitting_plan());
-    assert_eq!(list.len(), 12, "six context lengths on each of the two backends");
+    assert_eq!(
+        list.len(),
+        12,
+        "six context lengths on each of the two backends"
+    );
     assert_eq!(list[0].backend, BackendChoice::Cuda);
     assert_eq!(list[0].ctx, 512);
     assert_eq!(list[5].ctx, 12_288);
     assert_eq!(list[6].backend, BackendChoice::CpuRef);
     assert_eq!(list[11].ctx, 12_288);
     assert!(
-        list.iter().all(|candidate| candidate.ctx <= ATTENTION_POSITION_CAP),
+        list.iter()
+            .all(|candidate| candidate.ctx <= ATTENTION_POSITION_CAP),
         "no candidate is above the ceiling"
     );
 }
@@ -280,7 +288,10 @@ fn the_cpu_candidates_are_measured_when_no_cuda_candidate_was_measured() {
 fn the_reason_of_a_skipped_measurement_names_the_measurement() {
     let list = vec![on(BackendChoice::Cuda, true, Some(9.94))];
     let reason = cpu_skipped_reason(&list).expect("the reason is there");
-    assert!(reason.contains("9.94"), "the reason names the rate: {reason}");
+    assert!(
+        reason.contains("9.94"),
+        "the reason names the rate: {reason}"
+    );
     assert!(
         reason.contains("no CPU candidate was measured"),
         "the reason says what was not done: {reason}"
@@ -300,6 +311,20 @@ fn at(backend: BackendChoice, ctx: usize) -> Candidate {
         vram_budget_bytes: 1 << 30,
         fits: false,
         measured_tps: None,
+        fixed_bytes: None,
+    }
+}
+
+/// A candidate whose cache and activations are known, on a device of a budget.
+fn at_cost(backend: BackendChoice, ctx: usize, fixed: u64, device_budget: u64) -> Candidate {
+    Candidate {
+        name: format!("{} ctx {ctx}", backend.as_str()),
+        backend,
+        ctx,
+        vram_budget_bytes: device_budget,
+        fits: false,
+        measured_tps: None,
+        fixed_bytes: Some(fixed as usize),
     }
 }
 
@@ -312,7 +337,10 @@ fn nothing_fits_attempts_the_smallest_context_of_the_fastest_backend() {
     ];
     let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
     assert_eq!(attempt.backend, BackendChoice::Cuda);
-    assert_eq!(attempt.ctx, 512, "the attempt needs the least memory it can");
+    assert_eq!(
+        attempt.ctx, 512,
+        "the attempt needs the least memory it can"
+    );
     assert!(
         attempt.reason.contains("attempted"),
         "the reason says this was not a fit: {}",
@@ -322,7 +350,10 @@ fn nothing_fits_attempts_the_smallest_context_of_the_fastest_backend() {
 
 #[test]
 fn a_machine_with_no_card_attempts_the_cpu_reference() {
-    let list = vec![at(BackendChoice::CpuRef, 512), at(BackendChoice::CpuRef, 2048)];
+    let list = vec![
+        at(BackendChoice::CpuRef, 512),
+        at(BackendChoice::CpuRef, 2048),
+    ];
     let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
     assert_eq!(attempt.backend, BackendChoice::CpuRef);
     assert_eq!(attempt.ctx, 512);
@@ -331,4 +362,178 @@ fn a_machine_with_no_card_attempts_the_cpu_reference() {
 #[test]
 fn there_is_nothing_to_attempt_when_there_is_no_candidate() {
     assert!(attempt_when_nothing_fits(&[]).is_none());
+}
+
+// ---------------------------------------------------------------------
+// Nothing fits because of the weights, not because of the context.
+// ---------------------------------------------------------------------
+
+/// A model whose weights are far larger than the card keeps its context: the
+/// weights are read from the file whatever the context is, so the context is
+/// chosen by what it costs and not by the weights that never fit.
+#[test]
+fn a_model_whose_weights_do_not_fit_gets_the_longest_context_that_leaves_room_for_the_weights() {
+    let list = vec![
+        at_cost(BackendChoice::Cuda, 512, 64 * MIB, 8 * GIB),
+        at_cost(BackendChoice::Cuda, 4096, 512 * MIB, 8 * GIB),
+        at_cost(BackendChoice::Cuda, 12_288, 1536 * MIB, 8 * GIB),
+    ];
+    let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
+    assert_eq!(attempt.backend, BackendChoice::Cuda);
+    assert_eq!(
+        attempt.ctx, 12_288,
+        "a context of 1536 MiB leaves three quarters of 8 GiB to the weights"
+    );
+    assert!(
+        attempt.reason.contains("quarter"),
+        "the reason says what the context was chosen against: {}",
+        attempt.reason
+    );
+}
+
+/// A context that would take the room the weights need is not attempted: the
+/// weights are what makes a token slow.
+#[test]
+fn a_context_that_would_take_the_room_of_the_weights_is_not_attempted() {
+    let list = vec![
+        at_cost(BackendChoice::Cuda, 512, 64 * MIB, 2 * GIB),
+        at_cost(BackendChoice::Cuda, 4096, 512 * MIB, 2 * GIB),
+        at_cost(BackendChoice::Cuda, 12_288, 1536 * MIB, 2 * GIB),
+    ];
+    let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
+    assert_eq!(
+        attempt.ctx, 4096,
+        "1536 MiB is more than a quarter of 2 GiB, so the longest context is not this one"
+    );
+}
+
+/// A device whose memory was not measured has no budget, so nothing can be
+/// said about what a context costs and the smallest one is attempted.
+#[test]
+fn a_device_whose_memory_was_not_measured_attempts_the_smallest_context() {
+    let list = vec![
+        at_cost(BackendChoice::Cuda, 512, 64 * MIB, 0),
+        at_cost(BackendChoice::Cuda, 4096, 512 * MIB, 0),
+    ];
+    let attempt = attempt_when_nothing_fits(&list).expect("there is something to attempt");
+    assert_eq!(attempt.ctx, 512);
+}
+
+/// The cost of a context is what the engine really allocates beside the
+/// weights: the cache and the activations.
+#[test]
+fn a_candidate_carries_what_its_context_costs_beside_the_weights() {
+    let list = candidates(&machine(), balanced(), &|_, ctx| {
+        Some(MemoryPlan {
+            weights_bytes: 40 * GIB as usize,
+            kv_bytes: ctx * 1024,
+            activation_bytes: 4 * MIB as usize,
+            context_allowance_bytes: 512 * MIB as usize,
+            reserve_bytes: 256 * MIB as usize,
+            total_bytes: 40 * GIB as usize,
+            fits: false,
+            max_ctx_that_fits: None,
+        })
+    });
+    let first = &list[0];
+    assert_eq!(
+        first.fixed_bytes,
+        Some(512 * 1024 + 4 * MIB as usize),
+        "the allowance and the reserve are not memory the engine allocates"
+    );
+    assert!(
+        list.iter().all(|candidate| candidate.fixed_bytes.is_some()),
+        "every candidate knows what its context costs"
+    );
+}
+
+// ---------------------------------------------------------------------
+// What the device may hold of the weights.
+// ---------------------------------------------------------------------
+
+/// The budget of the weights is what the device has once the cache and the
+/// activations are taken: the reserve is already outside the budget of the
+/// device, so it is not taken twice.
+#[test]
+fn the_weights_get_the_device_budget_minus_the_cache_and_the_activations() {
+    let plan = MemoryPlan {
+        weights_bytes: 40 * GIB as usize,
+        kv_bytes: 384 * MIB as usize,
+        activation_bytes: 8 * MIB as usize,
+        context_allowance_bytes: 512 * MIB as usize,
+        reserve_bytes: 256 * MIB as usize,
+        total_bytes: 41 * GIB as usize,
+        fits: false,
+        max_ctx_that_fits: None,
+    };
+    assert_eq!(
+        weight_budget(8 * GIB as usize, &plan),
+        8 * GIB as usize - 384 * MIB as usize - 8 * MIB as usize
+    );
+}
+
+/// A device that has less than the cache needs leaves nothing for the weights,
+/// and never a negative number.
+#[test]
+fn a_device_smaller_than_its_cache_leaves_no_budget_for_the_weights() {
+    let plan = MemoryPlan {
+        weights_bytes: 40 * GIB as usize,
+        kv_bytes: 384 * MIB as usize,
+        activation_bytes: 8 * MIB as usize,
+        context_allowance_bytes: 512 * MIB as usize,
+        reserve_bytes: 256 * MIB as usize,
+        total_bytes: 41 * GIB as usize,
+        fits: false,
+        max_ctx_that_fits: None,
+    };
+    assert_eq!(weight_budget(100 * MIB as usize, &plan), 0);
+}
+
+// ---------------------------------------------------------------------
+// The note about the weights says what the engine was given.
+// ---------------------------------------------------------------------
+
+/// The note of a mixture of experts says what stays on the device and what is
+/// read from the file, and never says the weights are streamed layer by layer
+/// when they are not.
+#[test]
+fn the_note_of_a_mixture_of_experts_says_what_stays_and_what_is_read() {
+    let note = weights_note(
+        17 * GIB as usize,
+        Some(1024 * MIB as usize),
+        Some(7000 * MIB as usize),
+    );
+    assert!(
+        note.contains("17408 MiB"),
+        "the weights of the model: {note}"
+    );
+    assert!(
+        note.contains("1024 MiB"),
+        "what stays for every token: {note}"
+    );
+    assert!(
+        note.contains("7000 MiB"),
+        "what stays of the experts: {note}"
+    );
+    assert!(
+        note.contains("experts"),
+        "the note names the experts: {note}"
+    );
+    assert!(
+        !note.contains("as each layer is computed"),
+        "the experts are not streamed layer by layer: {note}"
+    );
+}
+
+/// A model without experts has nothing to keep between tokens, so the note
+/// says that the weights of a layer are read when that layer is computed.
+#[test]
+fn the_note_of_a_model_without_experts_says_that_layers_are_read_as_they_are_computed() {
+    let note = weights_note(20 * GIB as usize, Some(6 * GIB as usize), None);
+    assert!(
+        note.contains("20480 MiB"),
+        "the weights of the model: {note}"
+    );
+    assert!(note.contains("6144 MiB"), "what the device holds: {note}");
+    assert!(!note.contains("experts"), "there are no experts: {note}");
 }
