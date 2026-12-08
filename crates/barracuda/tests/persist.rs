@@ -41,8 +41,14 @@ fn a_malformed_settings_file_is_reported_not_discarded() {
 #[test]
 fn a_trace_is_written_and_read_back() {
     let dir = tempfile::tempdir().unwrap();
-    let events = vec![Event { seq: 1, at: std::time::UNIX_EPOCH,
-        level: trace::Level::Info, kind: trace::EventKind::Note { text: "hello".into() } }];
+    let events = vec![Event {
+        seq: 1,
+        at: std::time::UNIX_EPOCH,
+        level: trace::Level::Info,
+        kind: trace::EventKind::Note {
+            text: "hello".into(),
+        },
+    }];
     let path = write_trace_jsonl(dir.path(), 42, &events).unwrap();
     assert!(path.to_string_lossy().contains("42"));
     let back = read_trace_jsonl(&path).unwrap();
@@ -55,33 +61,59 @@ fn every_event_kind_survives_the_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let kinds = vec![
-        EventKind::TraceStarted { model_ref: "owner/name:file.gguf".into() },
-        EventKind::ResolveStarted { model_ref: "owner/name:file.gguf".into() },
+        EventKind::TraceStarted {
+            model_ref: "owner/name:file.gguf".into(),
+        },
+        EventKind::ResolveStarted {
+            model_ref: "owner/name:file.gguf".into(),
+        },
         EventKind::ResolveChosen {
             source: SourceKind::HuggingFaceRepositoryListing,
             file: "file.gguf".into(),
             how: "the listing names the file".into(),
         },
-        EventKind::ResolveRefused { reason: "ambiguous".into() },
-        EventKind::DownloadStarted { url: "https://example.invalid/f".into(), total_bytes: Some(100) },
-        EventKind::DownloadProgress { received_bytes: 50, total_bytes: Some(100) },
-        EventKind::DownloadFinished { path: "C:\\models\\f.gguf".into(), bytes: 100, digest_checked: true },
-        EventKind::OpenStarted { path: "C:\\models\\f.gguf".into() },
+        EventKind::ResolveRefused {
+            reason: "ambiguous".into(),
+        },
+        EventKind::DownloadStarted {
+            url: "https://example.invalid/f".into(),
+            total_bytes: Some(100),
+        },
+        EventKind::DownloadProgress {
+            received_bytes: 50,
+            total_bytes: Some(100),
+        },
+        EventKind::DownloadFinished {
+            path: "C:\\models\\f.gguf".into(),
+            bytes: 100,
+            digest_checked: true,
+        },
+        EventKind::OpenStarted {
+            path: "C:\\models\\f.gguf".into(),
+        },
         EventKind::ModelDetected {
             architecture: Some("qwen3".into()),
             model_kind: "a dense model".into(),
             can_run: true,
             reason: None,
         },
-        EventKind::OpenRefused { reason: "this build runs dense qwen3 only".into() },
+        EventKind::OpenRefused {
+            reason: "this build runs dense qwen3 only".into(),
+        },
         EventKind::OpenFinished {
             arch: "qwen3".into(),
             layers: 28,
             quantisation: "Q4_K".into(),
             bytes: 367_804_096,
         },
-        EventKind::PlanComputed { total_bytes: 123, fits: true, max_ctx: Some(2048) },
-        EventKind::ProbeFinished { summary: "one card".into() },
+        EventKind::PlanComputed {
+            total_bytes: 123,
+            fits: true,
+            max_ctx: Some(2048),
+        },
+        EventKind::ProbeFinished {
+            summary: "one card".into(),
+        },
         EventKind::TuneSelected {
             candidates: vec![TuneCandidate {
                 name: "cuda ctx=2048".into(),
@@ -92,13 +124,38 @@ fn every_event_kind_survives_the_round_trip() {
             chosen: "cuda ctx=2048".into(),
             reason: "fastest measured".into(),
         },
-        EventKind::BackendChosen { backend: "cuda".into() },
-        EventKind::EngineReady { ctx: 2048, device_bytes: 4096 },
-        EventKind::CallStarted { call_id: 3, prompt: "hi".into(), params: "greedy".into() },
-        EventKind::Token { call_id: 3, index: 0, token_id: 1, text: "a".into() },
-        EventKind::CallFinished { call_id: 3, tokens: 2, elapsed_ms: 100, tokens_per_second: Some(20.0), stop: StopReason::EndOfText },
-        EventKind::CallFailed { call_id: 3, reason: "out of memory".into() },
-        EventKind::Note { text: "hello".into() },
+        EventKind::BackendChosen {
+            backend: "cuda".into(),
+        },
+        EventKind::EngineReady {
+            ctx: 2048,
+            device_bytes: 4096,
+        },
+        EventKind::CallStarted {
+            call_id: 3,
+            prompt: "hi".into(),
+            params: "greedy".into(),
+        },
+        EventKind::Token {
+            call_id: 3,
+            index: 0,
+            token_id: 1,
+            text: "a".into(),
+        },
+        EventKind::CallFinished {
+            call_id: 3,
+            tokens: 2,
+            elapsed_ms: 100,
+            tokens_per_second: Some(20.0),
+            stop: StopReason::EndOfText,
+        },
+        EventKind::CallFailed {
+            call_id: 3,
+            reason: "out of memory".into(),
+        },
+        EventKind::Note {
+            text: "hello".into(),
+        },
     ];
     let events: Vec<Event> = kinds
         .into_iter()
@@ -121,7 +178,10 @@ fn the_settings_file_holds_one_key_per_line_and_no_secret() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
     let mut s = Settings::default();
-    s.window = Some(WindowGeometry { width: 1280.0, height: 720.0 });
+    s.window = Some(WindowGeometry {
+        width: 1280.0,
+        height: 720.0,
+    });
     s.models_dir = Some(std::path::PathBuf::from("C:\\models"));
     s.calibration = Some(CalibrationRecord {
         at_unix: 1_700_000_000,
@@ -144,9 +204,11 @@ fn the_settings_file_holds_one_key_per_line_and_no_secret() {
         "run_mode",
         "os_vram_reserve_bytes",
         "os_ram_reserve_bytes",
+        "model_settings",
     ] {
         assert!(
-            text.lines().any(|line| line.starts_with(&format!("  \"{key}\":"))),
+            text.lines()
+                .any(|line| line.starts_with(&format!("  \"{key}\":"))),
             "{key} is not on a line of its own:\n{text}"
         );
     }
@@ -276,7 +338,10 @@ fn a_mode_that_is_not_a_mode_is_reported() {
     std::fs::write(&path, "{\n  \"run_mode\": \"turbo\"\n}\n").unwrap();
 
     let message = Settings::load(&path).unwrap_err().to_string();
-    assert!(message.contains("turbo"), "the message names what was read: {message}");
+    assert!(
+        message.contains("turbo"),
+        "the message names what was read: {message}"
+    );
     for mode in RunMode::ALL {
         assert!(
             message.contains(mode.as_str()),
@@ -315,4 +380,155 @@ fn a_settings_file_of_an_earlier_build_still_loads() {
     assert_eq!(s.run_mode, "balanced");
     assert_eq!(s.os_vram_reserve_bytes, None);
     assert_eq!(s.os_ram_reserve_bytes, None);
+    assert!(
+        s.model_settings.is_empty(),
+        "a file that never named a load holds no load settings"
+    );
+}
+
+// ---------------------------------------------------------------------
+// What was asked for of the last load of a model.
+// ---------------------------------------------------------------------
+
+#[test]
+fn what_was_asked_for_of_a_load_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut s = Settings::default();
+    remember_model_settings(
+        &mut s,
+        "owner/name:file.gguf",
+        Some(4096),
+        Some(512),
+        Some(0.7),
+        Some(0.9),
+        Some("gpu".to_string()),
+    );
+    s.save(&path).unwrap();
+
+    let back = Settings::load(&path).unwrap();
+    assert_eq!(back, s);
+    let entry = model_settings(&back, "owner/name:file.gguf").expect("the model is remembered");
+    assert_eq!(entry.context, Some(4096));
+    assert_eq!(entry.max_tokens, Some(512));
+    assert_eq!(entry.temperature, Some(0.7));
+    assert_eq!(entry.top_p, Some(0.9));
+    assert_eq!(entry.device.as_deref(), Some("gpu"));
+}
+
+#[test]
+fn what_was_not_asked_for_stays_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut s = Settings::default();
+    remember_model_settings(&mut s, "m", None, None, None, None, None);
+    s.save(&path).unwrap();
+
+    let back = Settings::load(&path).unwrap();
+    let entry = model_settings(&back, "m").expect("the model is remembered");
+    assert_eq!(entry.context, None);
+    assert_eq!(entry.max_tokens, None);
+    assert_eq!(entry.temperature, None);
+    assert_eq!(entry.top_p, None);
+    assert_eq!(entry.device, None);
+}
+
+#[test]
+fn the_settings_of_a_model_are_what_was_last_asked_for() {
+    let mut s = Settings::default();
+    remember_model_settings(&mut s, "m", Some(512), None, None, None, None);
+    remember_model_settings(&mut s, "m", Some(4096), Some(64), Some(0.2), None, None);
+    assert_eq!(
+        s.model_settings.len(),
+        1,
+        "one entry per model: {:?}",
+        s.model_settings
+    );
+    let entry = model_settings(&s, "m").expect("the model is remembered");
+    assert_eq!(entry.context, Some(4096));
+    assert_eq!(entry.max_tokens, Some(64));
+    assert_eq!(entry.temperature, Some(0.2));
+    assert_eq!(entry.top_p, None);
+}
+
+#[test]
+fn a_model_that_was_never_loaded_has_no_settings() {
+    let mut s = Settings::default();
+    remember_model_settings(&mut s, "other", Some(512), None, None, None, None);
+    assert!(model_settings(&s, "m").is_none());
+    assert!(model_settings(&Settings::default(), "m").is_none());
+}
+
+#[test]
+fn the_settings_keep_the_newest_models_and_drop_the_oldest() {
+    let mut s = Settings::default();
+    for index in 0..(MODEL_SETTINGS_KEPT + 5) {
+        remember_model_settings(&mut s, &format!("m{index}"), None, None, None, None, None);
+    }
+    assert_eq!(s.model_settings.len(), MODEL_SETTINGS_KEPT);
+    assert!(
+        model_settings(&s, "m0").is_none(),
+        "the oldest model is forgotten"
+    );
+    assert!(
+        model_settings(&s, &format!("m{}", MODEL_SETTINGS_KEPT + 4)).is_some(),
+        "the newest model is kept"
+    );
+}
+
+#[test]
+fn a_device_that_is_not_a_device_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(
+        &path,
+        "{\n  \"model_settings\": [\n    {\"model\": \"m\", \"device\": \"tpu\"}\n  ]\n}\n",
+    )
+    .unwrap();
+
+    let message = Settings::load(&path).unwrap_err().to_string();
+    assert!(
+        message.contains("tpu"),
+        "the message names what was read: {message}"
+    );
+    for device in MODEL_DEVICES {
+        assert!(
+            message.contains(device),
+            "the message names the device {device:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_count_that_is_not_a_whole_number_of_tokens_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for text in [
+        "{\n  \"model_settings\": [\n    {\"model\": \"m\", \"context\": -1}\n  ]\n}\n",
+        "{\n  \"model_settings\": [\n    {\"model\": \"m\", \"max_tokens\": 1.5}\n  ]\n}\n",
+        "{\n  \"model_settings\": [\n    {\"model\": \"m\", \"context\": \"many\"}\n  ]\n}\n",
+        "{\n  \"model_settings\": [\n    {\"model\": \"m\", \"temperature\": \"warm\"}\n  ]\n}\n",
+    ] {
+        std::fs::write(&path, text).unwrap();
+        assert!(
+            Settings::load(&path).is_err(),
+            "a load setting that is not a number is reported: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_load_setting_that_is_not_a_list_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for text in [
+        "{\n  \"model_settings\": 4\n}\n",
+        "{\n  \"model_settings\": [\n    4\n  ]\n}\n",
+    ] {
+        std::fs::write(&path, text).unwrap();
+        assert!(
+            Settings::load(&path).is_err(),
+            "the load settings are a list of models: {text}"
+        );
+    }
 }

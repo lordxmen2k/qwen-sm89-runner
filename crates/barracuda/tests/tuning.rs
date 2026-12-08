@@ -1,6 +1,6 @@
 use barracuda::hardware::{GpuInfo, Hardware, HostInfo};
 use barracuda::tuning::{
-    attempt_when_nothing_fits, budget, candidates, choose, cpu_skipped_reason,
+    attempt_when_nothing_fits, budget, candidates, candidates_at, choose, cpu_skipped_reason,
     needs_cpu_measurement, weight_budget, weights_note, BackendChoice, Candidate, TuningError,
     ATTENTION_POSITION_CAP,
 };
@@ -142,6 +142,47 @@ fn without_a_gpu_only_the_cpu_candidates_are_produced() {
     let list = candidates(&hw, balanced(), &|_, _| fitting_plan());
     assert_eq!(list.len(), 6);
     assert!(list.iter().all(|c| c.backend == BackendChoice::CpuRef));
+}
+
+/// A context the user asked for before the load is the only context that is
+/// offered: the tuner measures the backends at that context and at no other.
+#[test]
+fn a_context_the_caller_asked_for_is_the_only_one_offered() {
+    let list = candidates_at(&machine(), balanced(), 3000, &|_, _| fitting_plan());
+    assert_eq!(list.len(), 2, "one candidate per backend: {list:?}");
+    assert_eq!(list[0].backend, BackendChoice::Cuda);
+    assert_eq!(list[1].backend, BackendChoice::CpuRef);
+    assert!(
+        list.iter().all(|candidate| candidate.ctx == 3000),
+        "every candidate runs at the context that was asked for: {list:?}"
+    );
+    assert_eq!(list[0].name, "cuda ctx 3000");
+    assert_eq!(list[1].name, "cpu reference ctx 3000");
+}
+
+/// The ceiling of the attention path is a ceiling whatever the caller asks for.
+#[test]
+fn a_context_above_the_ceiling_is_never_offered() {
+    let list = candidates_at(
+        &machine(),
+        balanced(),
+        ATTENTION_POSITION_CAP + 1,
+        &|_, _| fitting_plan(),
+    );
+    assert!(
+        list.is_empty(),
+        "a context above the ceiling is not a candidate: {list:?}"
+    );
+}
+
+/// Without a card, a context that was asked for is still offered on the host.
+#[test]
+fn a_context_that_was_asked_for_is_offered_on_the_host_alone_without_a_card() {
+    let hw = Hardware::from_parts(Vec::new(), HostInfo::default());
+    let list = candidates_at(&hw, balanced(), 4096, &|_, _| fitting_plan());
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].backend, BackendChoice::CpuRef);
+    assert_eq!(list[0].ctx, 4096);
 }
 
 /// The budget is what is free minus what the system keeps, and each backend

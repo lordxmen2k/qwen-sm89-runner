@@ -30,8 +30,9 @@ use crate::endpoint_client;
 use crate::hardware::Hardware;
 use crate::persist::{Settings, WindowGeometry};
 use crate::resources::{ResourceSample, ResourceWatcher};
-use crate::runtime::{CallEvent, CallParams, Runtime, SessionReport, StopReason};
+use crate::runtime::{CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason};
 use crate::server::{self, Server};
+use crate::tuning::BackendChoice;
 use crate::ui::about;
 use crate::ui::run_tab::{self, RunView};
 use crate::ui::theme::{self, ThemeChoice};
@@ -60,17 +61,173 @@ const IDLE_POLL: Duration = Duration::from_millis(1000);
 /// A reply that is cut says so, so a short reply is never read as a whole one.
 const WINDOW_MAX_TOKENS: usize = 512;
 
+/// The context lengths the dropdown offers. The first is the choice of the
+/// tuner, which is the default: the window shows a value, never a blank.
+pub(crate) const CONTEXT_CHOICES: &[&str] =
+    &["auto", "512", "1024", "2048", "4096", "8192", "12288"];
+
+/// The token budgets the dropdown offers.
+pub(crate) const MAX_TOKEN_CHOICES: &[&str] = &["64", "128", "256", "512", "1024", "2048", "4096"];
+
+/// The temperatures the dropdown offers. Zero is greedy.
+pub(crate) const TEMPERATURE_CHOICES: &[&str] = &["0", "0.2", "0.5", "0.7", "0.9", "1"];
+
+/// The shares of the distribution the dropdown offers for the top-p.
+pub(crate) const TOP_P_CHOICES: &[&str] = &["1", "0.95", "0.9", "0.8", "0.7"];
+
+/// The devices a load may be asked to run on. The first is the choice of the
+/// tuner, which is the default.
+pub(crate) const DEVICE_CHOICES: &[&str] = &["auto", "gpu", "cpu"];
+
+/// The text of the context field when nothing was asked for: the tuner
+/// chooses.
+pub(crate) const DEFAULT_CONTEXT_TEXT: &str = "auto";
+
+/// The text of the token field when nothing was asked for: the budget the
+/// window always used.
+pub(crate) const DEFAULT_MAX_TOKENS_TEXT: &str = "512";
+
+/// The text of the temperature field when nothing was asked for: greedy.
+pub(crate) const DEFAULT_TEMPERATURE_TEXT: &str = "0";
+
+/// The text of the top-p field when nothing was asked for: the whole
+/// distribution.
+pub(crate) const DEFAULT_TOP_P_TEXT: &str = "1";
+
+/// The text of the device field when nothing was asked for: the tuner
+/// chooses.
+pub(crate) const DEFAULT_DEVICE_TEXT: &str = "auto";
+
 /// The parameters of a call the window starts.
-fn window_params() -> CallParams {
+///
+/// The budget is the one the session was asked for before it was loaded, and
+/// the budget of the window when the session was asked for none. The sampling
+/// is left to the session, so a session that was asked for a temperature runs
+/// its calls of the window at that temperature.
+fn window_params(session_max_tokens: Option<usize>) -> CallParams {
     CallParams {
-        max_tokens: WINDOW_MAX_TOKENS,
+        max_tokens: Some(session_max_tokens.unwrap_or(WINDOW_MAX_TOKENS)),
         fit_to_context: true,
         ..CallParams::default()
     }
 }
 
+/// The context window a field asks for.
+///
+/// `auto` and an empty field are the choice of the tuner, which is the
+/// default: a field that was emptied is not a mistake.
+fn parse_context(text: &str) -> Result<Option<usize>, String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case(DEFAULT_CONTEXT_TEXT) {
+        return Ok(None);
+    }
+    text.parse::<usize>().map(Some).map_err(|_| {
+        format!("the context window {text:?} is not a whole number of tokens, and not \"auto\"")
+    })
+}
+
+/// The tokens a call may produce that a field asks for. An empty field is the
+/// budget the window always used.
+fn parse_max_tokens(text: &str) -> Result<Option<usize>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Some(WINDOW_MAX_TOKENS));
+    }
+    text.parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("the number of tokens {text:?} is not a whole number of tokens"))
+}
+
+/// The temperature a field asks for. An empty field is greedy.
+fn parse_temperature(text: &str) -> Result<Option<f32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Some(0.0));
+    }
+    text.parse::<f32>()
+        .map(Some)
+        .map_err(|_| format!("the temperature {text:?} is not a number"))
+}
+
+/// The top-p a field asks for. An empty field is the whole distribution.
+fn parse_top_p(text: &str) -> Result<Option<f32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Some(1.0));
+    }
+    text.parse::<f32>()
+        .map(Some)
+        .map_err(|_| format!("the top-p {text:?} is not a number"))
+}
+
+/// The device a field asks for. `auto` and an empty field are the choice of
+/// the tuner.
+fn parse_device(text: &str) -> Result<Option<BackendChoice>, String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case(DEFAULT_DEVICE_TEXT) {
+        return Ok(None);
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "gpu" => Ok(Some(BackendChoice::Cuda)),
+        "cpu" => Ok(Some(BackendChoice::CpuRef)),
+        other => Err(format!(
+            "the device {other:?} is not a device; the devices are auto, gpu and cpu"
+        )),
+    }
+}
+
+/// A number as a field shows it: what was typed, without trailing zeros.
+fn format_number(value: f32) -> String {
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 /// The width of the sidebar.
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
+
+/// The width of the field of a value of the section of a load.
+const LOAD_FIELD_WIDTH: f32 = 84.0;
+
+/// The width of the dropdown beside the field of a value.
+const LOAD_DROPDOWN_WIDTH: f32 = 24.0;
+
+/// One row of the section of a load: the name of a value, the field it is
+/// typed in, and the dropdown of the values that are common.
+///
+/// The field is always there, so a value that is not on the list can be typed;
+/// the dropdown writes one of the common values into the field.
+fn choice_row(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    text: &mut String,
+    choices: &[&str],
+    palette: theme::Palette,
+) {
+    ui.label(egui::RichText::new(label).color(palette.dim));
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(text).desired_width(LOAD_FIELD_WIDTH));
+        egui::ComboBox::from_id_salt(id)
+            .width(LOAD_DROPDOWN_WIDTH)
+            .selected_text("")
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    if ui
+                        .selectable_label(text.trim().eq_ignore_ascii_case(choice), *choice)
+                        .clicked()
+                    {
+                        *text = (*choice).to_string();
+                    }
+                }
+            });
+    });
+    ui.end_row();
+}
 
 /// The smallest width of the field a model reference is typed in.
 const MIN_MODEL_FIELD_WIDTH: f32 = 160.0;
@@ -275,6 +432,16 @@ pub struct BarracudaApp {
     tabs: Vec<Tab>,
     /// The model reference the user types.
     model_input: String,
+    /// The context window of the next load, as it is typed.
+    context_input: String,
+    /// The tokens a call may produce, as they are typed.
+    max_tokens_input: String,
+    /// The temperature of the calls of the next load, as it is typed.
+    temperature_input: String,
+    /// The top-p of the calls of the next load, as it is typed.
+    top_p_input: String,
+    /// The device of the next load, as it is typed.
+    device_input: String,
     /// Whether the model of the settings has been loaded.
     started: bool,
     /// Whether the About window is open.
@@ -324,6 +491,30 @@ impl BarracudaApp {
     ) -> BarracudaApp {
         let theme = ThemeChoice::parse(&settings.theme).unwrap_or(ThemeChoice::Dark);
         let model_input = startup_model(&settings);
+        // The fields of the section of a load start with what was asked for
+        // of the last load of this model, and with the defaults when the model
+        // was never loaded: every field holds a value, so a load never waits
+        // for a number.
+        let remembered = crate::persist::model_settings(&settings, &model_input);
+        let context_input = remembered
+            .and_then(|entry| entry.context)
+            .map(|context| context.to_string())
+            .unwrap_or_else(|| DEFAULT_CONTEXT_TEXT.to_string());
+        let max_tokens_input = remembered
+            .and_then(|entry| entry.max_tokens)
+            .map(|tokens| tokens.to_string())
+            .unwrap_or_else(|| DEFAULT_MAX_TOKENS_TEXT.to_string());
+        let temperature_input = remembered
+            .and_then(|entry| entry.temperature)
+            .map(format_number)
+            .unwrap_or_else(|| DEFAULT_TEMPERATURE_TEXT.to_string());
+        let top_p_input = remembered
+            .and_then(|entry| entry.top_p)
+            .map(format_number)
+            .unwrap_or_else(|| DEFAULT_TOP_P_TEXT.to_string());
+        let device_input = remembered
+            .and_then(|entry| entry.device.clone())
+            .unwrap_or_else(|| DEFAULT_DEVICE_TEXT.to_string());
         // The runtime runs in what the settings say from the first frame: a
         // session never reads a reserve that changed under it, and the reserve
         // of the settings is the one the first load is planned with.
@@ -333,20 +524,19 @@ impl BarracudaApp {
         // the product, at the address that endpoint really bound. When the
         // endpoint could not start there is no address, and the reason it could
         // not start is the reason of the panel.
-        let (client_endpoint, client_problem) = match &server {
-            Some(server) => match endpoint_client::Endpoint::parse(&server.client_base_url()) {
-                Ok(endpoint) => (Some(endpoint), None),
-                Err(e) => (None, Some(e.to_string())),
-            },
-            None => (
-                None,
-                Some(
-                    server_problem
-                        .clone()
-                        .unwrap_or_else(|| "the endpoint of the product is not running".to_string()),
+        let (client_endpoint, client_problem) =
+            match &server {
+                Some(server) => match endpoint_client::Endpoint::parse(&server.client_base_url()) {
+                    Ok(endpoint) => (Some(endpoint), None),
+                    Err(e) => (None, Some(e.to_string())),
+                },
+                None => (
+                    None,
+                    Some(server_problem.clone().unwrap_or_else(|| {
+                        "the endpoint of the product is not running".to_string()
+                    })),
                 ),
-            ),
-        };
+            };
         let mut app = BarracudaApp {
             runtime,
             server,
@@ -369,6 +559,11 @@ impl BarracudaApp {
             selected: 0,
             tabs: Vec::new(),
             model_input,
+            context_input,
+            max_tokens_input,
+            temperature_input,
+            top_p_input,
+            device_input,
             started: false,
             // The About panel is opened by the button of the top bar: a
             // window that opens on every start covers the work.
@@ -387,19 +582,92 @@ impl BarracudaApp {
 
     /// Loads a model. Every load has a trace of its own, and therefore a tab
     /// of its own.
+    ///
+    /// The values of the section are read first: a value the product cannot
+    /// honour stops the load before anything is started, and the window says
+    /// why. The values that are used are kept for the next run of the model.
     fn load(&mut self, spec: &str) {
         let spec = spec.trim();
         if spec.is_empty() {
             self.notice = Some("the model reference is empty".to_string());
             return;
         }
-        let handle = self.runtime.load(spec);
+        let options = match self.load_options() {
+            Ok(options) => options,
+            Err(reason) => {
+                self.notice = Some(reason);
+                return;
+            }
+        };
+        let handle = self.runtime.load_with_options(spec, options);
         self.ensure_tab(handle.id());
         if let Some(index) = self.index_of(handle.id()) {
             self.selected = index;
         }
         self.remember_model(spec);
+        self.remember_load_settings(spec, options);
+        // The values are written now and not only when the window closes: a
+        // run that ends any other way still starts the next one with them.
+        self.save_settings();
         self.notice = None;
+    }
+
+    /// What the fields of the section ask for of the next load.
+    ///
+    /// A field the product cannot honour is refused with the reason, so the
+    /// load is never started with a value that would be thrown away.
+    fn load_options(&self) -> Result<LoadOptions, String> {
+        let options = LoadOptions {
+            context: parse_context(&self.context_input)?,
+            max_tokens: parse_max_tokens(&self.max_tokens_input)?,
+            temperature: parse_temperature(&self.temperature_input)?,
+            top_p: parse_top_p(&self.top_p_input)?,
+            device: parse_device(&self.device_input)?,
+        };
+        options.refusal()?;
+        Ok(options)
+    }
+
+    /// Keeps what a load was asked for, so the next run of the model starts
+    /// with it and the values are not typed again.
+    fn remember_load_settings(&mut self, spec: &str, options: LoadOptions) {
+        crate::persist::remember_model_settings(
+            &mut self.settings,
+            spec,
+            options.context,
+            options.max_tokens,
+            options.temperature,
+            options.top_p,
+            options.device.map(|device| match device {
+                BackendChoice::Cuda => "gpu".to_string(),
+                BackendChoice::CpuRef => "cpu".to_string(),
+            }),
+        );
+    }
+
+    /// Shows in the fields what was asked for of the last load of a model, and
+    /// the defaults when the model was never loaded.
+    fn fields_of_model(&mut self, model: &str) {
+        let remembered = crate::persist::model_settings(&self.settings, model);
+        self.context_input = remembered
+            .and_then(|entry| entry.context)
+            .map(|context| context.to_string())
+            .unwrap_or_else(|| DEFAULT_CONTEXT_TEXT.to_string());
+        self.max_tokens_input = remembered
+            .and_then(|entry| entry.max_tokens)
+            .map(|tokens| tokens.to_string())
+            .unwrap_or_else(|| DEFAULT_MAX_TOKENS_TEXT.to_string());
+        self.temperature_input = remembered
+            .and_then(|entry| entry.temperature)
+            .map(format_number)
+            .unwrap_or_else(|| DEFAULT_TEMPERATURE_TEXT.to_string());
+        self.top_p_input = remembered
+            .and_then(|entry| entry.top_p)
+            .map(format_number)
+            .unwrap_or_else(|| DEFAULT_TOP_P_TEXT.to_string());
+        self.device_input = remembered
+            .and_then(|entry| entry.device.clone())
+            .unwrap_or_else(|| DEFAULT_DEVICE_TEXT.to_string());
     }
 
     /// Starts the thread that wakes the window when a trace has new events.
@@ -455,10 +723,7 @@ impl BarracudaApp {
         let index = self
             .tabs
             .partition_point(|tab| matches!(tab.kind, TabKind::Trace(other) if other < id));
-        self.tabs.insert(
-            index,
-            Tab::new(TabKind::Trace(id), id),
-        );
+        self.tabs.insert(index, Tab::new(TabKind::Trace(id), id));
     }
 
     /// The place of a trace in the tab bar.
@@ -721,8 +986,7 @@ impl BarracudaApp {
                 // The status of the session, as a pill. The dot is painted
                 // and not written: the font of the product carries no bullet
                 // of that size, and a glyph it does not carry shows as a box.
-                let (dot, _) =
-                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.0, state_colour);
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new(state).color(state_colour));
@@ -763,7 +1027,14 @@ impl BarracudaApp {
                     trace_tab::field_width(ui, "Load"),
                     ui.spacing().text_edit_width,
                 );
+                let before = self.model_input.clone();
                 ui.add(egui::TextEdit::singleline(&mut self.model_input).desired_width(width));
+                if self.model_input != before {
+                    // A model that was loaded before shows what its last load
+                    // was asked for, so its values are not typed again.
+                    let typed = self.model_input.clone();
+                    self.fields_of_model(&typed);
+                }
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
                 }
@@ -835,8 +1106,8 @@ impl BarracudaApp {
         self.run_open = open;
     }
 
-
-    /// The side panel: the list of the traces, newest first.
+    /// The side panel: the list of the traces, newest first, and the section
+    /// of the values the next load is made with.
     fn side_panel(&mut self, ctx: &egui::Context) {
         let rows: Vec<(usize, String)> = self
             .tabs
@@ -846,6 +1117,7 @@ impl BarracudaApp {
             .map(|(index, tab)| (index, side_row(tab)))
             .collect();
         let selected = self.selected;
+        let palette = theme::palette(self.theme);
 
         egui::SidePanel::left("side")
             .exact_width(SIDEBAR_WIDTH)
@@ -855,15 +1127,80 @@ impl BarracudaApp {
                 egui::ScrollArea::vertical()
                     .id_salt("side-traces")
                     .show(ui, |ui| {
-                    for (index, text) in &rows {
-                        if ui
-                            .selectable_label(*index == selected, text.as_str())
-                            .clicked()
-                        {
-                            self.selected = *index;
+                        for (index, text) in &rows {
+                            if ui
+                                .selectable_label(*index == selected, text.as_str())
+                                .clicked()
+                            {
+                                self.selected = *index;
+                            }
                         }
-                    }
-                });
+                    });
+                self.load_settings_section(ui, palette);
+            });
+    }
+
+    /// The section of the values the next load is made with.
+    ///
+    /// Every field holds a value: the default when nothing was asked for, and
+    /// what was asked for of the last load of the model that is typed. A
+    /// value is picked from the dropdown or typed, so a length that is not on
+    /// the list is still available. The values shape the next load and the
+    /// calls of the session it starts; a session that is already running keeps
+    /// what it was loaded with.
+    fn load_settings_section(&mut self, ui: &mut egui::Ui, palette: theme::Palette) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Before loading").strong());
+        ui.label(
+            egui::RichText::new("Used by the next load.")
+                .color(palette.dim)
+                .small(),
+        );
+        egui::Grid::new("load-settings")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                choice_row(
+                    ui,
+                    "load-context",
+                    "Context",
+                    &mut self.context_input,
+                    CONTEXT_CHOICES,
+                    palette,
+                );
+                choice_row(
+                    ui,
+                    "load-max-tokens",
+                    "Max tokens",
+                    &mut self.max_tokens_input,
+                    MAX_TOKEN_CHOICES,
+                    palette,
+                );
+                choice_row(
+                    ui,
+                    "load-temperature",
+                    "Temperature",
+                    &mut self.temperature_input,
+                    TEMPERATURE_CHOICES,
+                    palette,
+                );
+                choice_row(
+                    ui,
+                    "load-top-p",
+                    "Top-p",
+                    &mut self.top_p_input,
+                    TOP_P_CHOICES,
+                    palette,
+                );
+                choice_row(
+                    ui,
+                    "load-device",
+                    "Device",
+                    &mut self.device_input,
+                    DEVICE_CHOICES,
+                    palette,
+                );
             });
     }
 
@@ -970,9 +1307,7 @@ impl BarracudaApp {
                                 ui.horizontal(|ui| {
                                     let url = format!("{origin}{path}");
                                     ui.monospace(url.as_str());
-                                    ui.label(
-                                        egui::RichText::new(description).color(palette.dim),
-                                    );
+                                    ui.label(egui::RichText::new(description).color(palette.dim));
                                     if ui.button("Copy").clicked() {
                                         ui.ctx().copy_text(url);
                                     }
@@ -1072,10 +1407,7 @@ impl BarracudaApp {
                     });
                 }
                 None => {
-                    ui.colored_label(
-                        palette.error,
-                        "the endpoint of the product is not running",
-                    );
+                    ui.colored_label(palette.error, "the endpoint of the product is not running");
                     if let Some(problem) = &problem {
                         ui.colored_label(palette.error, problem.as_str());
                     }
@@ -1143,10 +1475,7 @@ impl BarracudaApp {
         };
         match write_log(&path, &events) {
             Ok(()) => self.notice = None,
-            Err(e) => self.notice = Some(format!(
-                "cannot save the log to {}: {e}",
-                path.display()
-            )),
+            Err(e) => self.notice = Some(format!("cannot save the log to {}: {e}", path.display())),
         }
     }
 
@@ -1176,9 +1505,10 @@ impl BarracudaApp {
         }
         let prompt = self.tabs[index].chat.conversation.push_user(message);
         let (sender, receiver) = channel();
+        let session_max_tokens = self.runtime.report(id).and_then(|report| report.max_tokens);
         match self
             .runtime
-            .call_streaming(id, &prompt, window_params(), sender)
+            .call_streaming(id, &prompt, window_params(session_max_tokens), sender)
         {
             Ok(()) => {
                 self.tabs[index].chat.turn = Some(Turn::Local(receiver));
@@ -1374,7 +1704,8 @@ fn apply_local(chat: &mut ChatState, event: CallEvent) -> bool {
             false
         }
         CallEvent::Finished { timings, stop, .. } => {
-            chat.conversation.finish(chat::Timings::measured(&timings), Some(stop));
+            chat.conversation
+                .finish(chat::Timings::measured(&timings), Some(stop));
             chat.live = None;
             true
         }
@@ -1398,10 +1729,7 @@ fn apply_client_turn(chat: &mut ChatState, event: ClientTurn) -> bool {
         ClientTurn::Done(Ok(reply)) => {
             // The reason is the one the endpoint reported, and a reason the
             // product does not know stays unknown.
-            let stop = reply
-                .finish_reason
-                .as_deref()
-                .and_then(StopReason::parse);
+            let stop = reply.finish_reason.as_deref().and_then(StopReason::parse);
             chat.conversation.finish(reply.timings(), stop);
             true
         }
@@ -1538,14 +1866,17 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, drop_busy_notice, model_field_width, startup_model, watched_path,
-        write_log, BarracudaApp, ChatState, ClientTurn, Turn, DEFAULT_WINDOW, MIN_WINDOW,
-        WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        client_request, drain_one, drop_busy_notice, model_field_width, parse_context,
+        parse_device, parse_max_tokens, parse_temperature, parse_top_p, startup_model,
+        watched_path, window_params, write_log, BarracudaApp, ChatState, ClientTurn, Turn,
+        CONTEXT_CHOICES, DEFAULT_WINDOW, DEVICE_CHOICES, MAX_TOKEN_CHOICES, MIN_WINDOW,
+        TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::endpoint_client;
     use crate::persist::Settings;
-    use crate::runtime::{CallEvent, Runtime, SessionReport, StopReason};
+    use crate::runtime::{CallEvent, LoadOptions, Runtime, SessionReport, StopReason};
+    use crate::tuning::BackendChoice;
     use crate::ui::trace_tab;
     use model::{OsReserve, RunMode};
     use std::path::PathBuf;
@@ -1654,9 +1985,11 @@ mod tests {
         state.conversation.push_user("hello");
         let (sender, receiver) = channel();
         sender
-            .send(ClientTurn::Done(Err(endpoint_client::ClientError::Configuration(
-                "the endpoint is not there".to_string(),
-            ))))
+            .send(ClientTurn::Done(Err(
+                endpoint_client::ClientError::Configuration(
+                    "the endpoint is not there".to_string(),
+                ),
+            )))
             .unwrap();
         drop(sender);
         let mut turn = Turn::Client(receiver);
@@ -1931,7 +2264,9 @@ mod tests {
         app.ensure_tab(trace::TraceId(1));
         let index = app.index_of(trace::TraceId(1)).expect("the tab is there");
         let (sender, receiver) = channel();
-        sender.send(CallEvent::Started { prompt_tokens: 7 }).unwrap();
+        sender
+            .send(CallEvent::Started { prompt_tokens: 7 })
+            .unwrap();
         sender
             .send(CallEvent::Token {
                 index: 0,
@@ -1964,7 +2299,9 @@ mod tests {
         app.ensure_tab(trace::TraceId(1));
         let index = app.index_of(trace::TraceId(1)).expect("the tab is there");
         let (sender, receiver) = channel();
-        sender.send(CallEvent::Started { prompt_tokens: 7 }).unwrap();
+        sender
+            .send(CallEvent::Started { prompt_tokens: 7 })
+            .unwrap();
         sender
             .send(CallEvent::Token {
                 index: 0,
@@ -2041,7 +2378,10 @@ mod tests {
         assert_eq!(text, trace::to_jsonl(&events));
         assert_eq!(text.lines().count(), 2, "one event is one line");
         assert!(text.ends_with('\n'), "the last line ends like every other");
-        assert!(text.contains("out of memory"), "the reason is kept verbatim");
+        assert!(
+            text.contains("out of memory"),
+            "the reason is kept verbatim"
+        );
     }
 
     /// An export that cannot be written is reported and never panics.
@@ -2054,7 +2394,10 @@ mod tests {
 
         let written = write_log(&path, &[]);
 
-        assert!(written.is_err(), "a path that is not a file cannot be written");
+        assert!(
+            written.is_err(),
+            "a path that is not a file cannot be written"
+        );
     }
 
     /// The banner that says a turn is still running goes when the turn ends,
@@ -2092,6 +2435,7 @@ mod tests {
             quantisation: None,
             backend: None,
             context: None,
+            max_tokens: None,
             device_bytes: None,
             ready,
             failure: None,
@@ -2123,5 +2467,238 @@ mod tests {
         // A session that has no file yet has no disk row.
         assert_eq!(watched_path(&[report_of(3, None, false)]), None);
         assert_eq!(watched_path(&[]), None);
+    }
+
+    // -----------------------------------------------------------------
+    // What a load is made with.
+    // -----------------------------------------------------------------
+
+    /// Every field of the section holds a value when the window opens: a
+    /// default is always set, so a load never waits for a number.
+    #[test]
+    fn every_field_of_the_section_has_a_default() {
+        let (_runtime, app) = window();
+        assert_eq!(app.context_input, "auto");
+        assert_eq!(app.max_tokens_input, "512");
+        assert_eq!(app.temperature_input, "0");
+        assert_eq!(app.top_p_input, "1");
+        assert_eq!(app.device_input, "auto");
+    }
+
+    /// The defaults are the values the product used before the section
+    /// existed: the window asked for 512 tokens that fit the context, greedy,
+    /// over the whole distribution, at the context and on the device the tuner
+    /// chose.
+    #[test]
+    fn the_defaults_are_the_values_the_product_used_before_the_section_existed() {
+        let params = window_params(None);
+        assert_eq!(params.max_tokens, Some(512));
+        assert!(params.fit_to_context);
+        assert_eq!(
+            params.temperature, None,
+            "greedy is the default of the runtime"
+        );
+        assert_eq!(params.top_p, None);
+        assert_eq!(params.ctx, None);
+        assert_eq!(parse_context("auto").unwrap(), None);
+        assert_eq!(parse_max_tokens("512").unwrap(), Some(512));
+        assert_eq!(parse_temperature("0").unwrap(), Some(0.0));
+        assert_eq!(parse_top_p("1").unwrap(), Some(1.0));
+        assert_eq!(parse_device("auto").unwrap(), None);
+    }
+
+    /// A field the user emptied falls back to its default instead of failing:
+    /// a default is always set.
+    #[test]
+    fn a_field_that_is_emptied_falls_back_to_its_default() {
+        assert_eq!(parse_context("").unwrap(), None);
+        assert_eq!(parse_max_tokens("").unwrap(), Some(512));
+        assert_eq!(parse_temperature("").unwrap(), Some(0.0));
+        assert_eq!(parse_top_p("").unwrap(), Some(1.0));
+        assert_eq!(parse_device("").unwrap(), None);
+        // The word for the choice of the tuner is read in any case.
+        assert_eq!(parse_context("AUTO").unwrap(), None);
+        assert_eq!(parse_device("Auto").unwrap(), None);
+    }
+
+    #[test]
+    fn a_field_that_is_not_a_number_is_refused_with_what_was_typed() {
+        for (text, reason) in [
+            ("lots", parse_context("lots").unwrap_err()),
+            ("many", parse_max_tokens("many").unwrap_err()),
+            ("warm", parse_temperature("warm").unwrap_err()),
+            ("most", parse_top_p("most").unwrap_err()),
+            ("tpu", parse_device("tpu").unwrap_err()),
+        ] {
+            assert!(
+                reason.contains(text),
+                "the refusal names what was typed: {reason}"
+            );
+        }
+    }
+
+    /// Every value a dropdown offers is one the product can honour: a
+    /// threshold must never keep a good value out.
+    #[test]
+    fn every_value_a_dropdown_offers_is_one_the_product_accepts() {
+        for choice in CONTEXT_CHOICES {
+            let options = LoadOptions {
+                context: parse_context(choice).expect("the choice is read"),
+                ..LoadOptions::default()
+            };
+            options
+                .refusal()
+                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+        }
+        for choice in MAX_TOKEN_CHOICES {
+            let options = LoadOptions {
+                max_tokens: parse_max_tokens(choice).expect("the choice is read"),
+                ..LoadOptions::default()
+            };
+            options
+                .refusal()
+                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+        }
+        for choice in TEMPERATURE_CHOICES {
+            let options = LoadOptions {
+                temperature: parse_temperature(choice).expect("the choice is read"),
+                ..LoadOptions::default()
+            };
+            options
+                .refusal()
+                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+        }
+        for choice in TOP_P_CHOICES {
+            let options = LoadOptions {
+                top_p: parse_top_p(choice).expect("the choice is read"),
+                ..LoadOptions::default()
+            };
+            options
+                .refusal()
+                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+        }
+        for choice in DEVICE_CHOICES {
+            parse_device(choice).unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+        }
+        // A value the user types is honoured the same way.
+        let typed = LoadOptions {
+            context: parse_context("3000").unwrap(),
+            max_tokens: parse_max_tokens("17").unwrap(),
+            temperature: parse_temperature("0.35").unwrap(),
+            top_p: parse_top_p("0.85").unwrap(),
+            device: parse_device("gpu").unwrap(),
+        };
+        typed.refusal().expect("a typed value is honoured");
+    }
+
+    #[test]
+    fn the_values_of_a_load_are_read_from_the_fields() {
+        let (_runtime, mut app) = window();
+        app.context_input = "4096".to_string();
+        app.max_tokens_input = "128".to_string();
+        app.temperature_input = "0.7".to_string();
+        app.top_p_input = "0.9".to_string();
+        app.device_input = "CPU".to_string();
+
+        let options = app.load_options().expect("the fields are read");
+        assert_eq!(options.context, Some(4096));
+        assert_eq!(options.max_tokens, Some(128));
+        assert_eq!(options.temperature, Some(0.7));
+        assert_eq!(options.top_p, Some(0.9));
+        assert_eq!(options.device, Some(BackendChoice::CpuRef));
+    }
+
+    /// A value the product cannot honour stops the load before anything is
+    /// started: the window says why, and no session exists.
+    #[test]
+    fn a_load_with_a_value_the_product_cannot_honour_is_not_started() {
+        let (runtime, mut app) = window();
+        app.context_input = "999999".to_string();
+        app.load("owner/name:file.gguf");
+
+        let notice = app.notice.clone().expect("the window says why");
+        assert!(notice.contains("999999"), "{notice}");
+        assert!(
+            runtime.reports().is_empty(),
+            "no session was started for a load that cannot run"
+        );
+    }
+
+    #[test]
+    fn the_values_of_the_last_load_of_a_model_are_kept_for_the_next_run() {
+        let (runtime, mut app) = window();
+        app.context_input = "4096".to_string();
+        app.max_tokens_input = "128".to_string();
+        app.temperature_input = "0.7".to_string();
+        app.top_p_input = "0.9".to_string();
+        app.device_input = "gpu".to_string();
+        let options = app.load_options().expect("the fields are read");
+        // A load keeps the model and what it was asked for.
+        app.remember_model("owner/name:file.gguf");
+        app.remember_load_settings("owner/name:file.gguf", options);
+
+        let entry = crate::persist::model_settings(&app.settings, "owner/name:file.gguf")
+            .expect("the load is remembered");
+        assert_eq!(entry.context, Some(4096));
+        assert_eq!(entry.max_tokens, Some(128));
+        assert_eq!(entry.temperature, Some(0.7));
+        assert_eq!(entry.top_p, Some(0.9));
+        assert_eq!(entry.device.as_deref(), Some("gpu"));
+
+        // A window that starts from those settings shows them again, so the
+        // values are not typed a second time.
+        let again = BarracudaApp::new(
+            Arc::clone(&runtime),
+            None,
+            None,
+            app.settings.clone(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        assert_eq!(again.model_input, "owner/name:file.gguf");
+        assert_eq!(again.context_input, "4096");
+        assert_eq!(again.max_tokens_input, "128");
+        assert_eq!(again.temperature_input, "0.7");
+        assert_eq!(again.top_p_input, "0.9");
+        assert_eq!(again.device_input, "gpu");
+    }
+
+    #[test]
+    fn the_fields_show_what_was_last_asked_for_of_the_model_that_is_typed() {
+        let (_runtime, mut app) = window();
+        let mut settings = app.settings.clone();
+        crate::persist::remember_model_settings(
+            &mut settings,
+            "m",
+            Some(2048),
+            Some(64),
+            Some(0.5),
+            Some(0.8),
+            Some("cpu".to_string()),
+        );
+        app.settings = settings;
+
+        app.fields_of_model("m");
+        assert_eq!(app.context_input, "2048");
+        assert_eq!(app.max_tokens_input, "64");
+        assert_eq!(app.temperature_input, "0.5");
+        assert_eq!(app.top_p_input, "0.8");
+        assert_eq!(app.device_input, "cpu");
+
+        // A model that was never loaded shows the defaults.
+        app.fields_of_model("other");
+        assert_eq!(app.context_input, "auto");
+        assert_eq!(app.max_tokens_input, "512");
+        assert_eq!(app.temperature_input, "0");
+        assert_eq!(app.top_p_input, "1");
+        assert_eq!(app.device_input, "auto");
+    }
+
+    /// A call of the window uses the budget of its session when the session
+    /// was given one, and the budget of the window when it was not.
+    #[test]
+    fn a_call_of_the_window_uses_the_budget_of_its_session() {
+        assert_eq!(window_params(Some(3)).max_tokens, Some(3));
+        assert_eq!(window_params(None).max_tokens, Some(512));
     }
 }

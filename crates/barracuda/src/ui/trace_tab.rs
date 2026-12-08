@@ -1503,6 +1503,7 @@ mod tests {
             quantisation: Some("iq4_xs".into()),
             backend: Some("cuda".into()),
             context: Some(2048),
+            max_tokens: Some(512),
             device_bytes: Some(597_422_592),
             ready: true,
             failure: None,

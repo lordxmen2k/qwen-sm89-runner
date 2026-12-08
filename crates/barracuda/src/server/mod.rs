@@ -588,11 +588,13 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     let prompt = chat::prompt_of(&request.messages);
     let params = CallParams {
         ctx: None,
-        temperature: request.temperature.unwrap_or(0.0),
-        top_k: request.top_k.unwrap_or(0),
-        top_p: request.top_p.unwrap_or(1.0),
-        // The default of the session is the default of the runtime.
-        max_tokens: request.max_tokens.unwrap_or(CallParams::default().max_tokens),
+        // A value the request does not name is the value the session was
+        // asked for before it was loaded, and the default of the runtime when
+        // the session was asked for nothing.
+        temperature: request.temperature,
+        top_k: request.top_k,
+        top_p: request.top_p,
+        max_tokens: request.max_tokens,
         // A client that names a budget is refused when the budget does not
         // fit, so it can see what the session allows.
         fit_to_context: false,
@@ -680,10 +682,13 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
 
     let params = CallParams {
         ctx: None,
-        temperature: request.temperature.unwrap_or(0.0),
-        top_k: request.top_k.unwrap_or(0),
-        top_p: request.top_p.unwrap_or(1.0),
-        max_tokens: request.max_tokens.unwrap_or(CallParams::default().max_tokens),
+        // A value the request does not name is the value the session was
+        // asked for before it was loaded, and the default of the runtime when
+        // the session was asked for nothing.
+        temperature: request.temperature,
+        top_k: request.top_k,
+        top_p: request.top_p,
+        max_tokens: request.max_tokens,
         // A client that names a budget is refused when the budget does not
         // fit, so it can see what the session allows.
         fit_to_context: false,

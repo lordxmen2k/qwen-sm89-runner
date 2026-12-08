@@ -36,6 +36,40 @@ pub struct Settings {
     pub os_vram_reserve_bytes: Option<u64>,
     /// What the user asked the system to keep of the system memory, in bytes.
     pub os_ram_reserve_bytes: Option<u64>,
+    /// What was asked for of the last load of each model, oldest first.
+    pub model_settings: Vec<ModelSettings>,
+}
+
+/// How many models keep the settings of their last load.
+///
+/// The list is bounded so a settings file cannot grow without end: the
+/// oldest entry is dropped when a model beyond this many is loaded.
+pub const MODEL_SETTINGS_KEPT: usize = 64;
+
+/// The devices a load may be asked to run on. A device that is not one of
+/// these is a mistake in the file, and a file that is silently discarded is a
+/// file that is silently overwritten.
+pub const MODEL_DEVICES: [&str; 2] = ["gpu", "cpu"];
+
+/// What was asked for of the last load of one model.
+///
+/// Every value is optional: a value that was not asked for is the value the
+/// product chose for itself, and the next load of the model asks for nothing
+/// and gets the same thing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelSettings {
+    /// The model reference these settings belong to.
+    pub model: String,
+    /// The context window that was asked for.
+    pub context: Option<usize>,
+    /// The tokens a call may produce that were asked for.
+    pub max_tokens: Option<usize>,
+    /// The temperature that was asked for.
+    pub temperature: Option<f32>,
+    /// The top-p that was asked for.
+    pub top_p: Option<f32>,
+    /// The device that was asked for: `gpu` or `cpu`.
+    pub device: Option<String>,
 }
 
 impl Default for Settings {
@@ -51,7 +85,46 @@ impl Default for Settings {
             run_mode: RunMode::Balanced.as_str().to_string(),
             os_vram_reserve_bytes: None,
             os_ram_reserve_bytes: None,
+            model_settings: Vec::new(),
         }
+    }
+}
+
+/// What was asked for of the last load of a model, when it is remembered.
+pub fn model_settings<'a>(settings: &'a Settings, model: &str) -> Option<&'a ModelSettings> {
+    settings
+        .model_settings
+        .iter()
+        .find(|entry| entry.model == model)
+}
+
+/// Keeps what was asked for of a load, so the next run of the model starts
+/// with it and the values are not typed again.
+///
+/// One model has one entry: what was asked for last is what the next load
+/// starts with. The oldest entry is dropped when the list grows past
+/// [`MODEL_SETTINGS_KEPT`].
+pub fn remember_model_settings(
+    settings: &mut Settings,
+    model: &str,
+    context: Option<usize>,
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    device: Option<String>,
+) {
+    settings.model_settings.retain(|entry| entry.model != model);
+    settings.model_settings.push(ModelSettings {
+        model: model.to_string(),
+        context,
+        max_tokens,
+        temperature,
+        top_p,
+        device,
+    });
+    if settings.model_settings.len() > MODEL_SETTINGS_KEPT {
+        let excess = settings.model_settings.len() - MODEL_SETTINGS_KEPT;
+        settings.model_settings.drain(..excess);
     }
 }
 
@@ -177,14 +250,23 @@ impl Settings {
     fn to_json(&self) -> JsonValue {
         let window = match &self.window {
             Some(window) => JsonValue::Object(vec![
-                ("width".to_string(), JsonValue::Number(f64::from(window.width))),
-                ("height".to_string(), JsonValue::Number(f64::from(window.height))),
+                (
+                    "width".to_string(),
+                    JsonValue::Number(f64::from(window.width)),
+                ),
+                (
+                    "height".to_string(),
+                    JsonValue::Number(f64::from(window.height)),
+                ),
             ]),
             None => JsonValue::Null,
         };
         let calibration = match &self.calibration {
             Some(record) => JsonValue::Object(vec![
-                ("at_unix".to_string(), JsonValue::Number(record.at_unix as f64)),
+                (
+                    "at_unix".to_string(),
+                    JsonValue::Number(record.at_unix as f64),
+                ),
                 (
                     "candidates".to_string(),
                     JsonValue::Array(
@@ -245,6 +327,56 @@ impl Settings {
                     None => JsonValue::Null,
                 },
             ),
+            (
+                "model_settings".to_string(),
+                JsonValue::Array(
+                    self.model_settings
+                        .iter()
+                        .map(|entry| {
+                            JsonValue::Object(vec![
+                                ("model".to_string(), JsonValue::String(entry.model.clone())),
+                                (
+                                    "context".to_string(),
+                                    match entry.context {
+                                        Some(context) => JsonValue::Number(context as f64),
+                                        None => JsonValue::Null,
+                                    },
+                                ),
+                                (
+                                    "max_tokens".to_string(),
+                                    match entry.max_tokens {
+                                        Some(tokens) => JsonValue::Number(tokens as f64),
+                                        None => JsonValue::Null,
+                                    },
+                                ),
+                                (
+                                    "temperature".to_string(),
+                                    match entry.temperature {
+                                        Some(temperature) => {
+                                            JsonValue::Number(f64::from(temperature))
+                                        }
+                                        None => JsonValue::Null,
+                                    },
+                                ),
+                                (
+                                    "top_p".to_string(),
+                                    match entry.top_p {
+                                        Some(top_p) => JsonValue::Number(f64::from(top_p)),
+                                        None => JsonValue::Null,
+                                    },
+                                ),
+                                (
+                                    "device".to_string(),
+                                    match &entry.device {
+                                        Some(device) => JsonValue::String(device.clone()),
+                                        None => JsonValue::Null,
+                                    },
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -257,12 +389,10 @@ impl Settings {
                 for item in items {
                     match item.as_str() {
                         Some(text) => models.push(text.to_string()),
-                        None => {
-                            return Err(PersistError::new(format!(
-                                "{}: the setting \"last_models\" holds something that is not a string",
-                                path.display()
-                            )))
-                        }
+                        None => return Err(PersistError::new(format!(
+                            "{}: the setting \"last_models\" holds something that is not a string",
+                            path.display()
+                        ))),
                     }
                 }
                 models
@@ -352,6 +482,7 @@ impl Settings {
         };
         let os_vram_reserve_bytes = optional_bytes(value, "os_vram_reserve_bytes", path)?;
         let os_ram_reserve_bytes = optional_bytes(value, "os_ram_reserve_bytes", path)?;
+        let model_settings = model_settings_from_json(value, path)?;
 
         Ok(Settings {
             theme,
@@ -362,8 +493,103 @@ impl Settings {
             run_mode,
             os_vram_reserve_bytes,
             os_ram_reserve_bytes,
+            model_settings,
         })
     }
+}
+
+/// What was asked for of the last load of each model, as it is read from a
+/// JSON object.
+///
+/// A file of an earlier build has no such key, and it holds no load settings.
+fn model_settings_from_json(
+    value: &JsonValue,
+    path: &Path,
+) -> Result<Vec<ModelSettings>, PersistError> {
+    let items = match optional_member(value, "model_settings")? {
+        Some(JsonValue::Array(items)) => items,
+        Some(_) => {
+            return Err(PersistError::new(format!(
+                "{}: the setting \"model_settings\" is not a list",
+                path.display()
+            )))
+        }
+        None => return Ok(Vec::new()),
+    };
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        if !matches!(item, JsonValue::Object(_)) {
+            return Err(PersistError::new(format!(
+                "{}: the setting \"model_settings\" holds something that is not a model",
+                path.display()
+            )));
+        }
+        let model = optional_string(item, "model")?.unwrap_or_default();
+        let context = optional_count(item, "context", path)?;
+        let max_tokens = optional_count(item, "max_tokens", path)?;
+        let temperature = optional_float(item, "temperature", path)?;
+        let top_p = optional_float(item, "top_p", path)?;
+        let device = match optional_string(item, "device")? {
+            Some(name) => {
+                if !MODEL_DEVICES.contains(&name.as_str()) {
+                    return Err(PersistError::new(format!(
+                        "{}: the device {name:?} is not a device; the devices are {}",
+                        path.display(),
+                        MODEL_DEVICES.join(", ")
+                    )));
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        entries.push(ModelSettings {
+            model,
+            context,
+            max_tokens,
+            temperature,
+            top_p,
+            device,
+        });
+    }
+    Ok(entries)
+}
+
+/// A member that is a whole number of tokens, when it is there.
+fn optional_count(
+    value: &JsonValue,
+    key: &str,
+    path: &Path,
+) -> Result<Option<usize>, PersistError> {
+    let Some(number) = optional_number(value, key)? else {
+        return Ok(None);
+    };
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is not a whole number of tokens",
+            path.display()
+        )));
+    }
+    if number > usize::MAX as f64 {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is more tokens than this machine can count",
+            path.display()
+        )));
+    }
+    Ok(Some(number as usize))
+}
+
+/// A member that is a number, when it is there.
+fn optional_float(value: &JsonValue, key: &str, path: &Path) -> Result<Option<f32>, PersistError> {
+    let Some(number) = optional_number(value, key)? else {
+        return Ok(None);
+    };
+    if !number.is_finite() || number.abs() > f64::from(f32::MAX) {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is not a number this product can hold",
+            path.display()
+        )));
+    }
+    Ok(Some(number as f32))
 }
 
 /// A member that is a whole number of bytes, when it is there.
@@ -465,11 +691,7 @@ fn temporary_path(path: &Path) -> PathBuf {
 ///
 /// The directory is created when it does not exist. The file is named after
 /// the trace, so one trace is one file.
-pub fn write_trace_jsonl(
-    dir: &Path,
-    id: u64,
-    events: &[Event],
-) -> Result<PathBuf, PersistError> {
+pub fn write_trace_jsonl(dir: &Path, id: u64, events: &[Event]) -> Result<PathBuf, PersistError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| PersistError::new(format!("{}: {e}", dir.display())))?;
     let path = dir.join(format!("trace-{id}.jsonl"));
@@ -492,11 +714,11 @@ pub fn read_trace_jsonl(path: &Path) -> Result<Vec<Event>, PersistError> {
         if line.is_empty() {
             continue;
         }
-        let value = json::parse(line).map_err(|e| {
-            PersistError::new(format!("{}:{}: {e}", path.display(), index + 1))
+        let value = json::parse(line)
+            .map_err(|e| PersistError::new(format!("{}:{}: {e}", path.display(), index + 1)))?;
+        let event = event_from_json(&value).map_err(|e| {
+            PersistError::new(format!("{}:{}: {}", path.display(), index + 1, e.message))
         })?;
-        let event = event_from_json(&value)
-            .map_err(|e| PersistError::new(format!("{}:{}: {}", path.display(), index + 1, e.message)))?;
         events.push(event);
     }
     Ok(events)
@@ -683,7 +905,10 @@ fn candidates_from_json(value: &JsonValue) -> Result<Vec<TuneCandidate>, Persist
 }
 
 /// A member of an object, when it is there and is not null.
-fn optional_member<'a>(value: &'a JsonValue, key: &str) -> Result<Option<&'a JsonValue>, PersistError> {
+fn optional_member<'a>(
+    value: &'a JsonValue,
+    key: &str,
+) -> Result<Option<&'a JsonValue>, PersistError> {
     match value.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(member) => Ok(Some(member)),
@@ -834,12 +1059,20 @@ mod tests {
         let text = "2026-12-06T22:35:07Z";
         let at = parse_rfc3339(text).unwrap();
         let back = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        assert_eq!(days_from_civil(2026, 12, 6) * 86_400 + 22 * 3600 + 35 * 60 + 7, back as i64);
+        assert_eq!(
+            days_from_civil(2026, 12, 6) * 86_400 + 22 * 3600 + 35 * 60 + 7,
+            back as i64
+        );
     }
 
     #[test]
     fn a_malformed_timestamp_is_refused() {
-        for bad in ["not a time", "2026-12-06", "2026-13-06T00:00:00Z", "2026-12-06T99:00:00Z"] {
+        for bad in [
+            "not a time",
+            "2026-12-06",
+            "2026-13-06T00:00:00Z",
+            "2026-12-06T99:00:00Z",
+        ] {
             assert!(parse_rfc3339(bad).is_err(), "must refuse {bad:?}");
         }
     }

@@ -1,4 +1,5 @@
-use barracuda::runtime::{BackendPolicy, CallParams, Runtime};
+use barracuda::runtime::{BackendPolicy, CallParams, LoadOptions, Runtime};
+use barracuda::tuning::BackendChoice;
 use trace::EventKind;
 
 /// Waits until the trace holds an event that satisfies `done`, or gives up.
@@ -35,7 +36,8 @@ fn a_load_and_a_call_produce_one_trace_with_the_documented_events() {
     let handle = rt.load(&model.to_string_lossy());
 
     let events = wait_for(&rt, handle.id(), |e| {
-        e.iter().any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
             || e.iter()
                 .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. }))
     });
@@ -76,15 +78,20 @@ fn a_load_and_a_call_produce_one_trace_with_the_documented_events() {
         .iter()
         .any(|x| matches!(x.kind, EventKind::EngineReady { .. })));
 
-    rt.call(handle.id(), "hello", CallParams::default()).unwrap();
+    rt.call(handle.id(), "hello", CallParams::default())
+        .unwrap();
     let events = wait_for(&rt, handle.id(), |e| {
-        e.iter().any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
-            || e.iter().any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
     });
     assert!(events
         .iter()
         .any(|x| matches!(x.kind, EventKind::CallStarted { .. })));
-    assert!(events.iter().any(|x| matches!(x.kind, EventKind::Token { .. })));
+    assert!(events
+        .iter()
+        .any(|x| matches!(x.kind, EventKind::Token { .. })));
     assert!(
         !events
             .iter()
@@ -98,7 +105,9 @@ fn a_load_and_a_call_produce_one_trace_with_the_documented_events() {
 #[test]
 fn a_call_for_a_trace_that_does_not_exist_is_refused() {
     let rt = Runtime::new();
-    let err = rt.call(trace::TraceId(9999), "hello", CallParams::default()).unwrap_err();
+    let err = rt
+        .call(trace::TraceId(9999), "hello", CallParams::default())
+        .unwrap_err();
     assert!(matches!(err, barracuda::runtime::RuntimeError::NoSuchTrace));
     rt.shutdown();
 }
@@ -111,11 +120,15 @@ fn a_second_call_while_the_first_one_runs_is_refused_as_busy() {
     let rt = Runtime::with_policy(BackendPolicy::CpuReference);
     let handle = rt.load(&model.to_string_lossy());
     wait_for(&rt, handle.id(), |e| {
-        e.iter().any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
     });
 
-    rt.call(handle.id(), "hello", CallParams::default()).unwrap();
-    let err = rt.call(handle.id(), "hello", CallParams::default()).unwrap_err();
+    rt.call(handle.id(), "hello", CallParams::default())
+        .unwrap();
+    let err = rt
+        .call(handle.id(), "hello", CallParams::default())
+        .unwrap_err();
     assert!(matches!(err, barracuda::runtime::RuntimeError::Busy));
 
     rt.shutdown();
@@ -131,7 +144,8 @@ fn a_budget_that_fits_the_context_is_cut_down_instead_of_refused() {
     let rt = Runtime::with_policy(BackendPolicy::CpuReference);
     let handle = rt.load(&model.to_string_lossy());
     wait_for(&rt, handle.id(), |e| {
-        e.iter().any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
     });
 
     // The call runs at a context of its own, so the test does not depend on the
@@ -143,7 +157,7 @@ fn a_budget_that_fits_the_context_is_cut_down_instead_of_refused() {
     // prompt is tokenized, so a caller that names it is refused.
     let named = CallParams {
         ctx: Some(ctx),
-        max_tokens: ctx,
+        max_tokens: Some(ctx),
         ..CallParams::default()
     };
     let events = call_and_wait(&rt, handle.id(), "hi", named, 0);
@@ -163,7 +177,7 @@ fn a_budget_that_fits_the_context_is_cut_down_instead_of_refused() {
     // left: the call runs and the trace says the reply was cut off.
     let fitted = CallParams {
         ctx: Some(ctx),
-        max_tokens: ctx,
+        max_tokens: Some(ctx),
         fit_to_context: true,
         ..CallParams::default()
     };
@@ -236,7 +250,10 @@ fn a_model_that_is_not_there_is_refused_with_a_reason() {
             _ => None,
         })
         .expect("the trace carries the reason");
-    assert!(reason.contains("missing.gguf"), "the reason names the file: {reason}");
+    assert!(
+        reason.contains("missing.gguf"),
+        "the reason names the file: {reason}"
+    );
 
     rt.shutdown();
 }
@@ -268,7 +285,10 @@ fn a_model_this_build_cannot_run_is_refused_before_anything_is_planned() {
         })
         .expect("the trace says what the detector found");
     assert_eq!(architecture.as_deref(), Some("llama"));
-    assert!(model_kind.contains("dense"), "the kind is named: {model_kind}");
+    assert!(
+        model_kind.contains("dense"),
+        "the kind is named: {model_kind}"
+    );
     assert!(!can_run, "this build does not run a llama model");
 
     // The refusal says what the model is and what this build runs.
@@ -279,7 +299,10 @@ fn a_model_this_build_cannot_run_is_refused_before_anything_is_planned() {
             _ => None,
         })
         .expect("the trace carries the reason");
-    assert!(reason.contains("llama"), "the reason names the architecture: {reason}");
+    assert!(
+        reason.contains("llama"),
+        "the reason names the architecture: {reason}"
+    );
     assert!(
         reason.contains("it runs"),
         "the reason names what this build runs: {reason}"
@@ -446,7 +469,8 @@ fn the_measured_path_uses_the_card_when_the_machine_has_one() {
     let rt = Runtime::new();
     let handle = rt.load(&model.to_string_lossy());
     let events = wait_for(&rt, handle.id(), |e| {
-        e.iter().any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
             || e.iter()
                 .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. }))
     });
@@ -464,6 +488,305 @@ fn the_measured_path_uses_the_card_when_the_machine_has_one() {
         })
         .expect("the trace names the backend");
     assert_eq!(backend, "cuda");
+
+    rt.shutdown();
+}
+
+// ---------------------------------------------------------------------
+// What was asked for before the model was loaded.
+// ---------------------------------------------------------------------
+
+/// The events of a load that ended, one way or the other.
+fn load_events(rt: &Runtime, id: trace::TraceId) -> Vec<trace::Event> {
+    wait_for(rt, id, |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. }))
+    })
+}
+
+/// The text of a note of a trace.
+fn note(events: &[trace::Event], needle: &str) -> Option<String> {
+    events.iter().find_map(|x| match &x.kind {
+        EventKind::Note { text } if text.contains(needle) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_context_set_before_the_load_is_the_context_of_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            context: Some(64),
+            ..LoadOptions::default()
+        },
+    );
+    let events = load_events(&rt, handle.id());
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "the tiny fixture must load: {events:?}"
+    );
+
+    let ctx = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::EngineReady { ctx, .. } => Some(*ctx),
+            _ => None,
+        })
+        .expect("the engine is ready");
+    assert_eq!(
+        ctx, 64,
+        "the session runs at the context that was asked for"
+    );
+    assert_eq!(
+        rt.report(handle.id())
+            .expect("the session is known")
+            .context,
+        Some(64)
+    );
+    assert!(
+        note(&events, "64 tokens").is_some(),
+        "the trace says the context was asked for: {events:?}"
+    );
+    // The tuner measured the backends at that context and at no other.
+    let chosen = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::TuneSelected { candidates, .. } => Some(candidates.clone()),
+            _ => None,
+        })
+        .expect("the trace carries the candidates");
+    assert!(
+        chosen.iter().all(|candidate| candidate.name.contains("64")),
+        "every candidate is at the context that was asked for: {chosen:?}"
+    );
+
+    rt.shutdown();
+}
+
+#[test]
+fn a_context_above_the_ceiling_is_refused_before_the_model_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            context: Some(20_000),
+            ..LoadOptions::default()
+        },
+    );
+    let events = load_events(&rt, handle.id());
+
+    let reason = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a context above the ceiling is refused");
+    assert!(reason.contains("20000"), "{reason}");
+    assert!(
+        reason.contains("12288"),
+        "the refusal names the ceiling: {reason}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::OpenStarted { .. })),
+        "nothing was opened for a load that cannot run: {events:?}"
+    );
+    assert!(
+        rt.report(handle.id())
+            .expect("the session is known")
+            .failure
+            .is_some(),
+        "the report carries the reason"
+    );
+
+    rt.shutdown();
+}
+
+#[test]
+fn a_context_of_zero_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            context: Some(0),
+            ..LoadOptions::default()
+        },
+    );
+    let events = load_events(&rt, handle.id());
+    let reason = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a context of zero is refused");
+    assert!(reason.contains("at least 1"), "{reason}");
+
+    rt.shutdown();
+}
+
+#[test]
+fn the_tokens_set_before_the_load_are_the_budget_of_a_call_that_names_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            max_tokens: Some(3),
+            ..LoadOptions::default()
+        },
+    );
+    load_events(&rt, handle.id());
+    assert_eq!(
+        rt.report(handle.id())
+            .expect("the session is known")
+            .max_tokens,
+        Some(3),
+        "the report carries what the session was asked for"
+    );
+
+    rt.call(handle.id(), "hello", CallParams::default())
+        .unwrap();
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
+    });
+    let params = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::CallStarted { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .expect("the call started");
+    assert!(
+        params.contains("3 tokens"),
+        "the trace says the budget the call really had: {params}"
+    );
+    let tokens = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::CallFinished { tokens, .. } => Some(*tokens),
+            _ => None,
+        })
+        .expect("the call finished");
+    assert!(tokens <= 3, "the call produced {tokens} tokens");
+
+    rt.shutdown();
+}
+
+#[test]
+fn a_call_that_names_its_budget_keeps_it_against_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            max_tokens: Some(512),
+            ..LoadOptions::default()
+        },
+    );
+    load_events(&rt, handle.id());
+
+    let params = CallParams {
+        max_tokens: Some(1),
+        ..CallParams::default()
+    };
+    rt.call(handle.id(), "hello", params).unwrap();
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
+    });
+    let started = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::CallStarted { params, .. } => Some(params.clone()),
+            _ => None,
+        })
+        .expect("the call started");
+    assert!(
+        started.contains("1 tokens"),
+        "the budget the call named is the budget it had: {started}"
+    );
+
+    rt.shutdown();
+}
+
+#[test]
+fn a_device_the_run_does_not_offer_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    // The CPU reference policy offers no GPU, whatever the machine has.
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            device: Some(BackendChoice::Cuda),
+            ..LoadOptions::default()
+        },
+    );
+    let events = load_events(&rt, handle.id());
+    let reason = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a device the run does not offer is refused");
+    assert!(reason.contains("CPU reference"), "{reason}");
+    assert!(reason.contains("GPU"), "{reason}");
+
+    rt.shutdown();
+}
+
+#[test]
+fn a_load_that_was_asked_for_nothing_is_the_load_the_product_always_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load_with_options(&model.to_string_lossy(), LoadOptions::default());
+    let events = load_events(&rt, handle.id());
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "the tiny fixture must load: {events:?}"
+    );
+    let report = rt.report(handle.id()).expect("the session is known");
+    assert_eq!(report.max_tokens, None, "nothing was asked for");
+    assert!(report.ready);
+    // The tuner chose the context: it is one of the lengths of its ladder.
+    let ctx = report.context.expect("the session has a context");
+    assert!(
+        [512, 1024, 2048, 4096, 8192, 12_288].contains(&ctx),
+        "the tuner chose {ctx}"
+    );
 
     rt.shutdown();
 }

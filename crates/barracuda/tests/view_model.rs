@@ -771,6 +771,7 @@ fn session_with_one_call() -> SessionReport {
         quantisation: Some("iq4_xs".into()),
         backend: Some("cuda".into()),
         context: Some(2048),
+        max_tokens: None,
         device_bytes: Some(597_422_592),
         ready: true,
         failure: None,

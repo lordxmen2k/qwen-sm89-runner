@@ -33,20 +33,102 @@ use crate::tuning::{self, BackendChoice};
 /// taken on the same work.
 const CALIBRATION_PROMPT: &str = "Hello, world.";
 
+/// How many tokens a call may produce when neither the call nor its session
+/// names a budget.
+pub const DEFAULT_MAX_TOKENS: usize = 64;
+
+/// The temperature a call runs at when neither the call nor its session names
+/// one. Zero is greedy.
+pub const DEFAULT_TEMPERATURE: f32 = 0.0;
+
+/// The top-k of the sampler when neither the call nor its session names one.
+/// Zero leaves the whole distribution.
+pub const DEFAULT_TOP_K: u32 = 0;
+
+/// The top-p of the sampler when neither the call nor its session names one.
+pub const DEFAULT_TOP_P: f32 = 1.0;
+
+/// What a caller asks for of a load, before the model is loaded.
+///
+/// Every value is optional: a load that was asked for nothing is the load the
+/// product always made, with the context and the device chosen by the tuner
+/// and the defaults of the runtime for the calls.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LoadOptions {
+    /// The context window the session runs at. The tuner chooses when this is
+    /// `None`.
+    pub context: Option<usize>,
+    /// The tokens a call may produce when the call names none.
+    pub max_tokens: Option<usize>,
+    /// The temperature a call runs at when the call names none.
+    pub temperature: Option<f32>,
+    /// The top-p a call samples with when the call names none.
+    pub top_p: Option<f32>,
+    /// The device the session runs on. The fastest backend that fits is
+    /// chosen when this is `None`.
+    pub device: Option<BackendChoice>,
+}
+
+impl LoadOptions {
+    /// Why these options cannot be honoured, when they cannot.
+    ///
+    /// The refusal is made before the model is resolved, opened or moved onto
+    /// a device, so a load that cannot run costs nothing and says why.
+    pub fn refusal(&self) -> Result<(), String> {
+        if let Some(context) = self.context {
+            if context == 0 {
+                return Err("the context window must be at least 1 token".to_string());
+            }
+            if context > tuning::ATTENTION_POSITION_CAP {
+                return Err(format!(
+                    "the context window of {context} tokens is above the {} tokens this build \
+                     supports",
+                    tuning::ATTENTION_POSITION_CAP
+                ));
+            }
+        }
+        if self.max_tokens == Some(0) {
+            return Err("the number of tokens a call may produce must be at least 1".to_string());
+        }
+        if let Some(temperature) = self.temperature {
+            if !temperature.is_finite() || temperature < 0.0 {
+                return Err(format!(
+                    "the temperature {temperature} cannot be sampled: it must be a number that \
+                     is not negative"
+                ));
+            }
+        }
+        if let Some(top_p) = self.top_p {
+            if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+                return Err(format!(
+                    "the top-p {top_p} is not a share of the distribution: it must be above 0 \
+                     and at most 1"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The parameters of one call.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Every value a call may name is optional: a value the call does not name is
+/// the value its session was asked for, and a value the session was not asked
+/// for is the default of the runtime. [`ResolvedParams::of`] says what a call
+/// really runs with.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CallParams {
-    /// The context of the call. The context of the configuration is used when
-    /// this is `None`.
+    /// The context of the call. The context of the session is used when this
+    /// is `None`.
     pub ctx: Option<usize>,
     /// The temperature. Zero means greedy.
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     /// The top-k of the sampler. Zero leaves the whole distribution.
-    pub top_k: u32,
+    pub top_k: Option<u32>,
     /// The top-p of the sampler.
-    pub top_p: f32,
+    pub top_p: Option<f32>,
     /// How many tokens the call may produce.
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     /// Whether the number of tokens may be cut down to what the context
     /// allows.
     ///
@@ -59,17 +141,42 @@ pub struct CallParams {
     pub seed: Option<u64>,
 }
 
-impl Default for CallParams {
-    /// Greedy, 64 tokens, and the context of the configuration.
-    fn default() -> Self {
-        CallParams {
-            ctx: None,
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            max_tokens: 64,
-            fit_to_context: false,
-            seed: None,
+/// What a call really runs with, once its session and the runtime have had
+/// their say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedParams {
+    /// The context the call runs at.
+    pub ctx: usize,
+    /// The temperature the call samples at. Zero is greedy.
+    pub temperature: f32,
+    /// The top-k of the sampler.
+    pub top_k: u32,
+    /// The top-p of the sampler.
+    pub top_p: f32,
+    /// How many tokens the call may produce.
+    pub max_tokens: usize,
+}
+
+impl ResolvedParams {
+    /// The parameters of a call in a session that was loaded with `options`
+    /// and built at `session_ctx`.
+    ///
+    /// A value the call names wins; a value it does not name is the one its
+    /// session was asked for; a value nobody named is the default of the
+    /// runtime.
+    pub fn of(params: &CallParams, session_ctx: usize, options: &LoadOptions) -> ResolvedParams {
+        ResolvedParams {
+            ctx: params.ctx.unwrap_or(session_ctx),
+            temperature: params
+                .temperature
+                .or(options.temperature)
+                .unwrap_or(DEFAULT_TEMPERATURE),
+            top_k: params.top_k.unwrap_or(DEFAULT_TOP_K),
+            top_p: params.top_p.or(options.top_p).unwrap_or(DEFAULT_TOP_P),
+            max_tokens: params
+                .max_tokens
+                .or(options.max_tokens)
+                .unwrap_or(DEFAULT_MAX_TOKENS),
         }
     }
 }
@@ -169,6 +276,9 @@ pub struct SessionReport {
     pub backend: Option<String>,
     /// The context the engine runs at.
     pub context: Option<usize>,
+    /// The tokens a call of this session may produce when the call names no
+    /// budget, when the session was asked for one.
+    pub max_tokens: Option<usize>,
     /// The bytes the engine holds on the device.
     pub device_bytes: Option<u64>,
     /// Whether the model is loaded and the engine is ready.
@@ -207,6 +317,7 @@ impl SessionReport {
             quantisation: None,
             backend: None,
             context: None,
+            max_tokens: None,
             device_bytes: None,
             ready: false,
             failure: None,
@@ -328,6 +439,18 @@ impl Runtime {
     ///
     /// The worker does the whole load; the caller does not wait for it.
     pub fn load(&self, spec: &str) -> TraceHandle {
+        self.load_with_options(spec, LoadOptions::default())
+    }
+
+    /// Starts a session for a model reference with what was asked for before
+    /// the load, and returns its trace.
+    ///
+    /// The options are the values the user set before the model was run: the
+    /// context window and the device shape the load itself, and the token
+    /// budget and the sampling become the defaults of the calls of the
+    /// session. The worker does the whole load; the caller does not wait for
+    /// it.
+    pub fn load_with_options(&self, spec: &str, options: LoadOptions) -> TraceHandle {
         let handle = self.registry.start_trace(spec);
         let (sender, receiver) = channel::<Command>();
         let state = Arc::new(AtomicU8::new(IDLE));
@@ -340,6 +463,7 @@ impl Runtime {
             policy: self.policy,
             reserve: self.reserve(),
             spec: spec.to_string(),
+            options,
         };
         match std::thread::Builder::new()
             .name("barracuda-session".to_string())
@@ -522,6 +646,8 @@ struct Worker {
     policy: BackendPolicy,
     reserve: OsReserve,
     spec: String,
+    /// What was asked for before the load.
+    options: LoadOptions,
 }
 
 /// The session a worker keeps alive between the calls.
@@ -529,6 +655,8 @@ struct Loaded {
     tok: Tokenizer,
     engine: AnyEngine,
     ctx: usize,
+    /// What the session was asked for before it was loaded.
+    options: LoadOptions,
 }
 
 /// Why a load failed, and whether the trace already carries the reason.
@@ -597,6 +725,18 @@ impl Worker {
         self.handle.emit(EventKind::ResolveStarted {
             model_ref: spec.clone(),
         });
+
+        // What was asked for before the load is refused before anything is
+        // resolved, opened or moved onto a device: a load that cannot run
+        // costs nothing and says why.
+        if let Err(reason) = self.options.refusal() {
+            self.handle.emit(EventKind::ResolveRefused {
+                reason: reason.clone(),
+            });
+            // The trace already carries the reason, so the worker does not
+            // report it a second time.
+            return Err(LoadFailure::Reported(reason));
+        }
 
         let resolution =
             download::describe(&spec).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
@@ -749,7 +889,39 @@ impl Worker {
         }
 
         // The candidates, the calibration of each of them and the choice.
-        let mut list = tuning::candidates(&hardware, reserve, &|backend, ctx| {
+        //
+        // A device the user asked for is refused before anything is measured:
+        // a run that offers no GPU cannot be made to use one, and a machine
+        // without a card has none to use.
+        if let Some(device) = self.options.device {
+            if !self.policy.allows(device) {
+                return Err(LoadFailure::Unreported(format!(
+                    "this run was started with the CPU reference backend only, so the model \
+                     cannot be run on the {}",
+                    device_name(device)
+                )));
+            }
+            if device == BackendChoice::Cuda && hardware.gpus.is_empty() {
+                return Err(LoadFailure::Unreported(
+                    "this machine has no NVIDIA card, so the model cannot be run on the GPU"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(context) = self.options.context {
+            self.handle.emit(EventKind::Note {
+                text: format!("the context window was set to {context} tokens before the load"),
+            });
+        }
+        if let Some(device) = self.options.device {
+            self.handle.emit(EventKind::Note {
+                text: format!(
+                    "the device was set to the {} before the load",
+                    device_name(device)
+                ),
+            });
+        }
+        let plan_for = |backend: BackendChoice, ctx: usize| {
             plan(
                 &model,
                 &cfg,
@@ -757,8 +929,15 @@ impl Worker {
                 tuning::budget(&hardware, backend, reserve),
             )
             .ok()
-        });
+        };
+        let mut list = match self.options.context {
+            Some(context) => tuning::candidates_at(&hardware, reserve, context, &plan_for),
+            None => tuning::candidates(&hardware, reserve, &plan_for),
+        };
         list.retain(|candidate| self.policy.allows(candidate.backend));
+        if let Some(device) = self.options.device {
+            list.retain(|candidate| candidate.backend == device);
+        }
         self.handle.emit(EventKind::Note {
             text: format!("calibrating {} candidates", list.len()),
         });
@@ -921,6 +1100,7 @@ impl Worker {
         // the event finds a ready session.
         self.record(|report| {
             report.context = Some(configuration.ctx);
+            report.max_tokens = self.options.max_tokens;
             report.device_bytes = Some(device_bytes as u64);
             report.ready = true;
             report.ready_at = Some(SystemTime::now());
@@ -930,6 +1110,7 @@ impl Worker {
             tok,
             engine,
             ctx: configuration.ctx,
+            options: self.options,
         })
     }
 
@@ -951,10 +1132,11 @@ impl Worker {
         params: &CallParams,
         sink: Option<&Sender<CallEvent>>,
     ) {
+        let resolved = ResolvedParams::of(params, loaded.ctx, &loaded.options);
         self.handle.emit(EventKind::CallStarted {
             call_id,
             prompt: prompt.to_string(),
-            params: describe(params),
+            params: describe(params, &resolved),
         });
         match self.run_call(loaded, call_id, prompt, params, sink) {
             Ok(result) => {
@@ -1015,7 +1197,8 @@ impl Worker {
         params: &CallParams,
         sink: Option<&Sender<CallEvent>>,
     ) -> Result<CallResult, CallFailure> {
-        let ctx = params.ctx.unwrap_or(loaded.ctx);
+        let resolved = ResolvedParams::of(params, loaded.ctx, &loaded.options);
+        let ctx = resolved.ctx;
         if ctx == 0 {
             return Err(CallFailure::Refused(
                 "the context length must be at least 1".to_string(),
@@ -1038,15 +1221,15 @@ impl Worker {
             )));
         }
         let remaining = ctx - ids.len();
-        if params.max_tokens > remaining && !params.fit_to_context {
+        if resolved.max_tokens > remaining && !params.fit_to_context {
             // The limit is named, so the caller can see what the session
             // allows.
             return Err(CallFailure::Refused(format!(
                 "max_tokens {} is above the remaining context of {remaining} tokens",
-                params.max_tokens
+                resolved.max_tokens
             )));
         }
-        let budget = params.max_tokens.min(remaining);
+        let budget = resolved.max_tokens.min(remaining);
 
         // The count of the tokens of the prompt is known from here on, so the
         // trace says it now and not only when the call is over: whatever
@@ -1091,14 +1274,14 @@ impl Worker {
         let mut stop = StopReason::Length;
 
         while generated.len() < budget {
-            let next = if params.temperature <= 0.0 {
+            let next = if resolved.temperature <= 0.0 {
                 sample_greedy(&logits)
             } else {
                 sample_top_k_top_p(
                     &logits,
-                    params.top_k as usize,
-                    params.top_p,
-                    params.temperature,
+                    resolved.top_k as usize,
+                    resolved.top_p,
+                    resolved.temperature,
                     &mut rng,
                 )
             };
@@ -1389,22 +1572,23 @@ fn token_text(tok: &Tokenizer, generated: &[u32], printed: &mut usize) -> String
 }
 
 /// The parameters of a call, as the trace shows them.
-fn describe(params: &CallParams) -> String {
-    let sampling = if params.temperature <= 0.0 {
+///
+/// The trace shows what the call really runs with — the context, the budget
+/// and the sampling after the session and the runtime have had their say — so
+/// a reader never has to guess which default a call fell back to.
+fn describe(params: &CallParams, resolved: &ResolvedParams) -> String {
+    let sampling = if resolved.temperature <= 0.0 {
         "greedy".to_string()
     } else {
         format!(
             "temperature {}, top k {}, top p {}",
-            params.temperature, params.top_k, params.top_p
+            resolved.temperature, resolved.top_k, resolved.top_p
         )
     };
     format!(
         "ctx {}, {sampling}, {} tokens{}, seed {}",
-        params
-            .ctx
-            .map(|ctx| ctx.to_string())
-            .unwrap_or_else(|| "from the configuration".to_string()),
-        params.max_tokens,
+        resolved.ctx,
+        resolved.max_tokens,
         if params.fit_to_context {
             " or the context"
         } else {
@@ -1417,6 +1601,14 @@ fn describe(params: &CallParams) -> String {
     )
 }
 
+/// The name of a device in the words of a refusal or a note.
+fn device_name(device: BackendChoice) -> &'static str {
+    match device {
+        BackendChoice::Cuda => "GPU",
+        BackendChoice::CpuRef => "CPU",
+    }
+}
+
 /// A seed for a call that did not ask for one.
 fn draw_seed() -> u64 {
     std::time::SystemTime::now()
@@ -1427,7 +1619,11 @@ fn draw_seed() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe, CallParams, StopReason};
+    use super::{
+        describe, CallParams, LoadOptions, ResolvedParams, StopReason, DEFAULT_MAX_TOKENS,
+        DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P,
+    };
+    use crate::tuning::ATTENTION_POSITION_CAP;
 
     #[test]
     fn a_reason_the_api_names_is_read_back() {
@@ -1447,21 +1643,165 @@ mod tests {
     #[test]
     fn a_call_whose_budget_may_be_cut_says_so_in_the_trace() {
         let params = CallParams {
-            max_tokens: 512,
+            max_tokens: Some(512),
             fit_to_context: true,
             ..CallParams::default()
         };
+        let resolved = ResolvedParams::of(&params, 2048, &LoadOptions::default());
         assert_eq!(
-            describe(&params),
-            "ctx from the configuration, greedy, 512 tokens or the context, seed drawn"
+            describe(&params, &resolved),
+            "ctx 2048, greedy, 512 tokens or the context, seed drawn"
         );
     }
 
     #[test]
-    fn a_call_that_names_its_budget_says_nothing_else() {
+    fn a_call_that_names_no_budget_takes_the_budget_of_its_session() {
+        let params = CallParams::default();
+        let options = LoadOptions {
+            max_tokens: Some(3),
+            ..LoadOptions::default()
+        };
+        let resolved = ResolvedParams::of(&params, 4096, &options);
+        assert_eq!(resolved.max_tokens, 3);
         assert_eq!(
-            describe(&CallParams::default()),
-            "ctx from the configuration, greedy, 64 tokens, seed drawn"
+            describe(&params, &resolved),
+            "ctx 4096, greedy, 3 tokens, seed drawn"
         );
+    }
+
+    #[test]
+    fn a_session_that_was_asked_for_nothing_takes_the_defaults_of_the_runtime() {
+        let resolved = ResolvedParams::of(&CallParams::default(), 512, &LoadOptions::default());
+        assert_eq!(resolved.temperature, DEFAULT_TEMPERATURE);
+        assert_eq!(resolved.top_k, DEFAULT_TOP_K);
+        assert_eq!(resolved.top_p, DEFAULT_TOP_P);
+        assert_eq!(resolved.max_tokens, DEFAULT_MAX_TOKENS);
+        // The defaults of the runtime are the ones the product documented
+        // before a load could be asked for anything.
+        assert_eq!(DEFAULT_TEMPERATURE, 0.0);
+        assert_eq!(DEFAULT_TOP_K, 0);
+        assert_eq!(DEFAULT_TOP_P, 1.0);
+        assert_eq!(DEFAULT_MAX_TOKENS, 64);
+    }
+
+    #[test]
+    fn a_call_that_names_a_value_keeps_it_against_its_session() {
+        let params = CallParams {
+            ctx: Some(64),
+            temperature: Some(0.7),
+            top_k: Some(20),
+            top_p: Some(0.9),
+            max_tokens: Some(1),
+            ..CallParams::default()
+        };
+        let options = LoadOptions {
+            context: Some(4096),
+            max_tokens: Some(512),
+            temperature: Some(0.1),
+            top_p: Some(0.5),
+            device: None,
+        };
+        let resolved = ResolvedParams::of(&params, 2048, &options);
+        assert_eq!(resolved.ctx, 64);
+        assert_eq!(resolved.temperature, 0.7);
+        assert_eq!(resolved.top_k, 20);
+        assert_eq!(resolved.top_p, 0.9);
+        assert_eq!(resolved.max_tokens, 1);
+    }
+
+    #[test]
+    fn a_call_that_names_no_context_runs_at_the_context_of_its_session() {
+        let resolved = ResolvedParams::of(
+            &CallParams::default(),
+            12288,
+            &LoadOptions {
+                context: Some(4096),
+                ..LoadOptions::default()
+            },
+        );
+        assert_eq!(
+            resolved.ctx, 12288,
+            "the session runs at the context it was built with"
+        );
+    }
+
+    #[test]
+    fn a_context_of_zero_is_refused() {
+        let reason = LoadOptions {
+            context: Some(0),
+            ..LoadOptions::default()
+        }
+        .refusal()
+        .unwrap_err();
+        assert!(reason.contains("at least 1"), "{reason}");
+    }
+
+    #[test]
+    fn a_context_above_the_ceiling_is_refused_with_the_ceiling() {
+        let context = ATTENTION_POSITION_CAP + 1;
+        let reason = LoadOptions {
+            context: Some(context),
+            ..LoadOptions::default()
+        }
+        .refusal()
+        .unwrap_err();
+        assert!(reason.contains(&context.to_string()), "{reason}");
+        assert!(
+            reason.contains(&ATTENTION_POSITION_CAP.to_string()),
+            "the refusal names the ceiling: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_budget_of_zero_is_refused() {
+        let reason = LoadOptions {
+            max_tokens: Some(0),
+            ..LoadOptions::default()
+        }
+        .refusal()
+        .unwrap_err();
+        assert!(reason.contains("at least 1"), "{reason}");
+    }
+
+    #[test]
+    fn a_temperature_that_cannot_be_sampled_is_refused() {
+        for temperature in [-0.1, f32::NAN, f32::INFINITY] {
+            let reason = LoadOptions {
+                temperature: Some(temperature),
+                ..LoadOptions::default()
+            }
+            .refusal()
+            .unwrap_err();
+            assert!(reason.contains("temperature"), "{temperature}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_top_p_outside_the_distribution_is_refused() {
+        for top_p in [0.0, -0.5, 1.5, f32::NAN] {
+            let reason = LoadOptions {
+                top_p: Some(top_p),
+                ..LoadOptions::default()
+            }
+            .refusal()
+            .unwrap_err();
+            assert!(reason.contains("top-p"), "{top_p}: {reason}");
+        }
+    }
+
+    #[test]
+    fn the_options_a_run_starts_with_are_accepted() {
+        LoadOptions::default()
+            .refusal()
+            .expect("a load that was asked for nothing is a load");
+        LoadOptions {
+            context: Some(ATTENTION_POSITION_CAP),
+            max_tokens: Some(1),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            device: None,
+        }
+        .refusal()
+        .expect("the values at the edges of what is allowed are allowed");
     }
 }

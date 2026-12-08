@@ -134,6 +134,31 @@ pub fn candidates(
     reserve: OsReserve,
     plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
 ) -> Vec<Candidate> {
+    candidates_over(hw, reserve, &CONTEXT_LADDER, plan_for)
+}
+
+/// The ordered candidate list at one context length the caller asked for.
+///
+/// The context the user set before the load is the context the tuner measures:
+/// the candidates are the backends at that context and at no other, so a
+/// measurement is never taken for a configuration the session will not run.
+/// A context above [`ATTENTION_POSITION_CAP`] produces nothing.
+pub fn candidates_at(
+    hw: &Hardware,
+    reserve: OsReserve,
+    context: usize,
+    plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
+) -> Vec<Candidate> {
+    candidates_over(hw, reserve, &[context], plan_for)
+}
+
+/// The candidate list over a ladder of context lengths.
+fn candidates_over(
+    hw: &Hardware,
+    reserve: OsReserve,
+    ladder: &[usize],
+    plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
+) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     let backends: &[BackendChoice] = if hw.gpus.is_empty() {
         &[BackendChoice::CpuRef]
@@ -143,11 +168,11 @@ pub fn candidates(
 
     for backend in backends {
         let budget_bytes = budget(hw, *backend, reserve) as u64;
-        for ctx in CONTEXT_LADDER {
-            if ctx > ATTENTION_POSITION_CAP {
+        for ctx in ladder {
+            if *ctx > ATTENTION_POSITION_CAP {
                 continue;
             }
-            let ctx = ctx.min(ATTENTION_POSITION_CAP);
+            let ctx = (*ctx).min(ATTENTION_POSITION_CAP);
             let plan = plan_for(*backend, ctx);
             let fits = plan.as_ref().map(|plan| plan.fits).unwrap_or(false);
             let fixed_bytes = plan
