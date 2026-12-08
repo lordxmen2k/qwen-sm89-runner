@@ -1,0 +1,371 @@
+//! The operations a qwen4exp block needs that no other architecture asked
+//! for.
+//!
+//! Every assertion is against a value computed by hand from the definition of
+//! the operation, so a test that passes says the operation does what its
+//! documentation says and not that it agrees with itself.
+
+use kernels::{Backend, CpuBuf, CpuRefBackend, RopeParams};
+
+fn f32_buf(b: &CpuRefBackend, v: &[f32]) -> CpuBuf {
+    let mut buf = b.alloc(v.len() * 4).unwrap();
+    b.upload(
+        &mut buf,
+        &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    buf
+}
+
+fn read_f32(b: &CpuRefBackend, buf: &CpuBuf) -> Vec<f32> {
+    let mut out = vec![0u8; buf.len()];
+    b.download(buf, &mut out).unwrap();
+    out.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn close(got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "length: {got:?} vs {want:?}");
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!(
+            (g - w).abs() < 1e-5,
+            "element {i}: got {g}, want {w} (all: {got:?})"
+        );
+    }
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// A hyper-connection normalises every stream on its own and scales it with
+/// its own weights, so a stream that is large and a stream that is small come
+/// out of it with the same root mean square.
+#[test]
+fn a_grouped_rmsnorm_normalises_every_group_on_its_own() {
+    let b = CpuRefBackend::new();
+    // Two groups of three: the first is ten times the second.
+    let x = f32_buf(&b, &[10.0, 20.0, 30.0, 1.0, 2.0, 3.0]);
+    let w = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let mut out = b.alloc(6 * 4).unwrap();
+    b.rmsnorm_grouped(&x, &w, 2, 3, 0.0, &mut out).unwrap();
+
+    let rms0 = (100.0f32 + 400.0 + 900.0) / 3.0;
+    let rms1 = (1.0f32 + 4.0 + 9.0) / 3.0;
+    close(
+        &read_f32(&b, &out),
+        &[
+            10.0 / rms0.sqrt() * 1.0,
+            20.0 / rms0.sqrt() * 2.0,
+            30.0 / rms0.sqrt() * 3.0,
+            1.0 / rms1.sqrt() * 4.0,
+            2.0 / rms1.sqrt() * 5.0,
+            3.0 / rms1.sqrt() * 6.0,
+        ],
+    );
+}
+
+/// A group shorter than the buffer is refused rather than read out of bounds.
+#[test]
+fn a_grouped_rmsnorm_refuses_a_buffer_it_does_not_fill() {
+    let b = CpuRefBackend::new();
+    let x = f32_buf(&b, &[1.0, 2.0, 3.0]);
+    let w = f32_buf(&b, &[1.0, 1.0, 1.0]);
+    let mut out = b.alloc(3 * 4).unwrap();
+    assert!(
+        b.rmsnorm_grouped(&x, &w, 2, 3, 0.0, &mut out).is_err(),
+        "six elements are asked of a buffer of three"
+    );
+}
+
+/// The gate of a hyper-connection mixer and of a gated delta net is the
+/// sigmoid of a projection, not the silu of one.
+#[test]
+fn a_sigmoid_gate_multiplies_by_the_sigmoid_of_its_input() {
+    let b = CpuRefBackend::new();
+    let x = f32_buf(&b, &[1.0, -2.0, 0.5]);
+    let gate = f32_buf(&b, &[0.0, 1.0, -1.0]);
+    let mut out = b.alloc(3 * 4).unwrap();
+    b.sigmoid_mul(&x, &gate, 3, &mut out).unwrap();
+    close(
+        &read_f32(&b, &out),
+        &[1.0 * sigmoid(0.0), -2.0 * sigmoid(1.0), 0.5 * sigmoid(-1.0)],
+    );
+}
+
+/// The low-rank projection of a hyper-connection mixer and the output of the
+/// depthwise convolution of a gated delta net both go through a plain silu.
+#[test]
+fn silu_is_x_times_its_own_sigmoid() {
+    let b = CpuRefBackend::new();
+    let x = f32_buf(&b, &[0.0, 1.0, -1.0, 2.0]);
+    let mut out = b.alloc(4 * 4).unwrap();
+    b.silu(&x, 4, &mut out).unwrap();
+    close(
+        &read_f32(&b, &out),
+        &[
+            0.0 * sigmoid(0.0),
+            1.0 * sigmoid(1.0),
+            -sigmoid(-1.0),
+            2.0 * sigmoid(2.0),
+        ],
+    );
+}
+
+/// The mixed stream of a hyper-connection is the mean of the gated streams,
+/// so a model whose streams all hold the same value keeps that value.
+#[test]
+fn the_mixed_stream_is_the_mean_of_the_streams() {
+    let b = CpuRefBackend::new();
+    // Three streams of two.
+    let x = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    b.stream_mean(&x, 3, 2, &mut out).unwrap();
+    close(&read_f32(&b, &out), &[3.0, 4.0]);
+
+    let same = f32_buf(&b, &[7.0, -1.0, 7.0, -1.0]);
+    b.stream_mean(&same, 2, 2, &mut out).unwrap();
+    close(&read_f32(&b, &out), &[7.0, -1.0]);
+}
+
+/// The combine of a hyper-connection adds the block output to every stream,
+/// each scaled by its own weight, and leaves the residual alone when the
+/// weight is zero.
+#[test]
+fn the_combine_adds_the_block_output_to_every_stream() {
+    let b = CpuRefBackend::new();
+    let mut residual = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0]);
+    let block = f32_buf(&b, &[10.0, 20.0]);
+    let w = f32_buf(&b, &[0.5, 0.0]);
+    b.stream_axpy(&mut residual, &block, &w, 2, 2).unwrap();
+    close(&read_f32(&b, &residual), &[1.0 + 5.0, 2.0 + 10.0, 3.0, 4.0]);
+}
+
+/// Splitting the merged projection of a gated delta net is a copy of a range
+/// of the buffer, and a range that runs past the end is refused.
+#[test]
+fn a_range_copy_moves_exactly_the_elements_it_names() {
+    let b = CpuRefBackend::new();
+    let src = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0, 5.0]);
+    let mut dst = f32_buf(&b, &[0.0; 5]);
+    b.copy_range(&src, 1, &mut dst, 3, 2).unwrap();
+    close(&read_f32(&b, &dst), &[0.0, 0.0, 0.0, 2.0, 3.0]);
+
+    assert!(
+        b.copy_range(&src, 4, &mut dst, 0, 2).is_err(),
+        "a range past the end of the source is refused"
+    );
+    assert!(
+        b.copy_range(&src, 0, &mut dst, 4, 2).is_err(),
+        "a range past the end of the destination is refused"
+    );
+}
+
+/// The depthwise convolution of a gated delta net reads the kernel taps in
+/// the order the reference reads them: `w[0]` belongs to the oldest sample
+/// and `w[taps - 1]` to the current one, so a kernel that is all ones sums
+/// the window and a kernel that is zero except for the last tap passes the
+/// current sample through.
+#[test]
+fn the_depthwise_convolution_pairs_the_oldest_sample_with_the_first_tap() {
+    let b = CpuRefBackend::new();
+    // Two channels, three taps: the state holds the two previous samples of
+    // each channel, oldest first.
+    let mut state = f32_buf(&b, &[1.0, 10.0, 2.0, 20.0]);
+    let x = f32_buf(&b, &[3.0, 30.0]);
+    // kernel[tap][channel]
+    let kernel = f32_buf(&b, &[1.0, 1.0, 10.0, 10.0, 100.0, 100.0]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    b.conv1d_depthwise(&mut state, &x, &kernel, 2, 3, &mut out)
+        .unwrap();
+    // channel 0: 1*1 + 2*10 + 3*100 = 321; channel 1: 10+200+3000 = 3210
+    close(&read_f32(&b, &out), &[321.0, 3210.0]);
+
+    // The state now holds the two most recent samples, oldest first.
+    close(&read_f32(&b, &state), &[2.0, 20.0, 3.0, 30.0]);
+
+    // A kernel that keeps only the last tap passes the current sample through.
+    let mut state = f32_buf(&b, &[1.0, 10.0, 2.0, 20.0]);
+    let kernel = f32_buf(&b, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+    b.conv1d_depthwise(&mut state, &x, &kernel, 2, 3, &mut out)
+        .unwrap();
+    close(&read_f32(&b, &out), &[3.0, 30.0]);
+}
+
+/// One step of the gated delta rule, written out.
+///
+/// The state of a head is a `head_dim × head_dim` matrix held transposed, so
+/// the value it reads for output element `d` is the dot of its row `d` with
+/// the query.  The decay is applied before the delta, the delta is the
+/// prediction error scaled by `beta`, and the state is corrected along the
+/// key.
+#[test]
+fn one_step_of_the_delta_rule_matches_the_definition() {
+    let b = CpuRefBackend::new();
+    // One key head and one value head of width two, so the state is 2x2.
+    let head_dim = 2usize;
+    let q = f32_buf(&b, &[1.0, 0.0]);
+    let k = f32_buf(&b, &[0.0, 1.0]);
+    let v = f32_buf(&b, &[2.0, 4.0]);
+    let gate = f32_buf(&b, &[0.5]);
+    let beta = f32_buf(&b, &[1.0]);
+    // state[h][d][e], transposed: the row for output element d.
+    let mut state = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0]);
+    let mut out = b.alloc(2 * 4).unwrap();
+
+    b.gdn_delta_rule(
+        &q, &k, &v, &gate, &beta, &mut state, 1, 1, head_dim, &mut out,
+    )
+    .unwrap();
+
+    // S <- gate * S
+    //   = [[0.5, 1.0], [1.5, 2.0]]
+    // prediction for output d: p[d] = sum_e S[d][e] * k[e]
+    //   p[0] = 0.5*0 + 1.0*1 = 1.0 ; p[1] = 1.5*0 + 2.0*1 = 2.0
+    // delta[d] = beta * (v[d] - p[d]) = [1.0, 2.0]
+    // S[d][e] += delta[d] * k[e]
+    //   S[0] = [0.5 + 0, 1.0 + 1.0] = [0.5, 2.0]
+    //   S[1] = [1.5 + 0, 2.0 + 2.0] = [1.5, 4.0]
+    // output[d] = sum_e S[d][e] * q[e]
+    //   o[0] = 0.5*1 + 2.0*0 = 0.5 ; o[1] = 1.5
+    close(&read_f32(&b, &out), &[0.5, 1.5]);
+    close(&read_f32(&b, &state), &[0.5, 2.0, 1.5, 4.0]);
+}
+
+/// A value head reads the key head of its group, so two value heads sharing
+/// one key head see the same key.
+#[test]
+fn the_value_heads_of_a_group_share_their_key_head() {
+    let b = CpuRefBackend::new();
+    let head_dim = 2usize;
+    // One key head, two value heads.
+    let q = f32_buf(&b, &[1.0, 0.0]);
+    let k = f32_buf(&b, &[1.0, 0.0]);
+    let v = f32_buf(&b, &[1.0, 1.0, 5.0, 5.0]);
+    let gate = f32_buf(&b, &[1.0, 1.0]);
+    let beta = f32_buf(&b, &[1.0, 1.0]);
+    let mut state = f32_buf(&b, &[0.0; 8]);
+    let mut out = b.alloc(4 * 4).unwrap();
+
+    b.gdn_delta_rule(
+        &q, &k, &v, &gate, &beta, &mut state, 1, 2, head_dim, &mut out,
+    )
+    .unwrap();
+
+    // Every head starts at zero, so the prediction is zero and the delta is
+    // the value itself; the key is (1, 0), so each state row becomes
+    // (v[d], 0) and the output is v[d] * q[0] = v[d].
+    close(&read_f32(&b, &out), &[1.0, 1.0, 5.0, 5.0]);
+}
+
+/// IMROPE for a text token takes the position of the sequence on the first
+/// three axes and zero on the fourth, so the pairs of the fourth section are
+/// left alone and the others are rotated exactly as NeoX rotates them.
+#[test]
+fn imrope_for_a_text_token_leaves_the_fourth_section_alone() {
+    let b = CpuRefBackend::new();
+    // One head of eight, four of them rotated: two pairs.
+    // Sections [1, 1, 0, 0]: sect_dims is 2, so pair 0 is sector 0 (axis 0)
+    // and pair 1 is sector 1 (axis 1).  Both axes carry the position of a
+    // text token, so this is NeoX over the first four elements.
+    let mut x = f32_buf(&b, &[1.0, 0.0, 0.0, 1.0, 5.0, 6.0, 7.0, 8.0]);
+    let p = RopeParams {
+        heads: 1,
+        head_dim: 8,
+        rope_dim: 4,
+        pos: 1,
+        base: 10_000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+    b.rope_imrope(&mut x, p, [1, 1, 0, 0]).unwrap();
+    let got = read_f32(&b, &x);
+
+    let theta0 = 1.0f32; // pos * base^(-0/4)
+    let theta1 = 10_000f32.powf(-0.5); // pos * base^(-2/4)
+    let (s0, c0) = (theta0.sin(), theta0.cos());
+    let (s1, c1) = (theta1.sin(), theta1.cos());
+    // The pairs are half-split, as in the NeoX convention: pair 0 is
+    // (x[0], x[2]) and pair 1 is (x[1], x[3]).
+    close(
+        &got,
+        &[
+            1.0 * c0 - 0.0 * s0,
+            0.0 * c1 - 1.0 * s1,
+            1.0 * s0 + 0.0 * c0,
+            0.0 * s1 + 1.0 * c1,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+        ],
+    );
+}
+
+/// A pair that falls in the fourth section is rotated by zero, which is the
+/// identity: a text token has no position on that axis.
+#[test]
+fn imrope_does_not_rotate_a_pair_of_the_fourth_section() {
+    let b = CpuRefBackend::new();
+    let p = RopeParams {
+        heads: 1,
+        head_dim: 4,
+        rope_dim: 4,
+        pos: 7,
+        base: 10_000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+    // Two pairs, and a section layout that puts the first on the first axis
+    // and the second on the fourth: sect_dims is 2, so pair 0 is sector 0 and
+    // pair 1 is sector 1.
+    let mut x = f32_buf(&b, &[1.0, 0.0, 0.0, 1.0]);
+    b.rope_imrope(&mut x, p, [1, 0, 0, 1]).unwrap();
+    let got = read_f32(&b, &x);
+    // Pair 0 is (x[0], x[2]) and rotates; pair 1 is (x[1], x[3]) and does not.
+    assert!(
+        (got[0] - 1.0).abs() > 1e-3 && (got[2] - 0.0).abs() > 1e-3,
+        "the pair of the first section rotates: {got:?}"
+    );
+    close(&[got[1], got[3]], &[0.0, 1.0]);
+
+    // With every pair in the fourth section nothing rotates at all.
+    let mut x = f32_buf(&b, &[1.0, 0.0, 0.0, 1.0]);
+    b.rope_imrope(&mut x, p, [0, 0, 0, 1]).unwrap();
+    close(&read_f32(&b, &x), &[1.0, 0.0, 0.0, 1.0]);
+}
+
+/// The lightning indexer of a sparse attention sums the rectified dot product
+/// of every head, unweighted, and scales the sum by the reciprocal of the
+/// square root of the head width.
+#[test]
+fn the_indexer_score_is_the_rectified_sum_over_the_heads() {
+    let b = CpuRefBackend::new();
+    // Two heads of width two, one pooled key.
+    let q = f32_buf(&b, &[1.0, 0.0, -1.0, 0.0]);
+    let pooled = f32_buf(&b, &[2.0, 0.0]);
+    let mut out = b.alloc(4).unwrap();
+    b.indexer_score(&q, &pooled, 2, 2, 1, &mut out).unwrap();
+    // head 0: relu(2) = 2 ; head 1: relu(-2) = 0 ; sum 2 ; scale 1/sqrt(2)
+    close(&read_f32(&b, &out), &[2.0 / 2.0f32.sqrt()]);
+}
+
+/// A pooled key that is not there yet is invisible, and an invisible score is
+/// minus infinity so that no selection can pick it.
+#[test]
+fn an_invisible_pool_scores_minus_infinity() {
+    let b = CpuRefBackend::new();
+    let q = f32_buf(&b, &[1.0, 0.0]);
+    let pooled = f32_buf(&b, &[2.0, 0.0, 0.0, 0.0]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    // One visible pool, one that is not.
+    b.indexer_score_masked(&q, &pooled, &[true, false], 1, 2, 2, &mut out)
+        .unwrap();
+    let got = read_f32(&b, &out);
+    assert!(got[0].is_finite(), "a visible pool scores: {got:?}");
+    assert!(
+        got[1] == f32::NEG_INFINITY,
+        "an invisible pool is minus infinity: {got:?}"
+    );
+}

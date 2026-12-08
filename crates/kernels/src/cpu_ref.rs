@@ -541,4 +541,367 @@ impl Backend for CpuRefBackend {
     fn sync(&self) -> Result<(), KernelError> {
         Ok(())
     }
+
+    fn rmsnorm_grouped(
+        &self,
+        x: &CpuBuf,
+        weight: &CpuBuf,
+        groups: usize,
+        group_len: usize,
+        eps: f32,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = groups
+            .checked_mul(group_len)
+            .ok_or_else(|| KernelError::Backend("rmsnorm_grouped: the sizes overflow".into()))?;
+        x.need("rmsnorm_grouped x", total * 4)?;
+        weight.need("rmsnorm_grouped weight", total * 4)?;
+        out.need("rmsnorm_grouped out", total * 4)?;
+        if group_len == 0 {
+            return Ok(());
+        }
+        for g in 0..groups {
+            let off = g * group_len;
+            let mut sum_sq = 0.0f32;
+            for i in 0..group_len {
+                let v = x.f32_at(off + i);
+                sum_sq += v * v;
+            }
+            let inv = 1.0 / (sum_sq / group_len as f32 + eps).sqrt();
+            for i in 0..group_len {
+                out.set_f32(off + i, x.f32_at(off + i) * inv * weight.f32_at(off + i));
+            }
+        }
+        Ok(())
+    }
+
+    fn sigmoid_mul(
+        &self,
+        x: &CpuBuf,
+        y: &CpuBuf,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        x.need("sigmoid_mul x", len * 4)?;
+        y.need("sigmoid_mul y", len * 4)?;
+        out.need("sigmoid_mul out", len * 4)?;
+        for i in 0..len {
+            let g = y.f32_at(i);
+            out.set_f32(i, x.f32_at(i) / (1.0 + (-g).exp()));
+        }
+        Ok(())
+    }
+
+    fn silu(&self, x: &CpuBuf, len: usize, out: &mut CpuBuf) -> Result<(), KernelError> {
+        x.need("silu x", len * 4)?;
+        out.need("silu out", len * 4)?;
+        for i in 0..len {
+            let v = x.f32_at(i);
+            out.set_f32(i, v / (1.0 + (-v).exp()));
+        }
+        Ok(())
+    }
+
+    fn stream_mean(
+        &self,
+        x: &CpuBuf,
+        streams: usize,
+        stream_len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = streams
+            .checked_mul(stream_len)
+            .ok_or_else(|| KernelError::Backend("stream_mean: the sizes overflow".into()))?;
+        x.need("stream_mean x", total * 4)?;
+        out.need("stream_mean out", stream_len * 4)?;
+        if streams == 0 || stream_len == 0 {
+            return Ok(());
+        }
+        let scale = 1.0 / streams as f32;
+        for i in 0..stream_len {
+            let mut acc = 0.0f32;
+            for s in 0..streams {
+                acc += x.f32_at(s * stream_len + i);
+            }
+            out.set_f32(i, acc * scale);
+        }
+        Ok(())
+    }
+
+    fn stream_axpy(
+        &self,
+        residual: &mut CpuBuf,
+        block: &CpuBuf,
+        w: &CpuBuf,
+        streams: usize,
+        stream_len: usize,
+    ) -> Result<(), KernelError> {
+        let total = streams
+            .checked_mul(stream_len)
+            .ok_or_else(|| KernelError::Backend("stream_axpy: the sizes overflow".into()))?;
+        residual.need("stream_axpy residual", total * 4)?;
+        block.need("stream_axpy block", stream_len * 4)?;
+        w.need("stream_axpy w", streams * 4)?;
+        for s in 0..streams {
+            let weight = w.f32_at(s);
+            let off = s * stream_len;
+            for i in 0..stream_len {
+                residual.set_f32(off + i, residual.f32_at(off + i) + block.f32_at(i) * weight);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_range(
+        &self,
+        src: &CpuBuf,
+        src_start: usize,
+        dst: &mut CpuBuf,
+        dst_start: usize,
+        len: usize,
+    ) -> Result<(), KernelError> {
+        let src_end = src_start
+            .checked_add(len)
+            .ok_or_else(|| KernelError::Backend("copy_range: the source range overflows".into()))?;
+        let dst_end = dst_start
+            .checked_add(len)
+            .ok_or_else(|| KernelError::Backend("copy_range: the target range overflows".into()))?;
+        src.need("copy_range src", src_end * 4)?;
+        dst.need("copy_range dst", dst_end * 4)?;
+        let bytes = len * 4;
+        let from = src_start * 4;
+        let to = dst_start * 4;
+        // The ranges may overlap, so the copy is done through a snapshot: a
+        // range that overlaps itself would otherwise read what it just wrote.
+        let snapshot: Vec<u8> = src.bytes[from..from + bytes].to_vec();
+        dst.bytes[to..to + bytes].copy_from_slice(&snapshot);
+        Ok(())
+    }
+
+    fn conv1d_depthwise(
+        &self,
+        state: &mut CpuBuf,
+        x: &CpuBuf,
+        kernel: &CpuBuf,
+        channels: usize,
+        taps: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if taps == 0 {
+            return Err(KernelError::Backend(
+                "conv1d_depthwise: a kernel with no taps convolves nothing".into(),
+            ));
+        }
+        let history = taps - 1;
+        state.need("conv1d state", channels * history * 4)?;
+        x.need("conv1d x", channels * 4)?;
+        kernel.need("conv1d kernel", taps * channels * 4)?;
+        out.need("conv1d out", channels * 4)?;
+
+        for c in 0..channels {
+            let mut acc = 0.0f32;
+            // Tap 0 belongs to the oldest sample of the window.
+            for t in 0..history {
+                acc += state.f32_at(t * channels + c) * kernel.f32_at(t * channels + c);
+            }
+            acc += x.f32_at(c) * kernel.f32_at(history * channels + c);
+            out.set_f32(c, acc);
+        }
+        // The window advances: the oldest sample leaves and the current one
+        // becomes the newest of the history.
+        if history > 0 {
+            let mut next: Vec<f32> = Vec::with_capacity(channels * history);
+            for t in 1..history {
+                for c in 0..channels {
+                    next.push(state.f32_at(t * channels + c));
+                }
+            }
+            for c in 0..channels {
+                next.push(x.f32_at(c));
+            }
+            for (i, v) in next.into_iter().enumerate() {
+                state.set_f32(i, v);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_rule(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        gate: &CpuBuf,
+        beta: &CpuBuf,
+        state: &mut CpuBuf,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if k_heads == 0 || v_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(
+                "gdn_delta_rule: a head count or a head width of zero is not a layer".into(),
+            ));
+        }
+        if !v_heads.is_multiple_of(k_heads) {
+            return Err(KernelError::Backend(format!(
+                "gdn_delta_rule: {v_heads} value heads do not divide into {k_heads} key heads"
+            )));
+        }
+        q.need("gdn q", k_heads * head_dim * 4)?;
+        k.need("gdn k", k_heads * head_dim * 4)?;
+        v.need("gdn v", v_heads * head_dim * 4)?;
+        gate.need("gdn gate", v_heads * 4)?;
+        beta.need("gdn beta", v_heads * 4)?;
+        state.need("gdn state", v_heads * head_dim * head_dim * 4)?;
+        out.need("gdn out", v_heads * head_dim * 4)?;
+
+        let group = v_heads / k_heads;
+        for h in 0..v_heads {
+            let kh = h / group;
+            let base = h * head_dim * head_dim;
+            let g = gate.f32_at(h);
+            let b = beta.f32_at(h);
+
+            // 1. the decay, over the whole state of the head.
+            for i in 0..head_dim * head_dim {
+                state.set_f32(base + i, state.f32_at(base + i) * g);
+            }
+            // 2-4. the prediction, the error and the correction along the key.
+            for d in 0..head_dim {
+                let row = base + d * head_dim;
+                let mut prediction = 0.0f32;
+                for e in 0..head_dim {
+                    prediction += state.f32_at(row + e) * k.f32_at(kh * head_dim + e);
+                }
+                let delta = b * (v.f32_at(h * head_dim + d) - prediction);
+                for e in 0..head_dim {
+                    state.set_f32(
+                        row + e,
+                        state.f32_at(row + e) + delta * k.f32_at(kh * head_dim + e),
+                    );
+                }
+            }
+            // 5. the output, read with the query.
+            for d in 0..head_dim {
+                let row = base + d * head_dim;
+                let mut acc = 0.0f32;
+                for e in 0..head_dim {
+                    acc += state.f32_at(row + e) * q.f32_at(kh * head_dim + e);
+                }
+                out.set_f32(h * head_dim + d, acc);
+            }
+        }
+        Ok(())
+    }
+
+    fn rope_imrope(
+        &self,
+        x: &mut CpuBuf,
+        p: RopeParams,
+        sections: [i64; 4],
+    ) -> Result<(), KernelError> {
+        if !p.check()? {
+            return Ok(());
+        }
+        x.need("rope_imrope x", p.bytes()?)?;
+        if sections.iter().any(|s| *s < 0) {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope: a section of {sections:?} is negative"
+            )));
+        }
+        let sect_dims = sections.iter().sum::<i64>();
+        if sect_dims <= 0 {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope: the sections {sections:?} cover no pairs"
+            )));
+        }
+        let half = p.rope_dim / 2;
+        let theta_scale = p.base.powf(-2.0 / p.rope_dim as f32);
+        for h in 0..p.heads {
+            let off = h * p.head_dim;
+            for i in 0..half {
+                let sector = (i as i64) % sect_dims;
+                let axis = if sector % 3 == 1 && sector < 3 * sections[1] {
+                    1
+                } else if sector % 3 == 2 && sector < 3 * sections[2] {
+                    2
+                } else if sector % 3 == 0 && sector < 3 * sections[0] {
+                    0
+                } else {
+                    3
+                };
+                // A text token carries the position of the sequence on the
+                // first three axes and zero on the fourth.
+                let position = if axis == 3 { 0.0 } else { p.pos as f32 };
+                let angle = position * theta_scale.powi(i as i32) * p.freq_scale;
+                let (s, c) = (angle.sin() * p.mscale, angle.cos() * p.mscale);
+                let (a_at, b_at) = (off + i, off + i + half);
+                let a = x.f32_at(a_at);
+                let b = x.f32_at(b_at);
+                x.set_f32(a_at, a * c - b * s);
+                x.set_f32(b_at, a * s + b * c);
+            }
+        }
+        Ok(())
+    }
+
+    fn indexer_score(
+        &self,
+        q: &CpuBuf,
+        pooled: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        pools: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let visible = vec![true; pools];
+        self.indexer_score_masked(q, pooled, &visible, heads, head_dim, pools, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_score_masked(
+        &self,
+        q: &CpuBuf,
+        pooled: &CpuBuf,
+        visible: &[bool],
+        heads: usize,
+        head_dim: usize,
+        pools: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if head_dim == 0 {
+            return Err(KernelError::Backend(
+                "indexer_score: a head width of zero scores nothing".into(),
+            ));
+        }
+        if visible.len() < pools {
+            return Err(KernelError::Backend(format!(
+                "indexer_score: the mask holds {} entries for {pools} pools",
+                visible.len()
+            )));
+        }
+        q.need("indexer q", heads * head_dim * 4)?;
+        pooled.need("indexer pooled", pools * head_dim * 4)?;
+        out.need("indexer out", pools * 4)?;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for (p, seen) in visible.iter().enumerate().take(pools) {
+            if !seen {
+                out.set_f32(p, f32::NEG_INFINITY);
+                continue;
+            }
+            let mut acc = 0.0f32;
+            for h in 0..heads {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q.f32_at(h * head_dim + d) * pooled.f32_at(p * head_dim + d);
+                }
+                acc += dot.max(0.0);
+            }
+            out.set_f32(p, acc * scale);
+        }
+        Ok(())
+    }
 }

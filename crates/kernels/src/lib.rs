@@ -322,6 +322,215 @@ pub trait Backend {
     fn argmax(&self, x: &Self::Buf, len: usize) -> Result<u32, KernelError>;
     fn sync(&self) -> Result<(), KernelError>;
 
+    // -------------------------------------------------------------------
+    // The operations a qwen4exp block needs.
+    //
+    // Each of them has a default that refuses, so a backend that does not
+    // implement one says so instead of doing something else.  The CPU
+    // reference implements all of them and is the oracle the device
+    // implementation is measured against.
+    // -------------------------------------------------------------------
+
+    /// The refusal a backend that does not implement an operation gives.
+    fn unimplemented(op: &'static str) -> KernelError {
+        KernelError::Backend(format!(
+            "{op} is not implemented on this backend, so a qwen4exp block cannot be run on it"
+        ))
+    }
+
+    /// `out[g * group_len + i] = x[g * group_len + i] / rms(x[g]) * w[g * group_len + i]`
+    /// for `groups` groups of `group_len` elements, with `rms` the root mean
+    /// square of one group.
+    ///
+    /// This is the norm a hyper-connection applies: every parallel residual
+    /// stream is normalised on its own and scaled with its own weights, so
+    /// `weight` holds `groups * group_len` floats and not `group_len`.
+    fn rmsnorm_grouped(
+        &self,
+        _x: &Self::Buf,
+        _weight: &Self::Buf,
+        _groups: usize,
+        _group_len: usize,
+        _eps: f32,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rmsnorm_grouped"))
+    }
+
+    /// `out[i] = x[i] * sigmoid(y[i])` for `len` f32 elements.
+    ///
+    /// The gate of a hyper-connection mixer, of a gated delta net and of a
+    /// gated attention is a sigmoid and not a silu: the one numerical
+    /// difference between this gated delta net and the one before it.
+    fn sigmoid_mul(
+        &self,
+        _x: &Self::Buf,
+        _y: &Self::Buf,
+        _len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("sigmoid_mul"))
+    }
+
+    /// `out[i] = x[i] * sigmoid(x[i])` for `len` f32 elements.
+    fn silu(&self, _x: &Self::Buf, _len: usize, _out: &mut Self::Buf) -> Result<(), KernelError> {
+        Err(Self::unimplemented("silu"))
+    }
+
+    /// `out[i] = (1 / streams) * Σ_s x[s * stream_len + i]` for `streams`
+    /// streams of `stream_len` f32 elements: the collapse of the parallel
+    /// residual streams of a hyper-connection.
+    fn stream_mean(
+        &self,
+        _x: &Self::Buf,
+        _streams: usize,
+        _stream_len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("stream_mean"))
+    }
+
+    /// `residual[s * stream_len + i] += block[i] * w[s]`: the scatter of a
+    /// block output back into the parallel residual streams of a
+    /// hyper-connection, each stream scaled by its own weight.
+    fn stream_axpy(
+        &self,
+        _residual: &mut Self::Buf,
+        _block: &Self::Buf,
+        _w: &Self::Buf,
+        _streams: usize,
+        _stream_len: usize,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("stream_axpy"))
+    }
+
+    /// Copy `len` f32 elements from `src` starting at element `src_start` to
+    /// `dst` starting at element `dst_start`.
+    ///
+    /// A range that runs past the end of either buffer is refused and nothing
+    /// is written.
+    fn copy_range(
+        &self,
+        _src: &Self::Buf,
+        _src_start: usize,
+        _dst: &mut Self::Buf,
+        _dst_start: usize,
+        _len: usize,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("copy_range"))
+    }
+
+    /// The depthwise causal convolution of a gated delta net over `channels`,
+    /// with a kernel of `taps` taps laid out `[tap][channel]` and a rolling
+    /// state of the `taps - 1` previous samples of every channel.
+    ///
+    /// Tap `0` belongs to the oldest sample in the window and tap
+    /// `taps - 1` to the current one, which is the order the reference reads
+    /// them in.  `state` is advanced to hold the `taps - 1` most recent
+    /// samples, oldest first, so the next call sees the same window.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_depthwise(
+        &self,
+        _state: &mut Self::Buf,
+        _x: &Self::Buf,
+        _kernel: &Self::Buf,
+        _channels: usize,
+        _taps: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("conv1d_depthwise"))
+    }
+
+    /// One step of the gated delta rule.
+    ///
+    /// The state of every value head is a `head_dim × head_dim` matrix held
+    /// transposed: element `e` of the row for output `d` sits at
+    /// `h * head_dim * head_dim + d * head_dim + e`.  For each value head,
+    /// with the key head of its group:
+    ///
+    /// 1. the whole state is multiplied by `gate[h]`;
+    /// 2. `p[d] = Σ_e S[d][e] * k[e]` is the prediction the state makes;
+    /// 3. `delta[d] = beta[h] * (v[d] - p[d])` is the error, scaled by beta;
+    /// 4. `S[d][e] += delta[d] * k[e]` corrects the state along the key;
+    /// 5. `out[d] = Σ_e S[d][e] * q[e]`.
+    ///
+    /// `q` and `k` hold `k_heads * head_dim` floats, `v` and `out` hold
+    /// `v_heads * head_dim`, and `gate` and `beta` hold `v_heads`.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_rule(
+        &self,
+        _q: &Self::Buf,
+        _k: &Self::Buf,
+        _v: &Self::Buf,
+        _gate: &Self::Buf,
+        _beta: &Self::Buf,
+        _state: &mut Self::Buf,
+        _k_heads: usize,
+        _v_heads: usize,
+        _head_dim: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gdn_delta_rule"))
+    }
+
+    /// Rotate a head with interleaved multi-modal positions, for a text token.
+    ///
+    /// A text token carries the position of the sequence on the first three
+    /// axes and zero on the fourth, so the pairs whose section falls on the
+    /// fourth axis are left alone and the others are rotated by the position
+    /// of the token.  The pair of a rotated element is the one half the rotary
+    /// width away, as in the NeoX convention.
+    ///
+    /// `sections` are the four section widths of the file.  The sector of a
+    /// pair is `pair % (s0 + s1 + s2 + s3)`, and the axis is the one the
+    /// reference picks: sector 1 modulo 3 below `3 * s1` is the second axis,
+    /// sector 2 modulo 3 below `3 * s2` is the third, sector 0 modulo 3 below
+    /// `3 * s0` is the first, and everything else is the fourth.
+    fn rope_imrope(
+        &self,
+        _x: &mut Self::Buf,
+        _p: RopeParams,
+        _sections: [i64; 4],
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rope_imrope"))
+    }
+
+    /// `out[p] = (1 / sqrt(head_dim)) * Σ_h relu(q_h · pooled_p)` for `pools`
+    /// pooled keys: the score the lightning indexer of a sparse attention
+    /// gives a pool.  The head weights are all the same scale, which is what
+    /// the reference uses.
+    ///
+    /// `q` holds `heads * head_dim` floats and `pooled` holds
+    /// `pools * head_dim`.
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_score(
+        &self,
+        _q: &Self::Buf,
+        _pooled: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _pools: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("indexer_score"))
+    }
+
+    /// [`indexer_score`](Self::indexer_score) with a visibility mask: a pool
+    /// that is not visible scores minus infinity, so no selection can pick it.
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_score_masked(
+        &self,
+        _q: &Self::Buf,
+        _pooled: &Self::Buf,
+        _visible: &[bool],
+        _heads: usize,
+        _head_dim: usize,
+        _pools: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("indexer_score_masked"))
+    }
+
     /// Device bytes this backend has allocated. Backends that do not live on a
     /// device return 0.
     fn device_bytes(&self) -> usize {
