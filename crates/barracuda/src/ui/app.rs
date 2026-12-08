@@ -30,7 +30,7 @@ use crate::endpoint_client;
 use crate::hardware::Hardware;
 use crate::persist::{Settings, WindowGeometry};
 use crate::resources::{ResourceSample, ResourceWatcher};
-use crate::runtime::{CallEvent, CallParams, Runtime, StopReason};
+use crate::runtime::{CallEvent, CallParams, Runtime, SessionReport, StopReason};
 use crate::server::{self, Server};
 use crate::ui::about;
 use crate::ui::run_tab::{self, RunView};
@@ -87,7 +87,7 @@ pub fn model_field_width(available: f32, default_width: f32) -> f32 {
 }
 
 /// The size of the window when the product has no size of its own.
-pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 900.0);
+pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 1000.0);
 
 /// The smallest the window may be.
 ///
@@ -103,15 +103,16 @@ pub const DEFAULT_WINDOW: (f32, f32) = (1100.0, 900.0);
 /// call that is running and a machine that was measured. The width matters as
 /// much as the height: the pairs of the stats share a row when there is room
 /// for them, so the panel of a narrow window is taller. At the 760 px this
-/// window leaves for the tab the tallest stats take 469 px, and with the
-/// conversation, the floor of the log and the gaps the tab needs 753 px, which
-/// the 780 px of this window leave.
+/// window leaves for the tab the tallest stats take 469 px; the conversation and
+/// the log keep 180 px each and the gaps between the rows take 38 px, so of the
+/// 880 px of the tab the panel of the stats may take 482 px and the stats of a
+/// session never scroll in a window the product opens.
 ///
 /// A monitor that cannot give the window this height — a small laptop, or a
 /// display scaled up — gets a window as tall as it can give: there the stats
-/// scroll rather than push the conversation off the screen, which is the only
-/// case in which anything but the log scrolls.
-pub const MIN_WINDOW: (f32, f32) = (1000.0, 880.0);
+/// scroll under their title rather than push the conversation or the log off
+/// the screen, which is the only case in which anything but the log scrolls.
+pub const MIN_WINDOW: (f32, f32) = (1000.0, 980.0);
 
 /// The height the top bar and the margins of the central panel take.
 ///
@@ -528,18 +529,16 @@ impl BarracudaApp {
     }
 
     /// Starts the thread that measures the machine, and starts it again when
-    /// the model that is ready is another file.
+    /// the model that was opened is another file.
     ///
     /// The disk row of the stats is the volume of the file the model was read
-    /// from, so a watcher is bound to the model that is ready. The watcher it
-    /// replaces is stopped and dropped on a thread of its own: a probe that is
-    /// in flight must never hold a frame.
+    /// from, so a watcher is bound to the newest session — the one that is
+    /// loading, the one that is ready and the one that was refused alike. A
+    /// session that failed is still a model on a disk, and the row says what
+    /// that disk is. The watcher it replaces is stopped and dropped on a thread
+    /// of its own: a probe that is in flight must never hold a frame.
     fn watch_resources(&mut self) {
-        let path = self
-            .runtime
-            .ready_report()
-            .and_then(|report| report.path)
-            .map(PathBuf::from);
+        let path = watched_path(&self.runtime.reports());
         if self.resources.is_some() && self.watched == path {
             return;
         }
@@ -1277,6 +1276,18 @@ fn client_request(
     }
 }
 
+/// The model file the disk row of the stats is about.
+///
+/// The reports come newest first, so this is the file of the session that was
+/// started last — the one that is loading, the one that is ready or the one
+/// that was refused. A session that has no file yet has no disk row.
+fn watched_path(reports: &[SessionReport]) -> Option<PathBuf> {
+    reports
+        .first()
+        .and_then(|report| report.path.clone())
+        .map(PathBuf::from)
+}
+
 /// Writes the events of a trace to a file, as JSON Lines.
 ///
 /// One event is one line, so the file can be read by anything that reads JSON
@@ -1505,14 +1516,14 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, model_field_width, startup_model, write_log, BarracudaApp,
-        ChatState, ClientTurn, Turn, DEFAULT_WINDOW, MIN_WINDOW, WINDOW_CHROME,
+        client_request, drain_one, model_field_width, startup_model, watched_path, write_log,
+        BarracudaApp, ChatState, ClientTurn, Turn, DEFAULT_WINDOW, MIN_WINDOW, WINDOW_CHROME,
         WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::endpoint_client;
     use crate::persist::Settings;
-    use crate::runtime::{CallEvent, Runtime, StopReason};
+    use crate::runtime::{CallEvent, Runtime, SessionReport, StopReason};
     use crate::ui::trace_tab;
     use model::{OsReserve, RunMode};
     use std::path::PathBuf;
@@ -2022,5 +2033,48 @@ mod tests {
         let written = write_log(&path, &[]);
 
         assert!(written.is_err(), "a path that is not a file cannot be written");
+    }
+
+    /// A report of a session, for the file the disk row is about.
+    fn report_of(id: u64, path: Option<&str>, ready: bool) -> SessionReport {
+        SessionReport {
+            id: trace::TraceId(id),
+            model_ref: "owner/name:file.gguf".to_string(),
+            path: path.map(|path| path.to_string()),
+            architecture: None,
+            quantisation: None,
+            backend: None,
+            context: None,
+            device_bytes: None,
+            ready,
+            failure: None,
+            started_at: None,
+            ready_at: None,
+            calibration: None,
+            calls: 0,
+            prompt_tokens: 0,
+            generated_tokens: 0,
+            last_call: None,
+            last_stop: None,
+            detection: None,
+        }
+    }
+
+    /// The disk row is about the model that was opened, whatever became of it:
+    /// a session that was refused is still a file on a disk.
+    #[test]
+    fn the_disk_row_follows_the_model_that_was_opened() {
+        let refused = report_of(2, Some(r"G:\models\Qwen4-35B-A3B-UD-IQ4_XS.gguf"), false);
+        let ready = report_of(1, Some(r"G:\models\Qwen3-0.6B-Q4_K_M.gguf"), true);
+
+        // The reports come newest first, so the refused session is the one the
+        // row is about: it is the model the user is looking at.
+        assert_eq!(
+            watched_path(&[refused.clone(), ready.clone()]),
+            Some(PathBuf::from(r"G:\models\Qwen4-35B-A3B-UD-IQ4_XS.gguf"))
+        );
+        // A session that has no file yet has no disk row.
+        assert_eq!(watched_path(&[report_of(3, None, false)]), None);
+        assert_eq!(watched_path(&[]), None);
     }
 }

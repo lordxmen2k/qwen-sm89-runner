@@ -136,14 +136,6 @@ pub const MIN_LOG_HEIGHT: f32 = 180.0;
 /// The smallest height of the panel of the stats: its title and its margins.
 pub const MIN_STATS_PANEL: f32 = 44.0;
 
-/// The smallest height the log may be squeezed to.
-///
-/// The stats take the height they need, so the log is the row that gives way:
-/// it is the one that scrolls. Below its own smallest height the conversation
-/// takes what there is, so the field a message is typed in never leaves the
-/// window.
-pub const LOG_FLOOR: f32 = 60.0;
-
 /// The smallest height a panel that scrolls.
 const MIN_SCROLL_HEIGHT: f32 = 60.0;
 
@@ -242,15 +234,13 @@ pub fn paint(
     let salt = |name: &str| format!("{name}-{}", trace.0);
     let spacing = ui.spacing().item_spacing.y;
 
-    // The stats of the session: everything the product measured, shown at
-    // once. The panel takes the height its content needs and never scrolls in
-    // a window the product can open, so the log is the only row of the tab
-    // that scrolls. The height it may take is what is left once the rows under
-    // it have the heights they need, which only bites on a monitor that cannot
-    // give the window the height it asks for: there the stats scroll rather
-    // than push the conversation off the screen.
-    let below = MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 4.0 * spacing;
-    let stats_height = (ui.available_height() - below).max(0.0);
+    // The stats of the session: everything the product measured. The panel
+    // takes the height its facts need, up to what is left once the
+    // conversation and the log have the heights they were built for. Past that
+    // the stats are the row that scrolls — under a title that does not move, so
+    // the button that saves the log stays on the screen — rather than squeeze
+    // the log into a slit that shows no row at all.
+    let stats_height = stats_cap(ui.available_height(), spacing);
     if let Some(asked) = paint_stats(ui, palette, summary, report, extras, stats_height) {
         action = Some(asked);
     }
@@ -295,15 +285,25 @@ pub fn paint(
 }
 
 /// The smallest height the tab of a trace needs: the panel of the stats with
-/// nothing but its title, the conversation, the floor of the log, and the gaps
-/// between them.
+/// nothing but its title, the conversation, the log, and the gaps between
+/// them.
 ///
 /// `spacing` is the vertical gap egui puts before every widget. The column
 /// holds five widgets — the stats, the space under them, the conversation, the
 /// space between the two rows and the log — and each of them takes a gap of
 /// its own.
 pub fn min_tab_height(spacing: f32) -> f32 {
-    MIN_STATS_PANEL + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 5.0 * spacing
+    MIN_STATS_PANEL + MIN_CHAT_HEIGHT + MIN_LOG_HEIGHT + ROW_GAP + PANEL_GAP + 5.0 * spacing
+}
+
+/// The height the panel of the stats may take in a tab of `available` height.
+///
+/// The conversation and the log keep the heights they were built for, so what
+/// is left goes to the stats. A panel that is given less than its facts need
+/// scrolls under its title; it never takes a pixel from the log.
+pub fn stats_cap(available: f32, spacing: f32) -> f32 {
+    let below = MIN_CHAT_HEIGHT + MIN_LOG_HEIGHT + ROW_GAP + PANEL_GAP + 4.0 * spacing;
+    (available - below).max(0.0)
 }
 
 /// Paints the stats of a session: everything the product measured, at once.
@@ -334,9 +334,31 @@ pub fn paint_stats(
             // stats are the lines of a table, and the width a row of pairs
             // takes is exactly the width the packing of the rows counted.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, FACT_ROW_GAP);
+            // The title and the button that saves the log stand above the
+            // facts and never scroll: a panel too short for its facts scrolls
+            // under a title that stays where the user left it.
+            let title = ui
+                .horizontal(|ui| {
+                    ui.label(egui::RichText::new(STATS_TITLE).strong());
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(short_label(&summary.title)).strong());
+                    ui.add_space(8.0);
+                    ui.colored_label(palette.dim, format!("[{}]", summary.state.label()));
+                    // Saving what happened is asked for from the panel that
+                    // shows what happened, at the far end of its title.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(EXPORT_LABEL).clicked() {
+                            action = Some(Action::ExportLog);
+                        }
+                    });
+                })
+                .response
+                .rect
+                .height();
+            let room = (max_height - 2.0 * STATS_MARGIN - title - FACT_ROW_GAP).max(0.0);
             egui::ScrollArea::vertical()
                 .id_salt(format!("trace-stats-{}", summary.id.0))
-                .max_height((max_height - 2.0 * STATS_MARGIN).max(0.0))
+                .max_height(room)
                 // A scroll area is never shorter than 64 px unless it is told
                 // so, which would make a session that has measured nothing
                 // taller than the panel it stands in.
@@ -345,20 +367,6 @@ pub fn paint_stats(
                 // of its content, so it is exactly as tall as the stats.
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(STATS_TITLE).strong());
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(short_label(&summary.title)).strong());
-                        ui.add_space(8.0);
-                        ui.colored_label(palette.dim, format!("[{}]", summary.state.label()));
-                        // Saving what happened is asked for from the panel that
-                        // shows what happened, at the far end of its title.
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(EXPORT_LABEL).clicked() {
-                                action = Some(Action::ExportLog);
-                            }
-                        });
-                    });
                     if let Some(report) = report {
                         for (index, (title, rows, title_colour, value_colour)) in
                             stats_groups(report, extras, palette).iter().enumerate()
@@ -1171,11 +1179,11 @@ mod tests {
     use super::{
         chat_layout, fact_label_width, fact_lines, fact_value_width, input_height, log_rows,
         min_tab_height, paint, paint_chat, paint_log, paint_stats, rows_of,
-        scrolled_first, send_shortcut, short_label, stacked_heights, stats_groups, tail_first, Action,
-        Fact, LogPainted, LogScroll, StatsExtras, EXPORT_LABEL, FACT_LABEL_GAP, FACT_PAIR_GAP,
-        FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS, LIVE_TITLE, LOG_FLOOR, MAX_INPUT_ROWS,
-        MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT, PANEL_GAP, RESOURCES_TITLE, ROW_GAP,
-        STATS_TITLE,
+        scrolled_first, send_shortcut, short_label, stacked_heights, stats_cap, stats_groups,
+        tail_first, Action, Fact, LogPainted, LogScroll, StatsExtras, EXPORT_LABEL,
+        FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS, LIVE_TITLE,
+        MAX_INPUT_ROWS, MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT, PANEL_GAP,
+        RESOURCES_TITLE, ROW_GAP, STATS_TITLE,
     };
     use crate::resources::ResourceSample;
     use crate::runtime::SessionReport;
@@ -1523,6 +1531,65 @@ mod tests {
         }
     }
 
+    /// A session the detector refused: a hybrid model of thirty-three
+    /// components this build does not run, with the reason the detector writes
+    /// for it, which is a paragraph.
+    fn refused_report() -> SessionReport {
+        let components: Vec<model::detect::UnsupportedComponent> = (0..33)
+            .map(|index| model::detect::UnsupportedComponent {
+                role: format!("component_{index}"),
+                blocks: 30,
+                example: format!("blk.0.component_{index}.weight"),
+            })
+            .collect();
+        let reason = format!(
+            "this is a hybrid model mixing 11 attention layers with 30 ssm layers, and a \
+             mixture-of-experts model (256 experts, 8 used per token) with architecture qwen4exp; \
+             this build does not run it: {}; 30 blocks are missing the attention tensors attn_norm, \
+             attn_q, attn_k, attn_v, attn_output; the architecture qwen4exp rotates its queries and \
+             keys with IMROPE, which this build does not implement",
+            components
+                .iter()
+                .map(|c| format!("{} ({} blocks, e.g. {})", c.role, c.blocks, c.example))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        SessionReport {
+            ready: false,
+            failure: Some(reason.clone()),
+            calibration: None,
+            calls: 0,
+            prompt_tokens: 0,
+            generated_tokens: 0,
+            last_call: None,
+            last_stop: None,
+            context: None,
+            device_bytes: None,
+            backend: None,
+            detection: Some(model::detect::Detection {
+                architecture: Some("qwen4exp".into()),
+                kind: model::detect::ModelKind::Hybrid {
+                    other_block_kind: "ssm".into(),
+                    attention_blocks: Some(11),
+                    other_blocks: Some(30),
+                    experts: Some(model::detect::ExpertCounts {
+                        expert_count: Some(256),
+                        experts_used: Some(8),
+                    }),
+                },
+                facts: model::detect::ModelFacts {
+                    layer_count: Some(41),
+                    ..model::detect::ModelFacts::default()
+                },
+                support: model::detect::Support::Unsupported { reason },
+                unsupported_components: components,
+                contradictions: Vec::new(),
+                notes: Vec::new(),
+            }),
+            ..full_report()
+        }
+    }
+
     /// The width of the tab in the smallest window the product opens.
     fn smallest_tab_width() -> f32 {
         crate::ui::app::MIN_WINDOW.0 - crate::ui::app::SIDEBAR_WIDTH
@@ -1655,8 +1722,9 @@ mod tests {
     }
 
     /// Everything a session measured is on the screen at once: the stats take
-    /// the height they need, and the smallest window the product opens leaves
-    /// room for them, for the conversation and for the floor of the log.
+    /// the height they need, and the smallest window the product opens gives
+    /// the panel of the stats that height while the conversation and the log
+    /// keep the heights they were built for.
     ///
     /// The tallest stats the product paints are the ones of a session that has
     /// every group, a call that is running and a machine that was measured.
@@ -1667,6 +1735,7 @@ mod tests {
         let report = full_report();
         let spacing = crate::ui::app::WINDOW_ITEM_SPACING;
         let smallest = smallest_tab_width();
+        let cap = stats_cap(smallest_tab_height(), spacing);
         for (name, live, sample) in stats_shapes() {
             let extras = StatsExtras {
                 live: live.as_ref(),
@@ -1675,16 +1744,47 @@ mod tests {
             };
             for width in [smallest, smallest * 1.5, smallest * 2.0] {
                 let stats = painted_stats(width, &report, extras);
-                let needed =
-                    stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP + 5.0 * spacing;
                 assert!(
-                    needed <= smallest_tab_height() + 0.5,
-                    "the {name} stats take {stats} px at {width} px wide, and with the \
-                     conversation and the log the tab needs {needed} px, but the smallest \
-                     window leaves {} px",
-                    smallest_tab_height()
+                    stats <= cap + 0.5,
+                    "the {name} stats take {stats} px at {width} px wide, but the smallest \
+                     window lets the panel of the stats take {cap} px once the conversation \
+                     and the log have the heights they need"
                 );
             }
+        }
+    }
+
+    /// The stats of a model this build refuses are no taller than the stats of
+    /// a session it runs, and they fit the smallest window like the others.
+    ///
+    /// The reason the detector writes for a refused model is a paragraph. A
+    /// paragraph in the facts pushed the log off the screen, which is what the
+    /// user saw: the facts carry a short support line and the whole reason
+    /// stays in the log line of the detection.
+    #[test]
+    fn the_stats_of_a_refused_model_are_no_taller_than_the_stats_of_a_session_that_runs() {
+        let spacing = crate::ui::app::WINDOW_ITEM_SPACING;
+        let cap = stats_cap(smallest_tab_height(), spacing);
+        let smallest = smallest_tab_width();
+        let sample = resource_sample();
+        let extras = StatsExtras {
+            live: None,
+            resources: Some(&sample),
+            now: painted_at(),
+        };
+        let ran = painted_stats(smallest, &full_report(), extras);
+        for width in [smallest, smallest * 1.5, smallest * 2.0] {
+            let refused = painted_stats(width, &refused_report(), extras);
+            assert!(
+                refused <= ran + 0.5,
+                "the stats of a refused model take {refused} px at {width} px wide, more than \
+                 the {ran} px of a session that runs"
+            );
+            assert!(
+                refused <= cap + 0.5,
+                "the stats of a refused model take {refused} px at {width} px wide, more than \
+                 the {cap} px the smallest window lets the panel take"
+            );
         }
     }
 
@@ -1736,7 +1836,7 @@ mod tests {
         let (content, panel) = painted_tab_with(size, Some(&report), extras);
 
         assert!(
-            content.y + 0.5 >= stats + MIN_CHAT_HEIGHT + LOG_FLOOR + ROW_GAP + PANEL_GAP,
+            content.y + 0.5 >= stats + MIN_CHAT_HEIGHT + MIN_LOG_HEIGHT + ROW_GAP + PANEL_GAP,
             "the tab painted {} px and the stats alone need {stats} px",
             content.y
         );
@@ -1941,6 +2041,127 @@ mod tests {
         assert_eq!(EXPORT_LABEL, "Export Log");
         assert_eq!(LIVE_TITLE, "Live");
         assert_eq!(RESOURCES_TITLE, "Resources");
+    }
+
+    /// The button that saves the log stays on the screen when the stats
+    /// scroll: a panel too short for its facts scrolls under a title that does
+    /// not move, so the button is always where the user left it.
+    #[test]
+    fn the_export_button_stays_on_the_screen_when_the_stats_scroll() {
+        let report = full_report();
+        let palette = crate::ui::theme::palette(crate::ui::theme::ThemeChoice::Dark);
+        let summary = summary();
+        let width = smallest_tab_width();
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width * 2.0, 2000.0));
+
+        // A panel that may take 60 px: far less than the stats need, so the
+        // facts scroll under the title.
+        let cap = 60.0;
+        let mut panel = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 1000.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            let _ = paint_stats(
+                                ui,
+                                &palette,
+                                &summary,
+                                Some(&report),
+                                StatsExtras::none(),
+                                cap,
+                            );
+                            panel = ui.min_rect();
+                        },
+                    );
+                });
+            },
+        );
+
+        let press = egui::pos2(panel.max.x - 30.0, panel.min.y + 20.0);
+        let mut action = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(press),
+                    egui::Event::PointerButton {
+                        pos: press,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::PointerButton {
+                        pos: press,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 1000.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            action = paint_stats(
+                                ui,
+                                &palette,
+                                &summary,
+                                Some(&report),
+                                StatsExtras::none(),
+                                cap,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+
+        assert_eq!(
+            action,
+            Some(Action::ExportLog),
+            "the button is on the screen even when the facts under it scroll"
+        );
+    }
+
+    /// The log keeps the height it needs: the stats are capped so that the
+    /// conversation and the log both keep the heights they were built for, and
+    /// the stats are the row that scrolls when the window cannot give more.
+    #[test]
+    fn the_log_keeps_the_height_it_needs() {
+        let spacing = crate::ui::app::WINDOW_ITEM_SPACING;
+        for available in [500.0, 700.0, smallest_tab_height()] {
+            let cap = stats_cap(available, spacing);
+            assert!(cap >= 0.0, "a cap is never negative: {cap}");
+            let left = available - cap;
+            let room = left - ROW_GAP;
+            let (chat, log) = stacked_heights(room, PANEL_GAP + 3.0 * spacing);
+            assert!(
+                log >= MIN_LOG_HEIGHT - 0.01,
+                "at {available} px the log is {log} px, under the {MIN_LOG_HEIGHT} px it needs"
+            );
+            assert!(
+                chat >= MIN_CHAT_HEIGHT - 0.01,
+                "at {available} px the conversation is {chat} px"
+            );
+        }
+        // And at the smallest window the stats still get a panel worth having.
+        assert!(
+            stats_cap(smallest_tab_height(), spacing) >= 300.0,
+            "the stats of the smallest window may take {} px",
+            stats_cap(smallest_tab_height(), spacing)
+        );
     }
 
     /// The log is the row that gives way: it is the one that scrolls, so it

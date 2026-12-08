@@ -302,12 +302,18 @@ pub fn describe(kind: &EventKind) -> String {
             architecture,
             model_kind,
             can_run,
-            ..
+            reason,
         } => {
             let arch = architecture.as_deref().unwrap_or("unknown architecture");
             let mut line = format!("detected {arch}: {model_kind}");
             if !can_run {
                 line.push_str("; this build cannot run it");
+            }
+            // The reason is a paragraph — every component this build does not
+            // run, every block that is short of what it runs — so it is in the
+            // log, which scrolls, and not in the stats, which is a table.
+            if let Some(reason) = reason {
+                line.push_str(&format!(": {reason}"));
             }
             line
         }
@@ -729,11 +735,40 @@ pub fn detection_rows(detection: &Detection) -> Vec<(String, String)> {
     rows.push((
         "Support".to_string(),
         match detection.refusal_reason() {
-            Some(reason) => reason,
+            Some(_) => support_line(detection),
             None => "this build runs it".to_string(),
         },
     ));
     rows
+}
+
+/// The support of a model this build cannot run, in one line.
+///
+/// The reason the detector writes names every component this build does not
+/// run, and every block that is short of what it runs: it is a paragraph, and
+/// a paragraph in a table of facts pushes the rest of the facts and the log off
+/// the screen. The stats carry the count and the whole reason stays where a
+/// paragraph belongs — in the log line of the detection.
+fn support_line(detection: &Detection) -> String {
+    let components = detection.unsupported_components.len();
+    if components == 0 {
+        return "this build does not run it; the log says why".to_string();
+    }
+    let names = components.min(3);
+    let plural = if components == 1 { "component" } else { "components" };
+    let mut line = format!(
+        "this build does not run it: {components} {plural} ({}",
+        detection.unsupported_components[..names]
+            .iter()
+            .map(|component| component.role.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if components > names {
+        line.push_str(&format!(" and {} more", components - names));
+    }
+    line.push_str("); the log says why");
+    line
 }
 
 /// A count the file states, or the words that say it does not.

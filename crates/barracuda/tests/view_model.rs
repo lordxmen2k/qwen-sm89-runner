@@ -216,6 +216,106 @@ fn a_call_that_failed_is_not_running() {
     assert!(running_call(&events).is_none(), "a failed call is not running");
 }
 
+// -------------------------------------------------------------------------
+// The support of a model this build cannot run.
+// -------------------------------------------------------------------------
+
+/// A model this build cannot run, with a reason as long as the one the
+/// detector writes for a hybrid model of thirty-three unknown components.
+fn hybrid_refused_detection() -> model::detect::Detection {
+    let components: Vec<model::detect::UnsupportedComponent> = (0..33)
+        .map(|index| model::detect::UnsupportedComponent {
+            role: format!("component_{index}"),
+            blocks: 30,
+            example: format!("blk.0.component_{index}.weight"),
+        })
+        .collect();
+    let reason = format!(
+        "this is a hybrid model mixing 11 attention layers with 30 ssm layers, and a \
+         mixture-of-experts model (256 experts, 8 used per token) with architecture qwen4exp; \
+         this build does not run it: {}; 30 blocks are missing the attention tensors attn_norm, \
+         attn_q, attn_k, attn_v, attn_output; the architecture qwen4exp rotates its queries and \
+         keys with IMROPE, which this build does not implement; it runs models whose blocks use \
+         attention plus a dense or a mixture-of-experts feed-forward",
+        components
+            .iter()
+            .map(|c| format!("{} ({} blocks, e.g. {})", c.role, c.blocks, c.example))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    model::detect::Detection {
+        architecture: Some("qwen4exp".into()),
+        kind: model::detect::ModelKind::Hybrid {
+            other_block_kind: "ssm".into(),
+            attention_blocks: Some(11),
+            other_blocks: Some(30),
+            experts: Some(model::detect::ExpertCounts {
+                expert_count: Some(256),
+                experts_used: Some(8),
+            }),
+        },
+        facts: model::detect::ModelFacts {
+            layer_count: Some(41),
+            ..model::detect::ModelFacts::default()
+        },
+        support: model::detect::Support::Unsupported { reason },
+        unsupported_components: components,
+        contradictions: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+#[test]
+fn the_support_of_a_model_this_build_cannot_run_is_short_in_the_stats() {
+    // The stats are a table of facts. A refusal that names every component it
+    // does not run is a paragraph, and a paragraph in a table pushes every
+    // other fact and the log off the screen.
+    let rows = detection_rows(&hybrid_refused_detection());
+    let support = value_of(&rows, "Support");
+    let length = support.chars().count();
+    assert!(
+        length <= 120,
+        "the support row is {length} characters long: {support}"
+    );
+    assert!(
+        support.contains("33"),
+        "the row says how many components this build does not run: {support}"
+    );
+}
+
+#[test]
+fn the_whole_reason_is_in_the_log_line_of_the_detection() {
+    // What the stats leave out is not lost: the log line of the detection
+    // carries the reason the detector wrote, in full.
+    let detection = hybrid_refused_detection();
+    let reason = detection
+        .refusal_reason()
+        .expect("the model is one this build cannot run");
+
+    let line = describe(&EventKind::ModelDetected {
+        architecture: detection.architecture.clone(),
+        model_kind: detection.kind.phrase(),
+        can_run: false,
+        reason: Some(reason.clone()),
+    });
+
+    assert!(
+        line.contains(&reason),
+        "the log line holds the whole reason: {line}"
+    );
+    assert!(line.contains("qwen4exp"), "the architecture is named: {line}");
+}
+
+#[test]
+fn a_model_this_build_runs_says_so_in_one_line() {
+    let mut detection = hybrid_refused_detection();
+    detection.support = model::detect::Support::Supported;
+    detection.unsupported_components.clear();
+
+    let rows = detection_rows(&detection);
+    assert_eq!(value_of(&rows, "Support"), "this build runs it");
+}
+
 #[test]
 fn a_trace_without_a_call_has_nothing_running() {
     assert!(running_call(&[]).is_none());
@@ -880,12 +980,13 @@ fn the_facts_of_a_session_show_the_experts_and_the_refusal_of_a_model_it_cannot_
         Some("128 experts, 8 used per token"),
         "the expert layout of a mixture-of-experts model is shown"
     );
-    assert!(
-        value("Support")
-            .map(|text| text.contains("it runs"))
-            .unwrap_or(false),
-        "the facts say what this build runs: {:?}",
-        value("Support")
+    // The facts say in one line what this build does not run and where the
+    // whole reason is: a paragraph in a table of facts pushed the log off the
+    // screen, so the reason belongs to the log line of the detection.
+    assert_eq!(
+        value("Support"),
+        Some("this build does not run it: 1 component (ssm_conv1d); the log says why"),
+        "the facts say in one line what this build does not run and where the reason is"
     );
 }
 
