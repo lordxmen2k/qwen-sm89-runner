@@ -15,6 +15,7 @@ pub mod download;
 pub mod endpoint_client;
 pub mod error;
 pub mod hardware;
+pub mod library;
 pub mod persist;
 pub mod resources;
 pub mod runtime;
@@ -186,6 +187,10 @@ pub fn run_serve() -> Result<(), BarracudaError> {
         runtime::BackendPolicy::Measured,
         persist::reserve_of(&settings),
     ));
+    // The folder of the models is a setting like the reserve: a model is
+    // looked for where the user keeps the models, and one that is missing is
+    // downloaded there.
+    runtime.set_models_dir(download::models_dir_of(settings.models_dir.as_deref()));
     runtime.load(&model);
 
     let endpoint = server::Endpoint::from_env()

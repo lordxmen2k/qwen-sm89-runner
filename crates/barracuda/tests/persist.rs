@@ -198,6 +198,7 @@ fn the_settings_file_holds_one_key_per_line_and_no_secret() {
     for key in [
         "theme",
         "last_models",
+        "hidden_models",
         "models_dir",
         "window",
         "calibration",
@@ -539,7 +540,9 @@ fn a_budget_of_until_the_context_is_full_is_kept_as_minus_one() {
 
     let back = Settings::load(&path).unwrap();
     assert_eq!(
-        model_settings(&back, "m").expect("the model is remembered").max_tokens,
+        model_settings(&back, "m")
+            .expect("the model is remembered")
+            .max_tokens,
         Some(barracuda::runtime::UNTIL_CONTEXT_FULL)
     );
 }
@@ -568,6 +571,128 @@ fn a_load_setting_that_is_not_a_list_is_reported() {
         assert!(
             Settings::load(&path).is_err(),
             "the load settings are a list of models: {text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// The list of models: what is kept, what is taken out of it.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_model_that_was_opened_is_kept_once_and_newest_last() {
+    let mut s = Settings::default();
+    remember_model(&mut s, "owner/one:one.gguf");
+    remember_model(&mut s, "owner/two:two.gguf");
+    remember_model(&mut s, "owner/one:one.gguf");
+
+    assert_eq!(
+        s.last_models,
+        vec![
+            "owner/two:two.gguf".to_string(),
+            "owner/one:one.gguf".to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_model_that_is_taken_out_of_the_list_stays_out_of_it() {
+    let mut s = Settings::default();
+    remember_model(&mut s, "owner/one:one.gguf");
+    remember_model(&mut s, "owner/two:two.gguf");
+
+    forget_model(&mut s, "owner/one:one.gguf");
+
+    assert_eq!(s.last_models, vec!["owner/two:two.gguf".to_string()]);
+    assert_eq!(s.hidden_models, vec!["owner/one:one.gguf".to_string()]);
+}
+
+#[test]
+fn a_model_that_is_taken_out_of_the_list_twice_is_hidden_once() {
+    let mut s = Settings::default();
+    remember_model(&mut s, "owner/one:one.gguf");
+
+    forget_model(&mut s, "owner/one:one.gguf");
+    forget_model(&mut s, "owner/one:one.gguf");
+
+    assert!(s.last_models.is_empty());
+    assert_eq!(s.hidden_models, vec!["owner/one:one.gguf".to_string()]);
+}
+
+#[test]
+fn a_model_that_was_never_in_the_list_can_still_be_taken_out_of_it() {
+    // A model of the folder is offered without ever being saved, so taking it
+    // out of the list must work on a reference the settings never held.
+    let mut s = Settings::default();
+
+    forget_model(&mut s, "G:\\models\\tiny.gguf");
+
+    assert!(s.last_models.is_empty());
+    assert_eq!(s.hidden_models, vec!["G:\\models\\tiny.gguf".to_string()]);
+}
+
+#[test]
+fn a_model_that_is_opened_again_comes_back_to_the_list() {
+    let mut s = Settings::default();
+    remember_model(&mut s, "owner/one:one.gguf");
+    forget_model(&mut s, "owner/one:one.gguf");
+
+    remember_model(&mut s, "owner/one:one.gguf");
+
+    assert_eq!(s.last_models, vec!["owner/one:one.gguf".to_string()]);
+    assert!(s.hidden_models.is_empty(), "it is in the list again");
+}
+
+#[test]
+fn the_lists_of_models_do_not_grow_without_end() {
+    let mut s = Settings::default();
+    for i in 0..(LAST_MODELS_KEPT + 10) {
+        remember_model(&mut s, &format!("owner/m{i}:m{i}.gguf"));
+        forget_model(&mut s, &format!("owner/h{i}:h{i}.gguf"));
+    }
+
+    assert_eq!(s.last_models.len(), LAST_MODELS_KEPT);
+    assert_eq!(s.hidden_models.len(), LAST_MODELS_KEPT);
+    assert_eq!(
+        s.last_models.last().map(String::as_str),
+        Some(
+            format!(
+                "owner/m{}:m{}.gguf",
+                LAST_MODELS_KEPT + 9,
+                LAST_MODELS_KEPT + 9
+            )
+            .as_str()
+        ),
+        "the newest model is the one that is kept"
+    );
+}
+
+#[test]
+fn the_models_that_were_taken_out_of_the_list_survive_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut s = Settings::default();
+    remember_model(&mut s, "owner/one:one.gguf");
+    forget_model(&mut s, "owner/two:two.gguf");
+    s.save(&path).unwrap();
+
+    let back = Settings::load(&path).unwrap();
+    assert_eq!(back, s);
+    assert_eq!(back.hidden_models, vec!["owner/two:two.gguf".to_string()]);
+}
+
+#[test]
+fn a_hidden_model_that_is_not_a_string_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for text in [
+        "{\n  \"hidden_models\": 4\n}\n",
+        "{\n  \"hidden_models\": [\n    4\n  ]\n}\n",
+    ] {
+        std::fs::write(&path, text).unwrap();
+        assert!(
+            Settings::load(&path).is_err(),
+            "the models taken out of the list are a list of references: {text}"
         );
     }
 }

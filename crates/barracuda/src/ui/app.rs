@@ -29,6 +29,7 @@ use crate::choices::{self, Choice, Facts};
 use crate::dialog;
 use crate::endpoint_client;
 use crate::hardware::Hardware;
+use crate::library::{self, Entry};
 use crate::persist::{Settings, WindowGeometry};
 use crate::resources::{ResourceSample, ResourceWatcher};
 use crate::runtime::{
@@ -299,9 +300,7 @@ fn ladder_row(
                                 ui.label(egui::RichText::new(note).color(palette.dim).small());
                             }
                             if let Some(refusal) = &choice.refusal {
-                                ui.label(
-                                    egui::RichText::new(refusal).color(palette.error).small(),
-                                );
+                                ui.label(egui::RichText::new(refusal).color(palette.error).small());
                             }
                             if picked.clicked() {
                                 if let Some(value) = &choice.value {
@@ -321,6 +320,30 @@ fn ladder_row(
 /// The smallest width of the field a model reference is typed in.
 const MIN_MODEL_FIELD_WIDTH: f32 = 160.0;
 
+/// The width of the dropdown of the models.
+///
+/// The dropdown shows the name of a model, which is shorter than the reference
+/// a load is made with, so it is narrower than the field beside it.
+const MODEL_DROPDOWN_WIDTH: f32 = 260.0;
+
+/// The height of one row of the dropdown of the models.
+const LIBRARY_ROW_HEIGHT: f32 = 30.0;
+
+/// How many rows of the dropdown of the models are shown before it scrolls.
+///
+/// Every model of an ordinary folder is shown at once. A folder of hundreds of
+/// models is not an ordinary folder, and there the popup scrolls instead of
+/// growing taller than the screen.
+const LIBRARY_ROWS_SHOWN: usize = 30;
+
+/// The height the popup of the models needs to show its rows at once.
+///
+/// A popup that is cut off hides its last rows behind a scroll, and the row
+/// that is hidden may be the model the user is looking for.
+fn library_height(entries: usize) -> f32 {
+    entries.clamp(1, LIBRARY_ROWS_SHOWN) as f32 * LIBRARY_ROW_HEIGHT + 32.0
+}
+
 /// The width of the field a model reference is typed in.
 ///
 /// A reference is long — a repository, a file name and a quantisation — so the
@@ -337,11 +360,17 @@ pub fn model_field_width(available: f32, default_width: f32) -> f32 {
 ///
 /// Nothing is downloaded and no weight is read: a reference that names a file
 /// that is not here has no facts, and the dropdowns then say that the context
-/// of the model is not known yet.
-fn model_facts(spec: &str) -> Option<Facts> {
-    let path =
-        crate::download::destination_for(spec, crate::download::DestinationPolicy::default())
-            .ok()?;
+/// of the model is not known yet. The folder is the one the models are kept
+/// in, so a reference that names a repository file is looked for where the
+/// user keeps the models.
+fn model_facts(spec: &str, models_dir: &Path) -> Option<Facts> {
+    let path = crate::download::destination_for(
+        spec,
+        crate::download::DestinationPolicy {
+            models_dir: models_dir.to_path_buf(),
+        },
+    )
+    .ok()?;
     if !path.is_file() {
         return None;
     }
@@ -536,6 +565,13 @@ pub struct BarracudaApp {
     tabs: Vec<Tab>,
     /// The model reference the user types.
     model_input: String,
+    /// The folder the models are kept in, as it is typed.
+    models_dir_input: String,
+    /// The models the dropdown offers.
+    library: Vec<Entry>,
+    /// The paths of the models whose sessions were seen, so the list is read
+    /// again when a model that was downloaded appears, and not once a frame.
+    loaded_paths: Vec<String>,
     /// The context window of the next load, as it is typed.
     context_input: String,
     /// The tokens a call may produce, as they are typed.
@@ -612,7 +648,9 @@ impl BarracudaApp {
         let context_input = remembered
             .and_then(|entry| entry.context)
             .map(|context| context.to_string())
-            .unwrap_or_else(|| choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string());
+            .unwrap_or_else(|| {
+                choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string()
+            });
         let max_tokens_input = remembered
             .and_then(|entry| entry.max_tokens)
             .map(|tokens| crate::runtime::budget_to_number(tokens).to_string())
@@ -633,6 +671,13 @@ impl BarracudaApp {
         // of the settings is the one the first load is planned with.
         let reserve = crate::persist::reserve_of(&settings);
         runtime.set_reserve(reserve);
+        // The folder of the models is a setting like the reserve: it is in
+        // force before the first load, so the first load looks for its model
+        // where the user keeps the models.
+        let models_dir = crate::download::models_dir_of(settings.models_dir.as_deref());
+        runtime.set_models_dir(models_dir.clone());
+        let models_dir_input = models_dir.to_string_lossy().into_owned();
+        let library = library::entries(&settings.last_models, &settings.hidden_models, &models_dir);
         // The window holds no address of its own: it talks to the endpoint of
         // the product, at the address that endpoint really bound. When the
         // endpoint could not start there is no address, and the reason it could
@@ -672,6 +717,9 @@ impl BarracudaApp {
             selected: 0,
             tabs: Vec::new(),
             model_input,
+            models_dir_input,
+            library,
+            loaded_paths: Vec::new(),
             context_input,
             max_tokens_input,
             temperature_input,
@@ -818,7 +866,79 @@ impl BarracudaApp {
             return;
         }
         self.facts_for = spec.clone();
-        self.facts = model_facts(&spec).unwrap_or_else(Facts::unknown);
+        let dir = self.runtime.models_dir();
+        self.facts = model_facts(&spec, &dir).unwrap_or_else(Facts::unknown);
+    }
+
+    /// Reads the list of models again: the references that were saved and the
+    /// model files of the folder the models are kept in.
+    fn refresh_library(&mut self) {
+        let dir = self.runtime.models_dir();
+        self.library = library::entries(
+            &self.settings.last_models,
+            &self.settings.hidden_models,
+            &dir,
+        );
+    }
+
+    /// Takes a model out of the list.
+    ///
+    /// The file of the model is never touched: a model is expensive to fetch
+    /// and the copy on this machine may be the only one. The reference is
+    /// remembered as hidden, so the row does not come back the next time the
+    /// folder is read; a model that is opened again is in the list again.
+    fn delete_model(&mut self, reference: &str) {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return;
+        }
+        crate::persist::forget_model(&mut self.settings, reference);
+        self.refresh_library();
+        self.save_settings();
+        self.notice =
+            Some("the model was taken out of the list; its file stays on disk".to_string());
+    }
+
+    /// Makes the folder that was typed the folder the models are kept in.
+    ///
+    /// The folder is created when it is not there, so the setting is a folder
+    /// that exists before the next download looks for it. A path that cannot
+    /// be a folder is refused with the reason and nothing is written.
+    fn apply_models_dir(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            self.notice = Some("the model folder is empty".to_string());
+            return;
+        }
+        let dir = PathBuf::from(text);
+        if let Err(reason) = crate::download::prepare_models_dir(&dir) {
+            self.notice = Some(reason);
+            return;
+        }
+        self.set_models_dir(Some(dir));
+    }
+
+    /// Goes back to the folder the models are kept in by default.
+    fn use_default_models_dir(&mut self) {
+        self.set_models_dir(None);
+    }
+
+    /// Writes the folder into the settings, gives it to the runtime and reads
+    /// the list of models again.
+    ///
+    /// The models that are already on the machine are not moved: a folder is
+    /// where the models are looked for and downloaded, and the window says so
+    /// instead of pretending the files followed.
+    fn set_models_dir(&mut self, chosen: Option<PathBuf>) {
+        let dir = crate::download::models_dir_of(chosen.as_deref());
+        self.settings.models_dir = chosen;
+        self.runtime.set_models_dir(dir.clone());
+        self.models_dir_input = dir.to_string_lossy().into_owned();
+        // The facts were read for a model of another folder.
+        self.facts_for.clear();
+        self.refresh_library();
+        self.save_settings();
+        self.notice = Some(format!("the models are kept in {}", dir.display()));
     }
 
     /// Sets the defaults the facts of a model call for.
@@ -832,7 +952,11 @@ impl BarracudaApp {
         self.facts = facts;
         let remembered = crate::persist::model_settings(&self.settings, model);
         if remembered.is_none() {
-            let (context, budget) = choices::defaults(facts.native_context, facts.thinks, crate::tuning::ATTENTION_POSITION_CAP);
+            let (context, budget) = choices::defaults(
+                facts.native_context,
+                facts.thinks,
+                crate::tuning::ATTENTION_POSITION_CAP,
+            );
             self.context_input = context.to_string();
             self.max_tokens_input = budget.to_string();
         }
@@ -914,7 +1038,9 @@ impl BarracudaApp {
         self.context_input = remembered
             .and_then(|entry| entry.context)
             .map(|context| context.to_string())
-            .unwrap_or_else(|| choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string());
+            .unwrap_or_else(|| {
+                choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string()
+            });
         self.max_tokens_input = remembered
             .and_then(|entry| entry.max_tokens)
             .map(|tokens| crate::runtime::budget_to_number(tokens).to_string())
@@ -933,7 +1059,8 @@ impl BarracudaApp {
         // What the file of this model says shapes the defaults, and the
         // budget is brought below the context whatever the fields hold.
         self.facts_for = model.to_string();
-        let facts = model_facts(model).unwrap_or_else(Facts::unknown);
+        let dir = self.runtime.models_dir();
+        let facts = model_facts(model, &dir).unwrap_or_else(Facts::unknown);
         self.apply_facts(facts, model);
     }
 
@@ -975,9 +1102,10 @@ impl BarracudaApp {
 
     /// Keeps the model in the settings, so the next run starts with it.
     fn remember_model(&mut self, spec: &str) {
-        let spec = spec.to_string();
-        self.settings.last_models.retain(|model| model != &spec);
-        self.settings.last_models.push(spec);
+        crate::persist::remember_model(&mut self.settings, spec);
+        // A model that was just downloaded is in the folder now, so the list
+        // offers it.
+        self.refresh_library();
     }
 
     /// The tab of a trace, created when the trace is new.
@@ -1100,6 +1228,21 @@ impl BarracudaApp {
             let dropped = self.runtime.registry().dropped(tab.id);
             tab.summary = view_model::summarise(tab.id, &tab.events, dropped);
             tab.detail = view_model::detail_at(&tab.events, now);
+        }
+
+        // A model that was downloaded is in the folder now, so the list of
+        // models offers it. The paths of the sessions are compared with the
+        // ones that were already seen, so the folder is read again only when a
+        // model appears and never once a frame.
+        let paths: Vec<String> = self
+            .runtime
+            .reports()
+            .into_iter()
+            .filter_map(|report| report.path)
+            .collect();
+        if paths.iter().any(|path| !self.loaded_paths.contains(path)) {
+            self.loaded_paths = paths;
+            self.refresh_library();
         }
 
         changed |= self.drain_turns();
@@ -1300,6 +1443,7 @@ impl BarracudaApp {
     /// URL of the endpoint.
     fn top_panel(&mut self, ctx: &egui::Context) {
         let mut load: Option<String> = None;
+        let mut remove: Option<String> = None;
         let mut theme = self.theme;
         let mut about_open = self.about_open;
         let mut run_open = self.run_open;
@@ -1358,10 +1502,55 @@ impl BarracudaApp {
             });
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Model").color(palette.dim));
+                // The models that are on this machine are picked from a
+                // dropdown, so a model that is already here is never typed.
+                // The field beside it stays: a model that is not on this
+                // machine yet is named there, and it joins the list once it is
+                // downloaded.
                 let width = model_field_width(
                     trace_tab::field_width(ui, "Load"),
                     ui.spacing().text_edit_width,
                 );
+                let mut picked: Option<String> = None;
+                let current = self.model_input.trim().to_string();
+                let shown = self
+                    .library
+                    .iter()
+                    .find(|entry| entry.reference == current)
+                    .map(|entry| entry.label.clone())
+                    .unwrap_or_else(|| "choose a model".to_string());
+                egui::ComboBox::from_id_salt("model")
+                    .width(MODEL_DROPDOWN_WIDTH.min(width))
+                    .height(library_height(self.library.len()))
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if self.library.is_empty() {
+                            ui.label(
+                                egui::RichText::new("no model is in the list yet")
+                                    .color(palette.dim),
+                            );
+                        }
+                        for entry in &self.library {
+                            let text = if entry.on_disk {
+                                entry.label.clone()
+                            } else {
+                                format!("{} (not on this machine)", entry.label)
+                            };
+                            if ui
+                                .selectable_label(entry.reference == current, text)
+                                .clicked()
+                            {
+                                picked = Some(entry.reference.clone());
+                            }
+                        }
+                    });
+                if let Some(reference) = picked {
+                    self.model_input = reference;
+                    // A model that was loaded before shows what its last load
+                    // was asked for, so its values are not typed again.
+                    let typed = self.model_input.clone();
+                    self.fields_of_model(&typed);
+                }
                 let before = self.model_input.clone();
                 ui.add(egui::TextEdit::singleline(&mut self.model_input).desired_width(width));
                 if self.model_input != before {
@@ -1372,6 +1561,23 @@ impl BarracudaApp {
                 }
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
+                }
+                // A model is taken out of the list, never off the disk: the
+                // file is the copy the user paid for and it may be the only
+                // one there is.
+                let in_list = self
+                    .library
+                    .iter()
+                    .any(|entry| entry.reference == self.model_input.trim());
+                let mut delete = false;
+                ui.add_enabled_ui(in_list, |ui| {
+                    delete = ui
+                        .button("Delete")
+                        .on_hover_text("Take this model out of the list; the file stays on disk")
+                        .clicked();
+                });
+                if delete {
+                    remove = Some(self.model_input.trim().to_string());
                 }
             });
             if let Some(problem) = &self.settings_problem {
@@ -1390,6 +1596,9 @@ impl BarracudaApp {
         // touched while the interface is borrowed.
         if let Some(spec) = load {
             self.load(&spec);
+        }
+        if let Some(reference) = remove {
+            self.delete_model(&reference);
         }
     }
 
@@ -1505,12 +1714,62 @@ impl BarracudaApp {
                         }
                     });
                 reload = self.load_settings_section(ui, palette);
+                self.settings_section(ui, palette);
             });
         if let Some(id) = delete {
             self.delete_session(id);
         }
         if let Some(spec) = reload {
             self.load(&spec);
+        }
+    }
+
+    /// The settings of the product: where the models are kept.
+    ///
+    /// The folder is where a model is looked for and where one that is missing
+    /// is downloaded. A model that is already on the machine is never fetched
+    /// again, so a folder that holds the models the user has is a folder the
+    /// product must be told about. Changing the folder does not move a file:
+    /// the window says where the models are kept, and a model that is not in
+    /// that folder is simply not found there.
+    fn settings_section(&mut self, ui: &mut egui::Ui, palette: theme::Palette) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Settings").strong());
+        ui.label(
+            egui::RichText::new(
+                "Models are downloaded into this folder. Changing it does not move the models \
+                 that are already on this machine.",
+            )
+            .color(palette.dim)
+            .small(),
+        );
+        ui.label(egui::RichText::new("Model folder").color(palette.dim));
+        let width = ui.available_width();
+        ui.add(egui::TextEdit::singleline(&mut self.models_dir_input).desired_width(width));
+        let mut apply: Option<String> = None;
+        let mut default = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button("Use this folder")
+                .on_hover_text("Keep the models in the folder that is typed")
+                .clicked()
+            {
+                apply = Some(self.models_dir_input.clone());
+            }
+            if ui
+                .button("Default")
+                .on_hover_text("Keep the models where this product keeps them by default")
+                .clicked()
+            {
+                default = true;
+            }
+        });
+        if let Some(text) = apply {
+            self.apply_models_dir(&text);
+        }
+        if default {
+            self.use_default_models_dir();
         }
     }
 
@@ -1530,7 +1789,11 @@ impl BarracudaApp {
     ///
     /// The model that is ready is returned when the section asks for it to be
     /// loaded again.
-    fn load_settings_section(&mut self, ui: &mut egui::Ui, palette: theme::Palette) -> Option<String> {
+    fn load_settings_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: theme::Palette,
+    ) -> Option<String> {
         ui.add_space(10.0);
         ui.separator();
         ui.label(egui::RichText::new("Before loading").strong());
@@ -2328,14 +2591,14 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, drop_busy_notice, model_field_width, parse_context,
-        parse_device, parse_max_tokens, parse_temperature, parse_top_p, startup_model,
-        watched_path, window_params, write_log, BarracudaApp, ChatState, ClientTurn, Turn,
-        DEFAULT_WINDOW, DEVICE_CHOICES, MIN_WINDOW, TEMPERATURE_CHOICES, TOP_P_CHOICES,
-        WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        client_request, drain_one, drop_busy_notice, library_height, model_field_width,
+        parse_context, parse_device, parse_max_tokens, parse_temperature, parse_top_p,
+        startup_model, watched_path, window_params, write_log, BarracudaApp, ChatState, ClientTurn,
+        Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, TEMPERATURE_CHOICES,
+        TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
-    use crate::choices::{self, Facts};
     use crate::chat;
+    use crate::choices::{self, Facts};
     use crate::endpoint_client;
     use crate::persist::Settings;
     use crate::runtime::{CallEvent, LoadOptions, Runtime, SessionReport, StopReason};
@@ -3398,5 +3661,223 @@ mod tests {
             "the window dropped the tab of a trace that is gone"
         );
         assert!(app.selected < app.tabs.len());
+    }
+
+    /// A window whose settings file is a file of a directory of its own, so a
+    /// test never writes over the settings of the product.
+    fn window_in(dir: &std::path::Path, settings: Settings) -> (Arc<Runtime>, BarracudaApp) {
+        let runtime = Arc::new(Runtime::new());
+        let app = BarracudaApp::new(
+            Arc::clone(&runtime),
+            None,
+            None,
+            settings,
+            dir.join("settings.json"),
+            None,
+        );
+        (runtime, app)
+    }
+
+    /// A folder with one model in it.
+    fn folder_with_a_model(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let model = dir.join("tiny.gguf");
+        std::fs::write(&model, b"not really a model").unwrap();
+        model
+    }
+
+    #[test]
+    fn the_window_gives_the_folder_of_the_settings_to_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+
+        let (runtime, app) = window_in(dir.path(), settings);
+
+        assert_eq!(
+            runtime.models_dir(),
+            folder,
+            "a load must look for its model where the settings say"
+        );
+        assert_eq!(app.models_dir_input, folder.to_string_lossy());
+        assert_eq!(
+            app.library.len(),
+            1,
+            "the model of the folder is offered: {:?}",
+            app.library
+        );
+        assert_eq!(app.library[0].label, "tiny");
+    }
+
+    #[test]
+    fn the_folder_that_is_typed_becomes_the_folder_of_the_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("typed");
+        let model = folder_with_a_model(&folder);
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
+        let before = runtime.models_dir();
+
+        app.apply_models_dir(&folder.to_string_lossy());
+
+        assert_eq!(runtime.models_dir(), folder, "the runtime was told");
+        assert_eq!(app.settings.models_dir.as_deref(), Some(folder.as_path()));
+        assert_eq!(app.models_dir_input, folder.to_string_lossy());
+        assert!(
+            app.library
+                .iter()
+                .any(|entry| entry.reference == model.to_string_lossy()),
+            "the model of the new folder is offered: {:?}",
+            app.library
+        );
+        assert_ne!(before, folder);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_created_when_it_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("not-there-yet");
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
+
+        app.apply_models_dir(&folder.to_string_lossy());
+
+        assert!(folder.is_dir(), "the folder the user typed exists now");
+        assert_eq!(runtime.models_dir(), folder);
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_a_folder_is_refused_and_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.txt");
+        std::fs::write(&file, b"not a folder").unwrap();
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
+        let before = runtime.models_dir();
+
+        app.apply_models_dir(&file.to_string_lossy());
+
+        assert_eq!(runtime.models_dir(), before, "the folder did not change");
+        assert!(app.settings.models_dir.is_none(), "nothing was written");
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("models.txt")),
+            "the window says why: {:?}",
+            app.notice
+        );
+    }
+
+    #[test]
+    fn going_back_to_the_default_folder_forgets_the_chosen_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("chosen");
+        folder_with_a_model(&folder);
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.apply_models_dir(&folder.to_string_lossy());
+
+        app.use_default_models_dir();
+
+        assert!(app.settings.models_dir.is_none());
+        assert_eq!(runtime.models_dir(), crate::download::default_models_dir());
+        assert_eq!(
+            app.models_dir_input,
+            crate::download::default_models_dir().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_model_that_is_deleted_leaves_the_list_and_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        let model = folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (_runtime, mut app) = window_in(dir.path(), settings);
+        let reference = model.to_string_lossy().into_owned();
+        assert!(app.library.iter().any(|entry| entry.reference == reference));
+
+        app.delete_model(&reference);
+
+        assert!(
+            !app.library.iter().any(|entry| entry.reference == reference),
+            "the row is gone: {:?}",
+            app.library
+        );
+        assert!(model.is_file(), "the file of the model stays on disk");
+        assert_eq!(app.settings.hidden_models, vec![reference]);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("the model was taken out of the list; its file stays on disk")
+        );
+    }
+
+    #[test]
+    fn a_model_that_was_deleted_does_not_come_back_when_the_list_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        let model = folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (_runtime, mut app) = window_in(dir.path(), settings);
+        app.delete_model(&model.to_string_lossy());
+
+        app.refresh_library();
+
+        assert!(app.library.is_empty(), "{:?}", app.library);
+    }
+
+    #[test]
+    fn a_model_that_is_opened_again_comes_back_to_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        let model = folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (_runtime, mut app) = window_in(dir.path(), settings);
+        let reference = model.to_string_lossy().into_owned();
+        app.delete_model(&reference);
+
+        app.remember_model(&reference);
+
+        assert!(app.library.iter().any(|entry| entry.reference == reference));
+        assert!(app.settings.hidden_models.is_empty());
+    }
+
+    #[test]
+    fn a_model_that_is_not_in_the_list_cannot_be_deleted_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        let before = app.settings.hidden_models.clone();
+
+        app.delete_model("   ");
+
+        assert_eq!(app.settings.hidden_models, before, "nothing was written");
+    }
+
+    /// A popup that is cut off hides its last rows behind a scroll, and the
+    /// row that is hidden may be the model the user is looking for.
+    #[test]
+    fn the_popup_of_the_models_shows_every_model_at_once() {
+        assert!(
+            library_height(15) >= 15.0 * LIBRARY_ROW_HEIGHT,
+            "fifteen models are fifteen rows"
+        );
+        assert!(library_height(1) >= LIBRARY_ROW_HEIGHT);
+        assert!(
+            library_height(0) >= LIBRARY_ROW_HEIGHT,
+            "the note of an empty list is shown too"
+        );
+        assert!(
+            library_height(10_000) <= library_height(30) + 1.0,
+            "a library of a thousand models scrolls instead of growing without end"
+        );
     }
 }

@@ -24,6 +24,12 @@ pub struct Settings {
     pub theme: String,
     /// The model references the user opened last, newest last.
     pub last_models: Vec<String>,
+    /// The model references the user took out of the list.
+    ///
+    /// A model that is taken out of the list keeps its file: the reference is
+    /// remembered here so the row does not come back the next time the folder
+    /// is read, and it comes back only when the user opens that model again.
+    pub hidden_models: Vec<String>,
     /// Where the models are kept, when the user chose a directory.
     pub models_dir: Option<PathBuf>,
     /// The size of the window, when the product remembers it.
@@ -45,6 +51,12 @@ pub struct Settings {
 /// The list is bounded so a settings file cannot grow without end: the
 /// oldest entry is dropped when a model beyond this many is loaded.
 pub const MODEL_SETTINGS_KEPT: usize = 64;
+
+/// How many model references each list of the settings keeps.
+///
+/// Both lists are bounded so a settings file cannot grow without end: the
+/// oldest reference is dropped when a reference beyond this many is kept.
+pub const LAST_MODELS_KEPT: usize = 64;
 
 /// The devices a load may be asked to run on. A device that is not one of
 /// these is a mistake in the file, and a file that is silently discarded is a
@@ -79,6 +91,7 @@ impl Default for Settings {
         Settings {
             theme: "Dark".to_string(),
             last_models: Vec::new(),
+            hidden_models: Vec::new(),
             models_dir: None,
             window: None,
             calibration: None,
@@ -125,6 +138,37 @@ pub fn remember_model_settings(
     if settings.model_settings.len() > MODEL_SETTINGS_KEPT {
         let excess = settings.model_settings.len() - MODEL_SETTINGS_KEPT;
         settings.model_settings.drain(..excess);
+    }
+}
+
+/// Keeps a model in the list, so the next run starts with it and the
+/// dropdown offers it.
+///
+/// One model is one reference: what was opened last is the newest of the list,
+/// and a model that was taken out of the list is in the list again. The
+/// oldest reference is dropped when the list grows past [`LAST_MODELS_KEPT`].
+pub fn remember_model(settings: &mut Settings, model: &str) {
+    settings.last_models.retain(|entry| entry != model);
+    settings.last_models.push(model.to_string());
+    while settings.last_models.len() > LAST_MODELS_KEPT {
+        settings.last_models.remove(0);
+    }
+    settings.hidden_models.retain(|entry| entry != model);
+}
+
+/// Takes a model out of the list.
+///
+/// The file of the model is never touched: a model is expensive to fetch and
+/// the file on this machine may be the only copy there is. The reference is
+/// kept as hidden, so the row does not come back the next time the folder of
+/// the models is read; a model that is opened again is in the list again.
+pub fn forget_model(settings: &mut Settings, model: &str) {
+    settings.last_models.retain(|entry| entry != model);
+    if !settings.hidden_models.iter().any(|entry| entry == model) {
+        settings.hidden_models.push(model.to_string());
+    }
+    while settings.hidden_models.len() > LAST_MODELS_KEPT {
+        settings.hidden_models.remove(0);
     }
 }
 
@@ -301,6 +345,15 @@ impl Settings {
                 ),
             ),
             (
+                "hidden_models".to_string(),
+                JsonValue::Array(
+                    self.hidden_models
+                        .iter()
+                        .map(|model| JsonValue::String(model.clone()))
+                        .collect(),
+                ),
+            ),
+            (
                 "models_dir".to_string(),
                 match &self.models_dir {
                     Some(dir) => JsonValue::String(dir.to_string_lossy().into_owned()),
@@ -387,28 +440,8 @@ impl Settings {
     /// The settings as they are read from a JSON object.
     fn from_json(value: &JsonValue, path: &Path) -> Result<Settings, PersistError> {
         let theme = optional_string(value, "theme")?.unwrap_or_else(|| "Dark".to_string());
-        let last_models = match optional_member(value, "last_models")? {
-            Some(JsonValue::Array(items)) => {
-                let mut models = Vec::with_capacity(items.len());
-                for item in items {
-                    match item.as_str() {
-                        Some(text) => models.push(text.to_string()),
-                        None => return Err(PersistError::new(format!(
-                            "{}: the setting \"last_models\" holds something that is not a string",
-                            path.display()
-                        ))),
-                    }
-                }
-                models
-            }
-            Some(_) => {
-                return Err(PersistError::new(format!(
-                    "{}: the setting \"last_models\" is not a list",
-                    path.display()
-                )))
-            }
-            None => Vec::new(),
-        };
+        let last_models = string_list(value, "last_models", path)?;
+        let hidden_models = string_list(value, "hidden_models", path)?;
         let models_dir = match optional_string(value, "models_dir")? {
             Some(text) => Some(PathBuf::from(text)),
             None => None,
@@ -491,6 +524,7 @@ impl Settings {
         Ok(Settings {
             theme,
             last_models,
+            hidden_models,
             models_dir,
             window,
             calibration,
@@ -942,6 +976,36 @@ fn candidates_from_json(value: &JsonValue) -> Result<Vec<TuneCandidate>, Persist
         });
     }
     Ok(candidates)
+}
+
+/// A list of strings in the settings.
+///
+/// A list that holds something that is not a string is a mistake in the file,
+/// and a file that is silently discarded is a file that is silently
+/// overwritten, so it is reported.
+fn string_list(value: &JsonValue, key: &str, path: &Path) -> Result<Vec<String>, PersistError> {
+    match optional_member(value, key)? {
+        Some(JsonValue::Array(items)) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(text) => list.push(text.to_string()),
+                    None => {
+                        return Err(PersistError::new(format!(
+                            "{}: the setting {key:?} holds something that is not a string",
+                            path.display()
+                        )))
+                    }
+                }
+            }
+            Ok(list)
+        }
+        Some(_) => Err(PersistError::new(format!(
+            "{}: the setting {key:?} is not a list",
+            path.display()
+        ))),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// A member of an object, when it is there and is not null.

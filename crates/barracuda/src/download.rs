@@ -6,7 +6,7 @@
 //! where a model lands, calls the runner, and turns the progress of the
 //! transfer into trace events.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use qwen_sm89_runner::hf;
 use qwen_sm89_runner::model_ref::{self, ProgressSink, Source};
@@ -281,13 +281,45 @@ fn file_name(name: &str) -> Result<String, DownloadError> {
 /// runner's default — `G:\models` on this machine, overridable with
 /// `QWEN_SM89_MODELS` — so a model that is already on the machine is found and
 /// never downloaded a second time.
-fn default_models_dir() -> PathBuf {
+pub fn default_models_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("BARRACUDA_MODELS_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
     model_ref::default_models_dir()
+}
+
+/// The directory the models are kept in: the one the user chose, or the
+/// default when the user chose none.
+///
+/// A folder the user did not choose is never invented: the default is the
+/// place the models already are, so a model that is on the machine is found
+/// and never downloaded a second time.
+pub fn models_dir_of(chosen: Option<&Path>) -> PathBuf {
+    match chosen {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => default_models_dir(),
+    }
+}
+
+/// Makes a folder ready to hold the models, and says why it cannot when it
+/// cannot.
+///
+/// A folder that is not there is created, so the folder the user typed is a
+/// folder that exists before the next download looks for it. A path that is a
+/// file is refused, because it cannot hold a model.
+pub fn prepare_models_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("the model folder is empty".to_string());
+    }
+    if dir.is_file() {
+        return Err(format!(
+            "{} is a file, so it cannot hold the models",
+            dir.display()
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
 
 #[cfg(test)]

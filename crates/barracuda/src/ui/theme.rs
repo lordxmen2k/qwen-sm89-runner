@@ -155,6 +155,17 @@ const SPACING: Spacing = Spacing {
     interact_size: (40.0, 20.0),
 };
 
+/// How tall an area may be on the frame it first appears.
+///
+/// A popup is an area, and an area keeps the size it was given on its first
+/// frame: the contents of that frame are laid out inside it, and the size the
+/// contents take becomes the size of every frame after it. A popup that is
+/// bounded here can therefore never grow into a list that is taller than this,
+/// whatever maximum height its dropdown asks for. The dropdowns of the product
+/// ask for the height of their own list, so the bound has to be above every
+/// list they show; a list that is longer than this scrolls.
+pub(crate) const POPUP_AREA_HEIGHT: f32 = 1200.0;
+
 /// What a theme application changed, so that the caller can log it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeApplied {
@@ -223,6 +234,9 @@ fn style_for(palette: &Palette, theme: Theme) -> egui::Style {
     style.spacing.item_spacing = egui::vec2(SPACING.item_spacing.0, SPACING.item_spacing.1);
     style.spacing.button_padding = egui::vec2(SPACING.button_padding.0, SPACING.button_padding.1);
     style.spacing.interact_size = egui::vec2(SPACING.interact_size.0, SPACING.interact_size.1);
+    // A popup is bounded by this on the frame it first appears, and it keeps
+    // that size for good: see `POPUP_AREA_HEIGHT`.
+    style.spacing.default_area_size.y = POPUP_AREA_HEIGHT;
     style.visuals = visuals_for(palette, theme == Theme::Dark);
     style
 }
@@ -429,6 +443,26 @@ mod tests {
         let heading = style.text_styles.get(&TextStyle::Heading).unwrap();
         assert_eq!(heading.size, 20.0);
         assert_eq!(style.spacing.item_spacing, egui::vec2(8.0, 6.0));
+    }
+
+    /// A popup is an area, and an area keeps the size it was given on its
+    /// first frame. That first frame is bounded by `default_area_size`, so a
+    /// popup whose list is taller than that can never grow into its list,
+    /// whatever maximum height its dropdown asks for: the rows past the bound
+    /// stay behind a scroll for ever.
+    #[test]
+    fn a_popup_may_be_as_tall_as_the_list_it_shows() {
+        for (choice, theme) in [
+            (ThemeChoice::Dark, Theme::Dark),
+            (ThemeChoice::Light, Theme::Light),
+        ] {
+            let style = style_for(&palette(choice), theme);
+            assert!(
+                style.spacing.default_area_size.y >= POPUP_AREA_HEIGHT,
+                "{choice:?}: a popup is bounded by {} on its first frame",
+                style.spacing.default_area_size.y
+            );
+        }
     }
 
     #[test]

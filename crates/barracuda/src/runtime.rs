@@ -5,6 +5,7 @@
 //! worker does the work and reports every step of it as an event.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -431,6 +432,7 @@ pub struct Runtime {
     registry: TraceRegistry,
     policy: BackendPolicy,
     reserve: Mutex<OsReserve>,
+    models_dir: Mutex<PathBuf>,
     sessions: Mutex<HashMap<TraceId, Session>>,
 }
 
@@ -481,6 +483,7 @@ impl Runtime {
             registry: TraceRegistry::new(),
             policy,
             reserve: Mutex::new(reserve),
+            models_dir: Mutex::new(download::default_models_dir()),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -496,6 +499,21 @@ impl Runtime {
     /// never reads a reserve that changed under it.
     pub fn set_reserve(&self, reserve: OsReserve) {
         *self.reserve_lock() = reserve;
+    }
+
+    /// The folder the models are kept in: where a model is looked for and
+    /// where one that is missing is downloaded.
+    pub fn models_dir(&self) -> PathBuf {
+        self.models_dir_lock().clone()
+    }
+
+    /// The folder the sessions that start from now on use.
+    ///
+    /// A session takes the folder that was in force when it started, so a
+    /// load that is already running is never pointed at another folder under
+    /// its feet.
+    pub fn set_models_dir(&self, dir: PathBuf) {
+        *self.models_dir_lock() = dir;
     }
 
     /// The registry every trace of this runtime lives in.
@@ -530,6 +548,7 @@ impl Runtime {
             report: Arc::clone(&report),
             policy: self.policy,
             reserve: self.reserve(),
+            models_dir: self.models_dir(),
             spec: spec.to_string(),
             options,
         };
@@ -769,6 +788,14 @@ impl Runtime {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+
+    /// Lock the folder of the models, taking the poison with it.
+    fn models_dir_lock(&self) -> MutexGuard<'_, PathBuf> {
+        match self.models_dir.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
 }
 
 impl Default for Runtime {
@@ -785,6 +812,9 @@ struct Worker {
     report: Arc<Mutex<SessionReport>>,
     policy: BackendPolicy,
     reserve: OsReserve,
+    /// The folder the model of this session is looked for in and downloaded
+    /// into. It is the folder that was in force when the session started.
+    models_dir: PathBuf,
     spec: String,
     /// What was asked for before the load.
     options: LoadOptions,
@@ -909,8 +939,10 @@ impl Worker {
 
         // The model is acquired here: a file that is on the machine is used as
         // it is, and anything else is downloaded, with its progress in the
-        // trace.
-        let policy = DestinationPolicy::default();
+        // trace. The folder is the one the session started with.
+        let policy = DestinationPolicy {
+            models_dir: self.models_dir.clone(),
+        };
         let acquired = match download::acquire(&spec, &policy, &mut NullSink, &self.handle) {
             Ok(acquired) => acquired,
             // The acquisition already reported the reason in the trace.
