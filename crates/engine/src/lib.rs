@@ -1,6 +1,7 @@
 pub mod error;
 pub mod expert_cache;
 pub mod moe;
+pub mod qwen4exp;
 pub mod residency;
 pub mod sample;
 

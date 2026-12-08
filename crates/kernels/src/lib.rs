@@ -377,6 +377,20 @@ pub trait Backend {
         Err(Self::unimplemented("silu"))
     }
 
+    /// `out[i] = 1 / (1 + exp(-x[i]))` for `len` f32 elements.
+    ///
+    /// The injection weights of a hyper-connection are turned into scatter
+    /// weights centred on one with this, so that a zero injection is a plain
+    /// residual add.
+    fn sigmoid(
+        &self,
+        _x: &Self::Buf,
+        _len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("sigmoid"))
+    }
+
     /// `out[i] = (1 / streams) * Σ_s x[s * stream_len + i]` for `streams`
     /// streams of `stream_len` f32 elements: the collapse of the parallel
     /// residual streams of a hyper-connection.

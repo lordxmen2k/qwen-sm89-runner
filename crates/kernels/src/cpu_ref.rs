@@ -602,6 +602,15 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn sigmoid(&self, x: &CpuBuf, len: usize, out: &mut CpuBuf) -> Result<(), KernelError> {
+        x.need("sigmoid x", len * 4)?;
+        out.need("sigmoid out", len * 4)?;
+        for i in 0..len {
+            out.set_f32(i, 1.0 / (1.0 + (-x.f32_at(i)).exp()));
+        }
+        Ok(())
+    }
+
     fn stream_mean(
         &self,
         x: &CpuBuf,
