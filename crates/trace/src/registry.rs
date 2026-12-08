@@ -185,6 +185,47 @@ impl TraceRegistry {
             .collect()
     }
 
+    /// Removes a trace and everything it holds, and says whether the trace
+    /// was there.
+    ///
+    /// A handle that outlives its trace writes nothing afterwards and never
+    /// brings the trace back: the events of a trace that was removed are gone
+    /// for good. The ids that were handed out are never handed out again, so a
+    /// trace that is removed and one that is new can never be confused.
+    ///
+    /// The subscribers are told once, after the trace is gone and with the
+    /// lock released, exactly as an event is announced.
+    pub fn remove(&self, id: TraceId) -> bool {
+        let senders = {
+            let mut state = lock(&self.state);
+            let before = state.traces.len();
+            state.traces.retain(|(tid, _)| *tid != id);
+            if state.traces.len() == before {
+                return false;
+            }
+            state.subscribers.clone()
+        };
+
+        let update = TraceUpdate::Closed { id };
+        let mut dropped = 0u64;
+        let mut disconnected: Vec<usize> = Vec::new();
+        for (index, sender) in senders.iter().enumerate() {
+            match sender.try_send(update.clone()) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => dropped += 1,
+                Err(TrySendError::Disconnected(_)) => disconnected.push(index),
+            }
+        }
+        if dropped > 0 || !disconnected.is_empty() {
+            let mut state = lock(&self.state);
+            state.dropped_notifications += dropped;
+            for index in disconnected.into_iter().rev() {
+                state.subscribers.remove(index);
+            }
+        }
+        true
+    }
+
     /// The events of a trace that are strictly newer than `from_seq`.
     pub fn events_since(&self, id: TraceId, from_seq: u64) -> Vec<Event> {
         let state = lock(&self.state);
