@@ -169,9 +169,13 @@ fn expert_slice<'s>(
     name: &str,
 ) -> Result<&'s [u8], EngineError> {
     let at = expert * bytes;
-    host.get(at..at + bytes).ok_or_else(|| {
-        EngineError::UnsupportedShape(format!("expert {expert} is outside {name}"))
-    })
+    host.get(at..at + bytes)
+        .ok_or_else(|| EngineError::UnsupportedShape(format!("expert {expert} is outside {name}")))
+}
+
+/// The bytes of a list of f32 values, as the device reads them.
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// The layout of one expert of a mixture-of-experts layer.
@@ -195,6 +199,26 @@ fn expert_layout(
         down: down_at,
         total: down_at + down_bytes,
     })
+}
+
+/// The least common multiple of two block sizes.
+///
+/// A slot of the slab of experts is read by one kernel per projection, and
+/// each kernel reads whole blocks of its own type, so a slot has to start on a
+/// boundary every type of the layout agrees on. A real model mixes types --
+/// the down projection of a Q4_K_M model is Q6_K -- and 144 and 210 do not
+/// divide each other.
+fn lcm(a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        let rest = x % y;
+        x = y;
+        y = rest;
+    }
+    a / x * b
 }
 
 /// Splits the budget of a device between the weights that stream and the
@@ -321,6 +345,16 @@ struct Scratch<B: Backend> {
     expert_out: B::Buf,
     /// One value: the gate of the shared expert.
     scalar: B::Buf,
+    /// The gate projection of every routed expert, one after the other.
+    moe_gate: B::Buf,
+    /// The up projection of every routed expert.
+    moe_up: B::Buf,
+    /// The SwiGLU of every routed expert.
+    moe_tmp: B::Buf,
+    /// The down projection of every routed expert.
+    moe_down: B::Buf,
+    /// The routing weight of every routed expert.
+    moe_weights: B::Buf,
 }
 
 /// What a device may hold of a model.
@@ -471,22 +505,36 @@ impl<B: Backend> Engine<B> {
 
         // One expert of every mixture-of-experts layer has to fit whatever the
         // device may hold of experts: no eviction can make room for an expert
-        // that is larger than the whole budget.
+        // that is larger than the whole budget. The largest expert is also the
+        // size of a slot of the slab the experts live in, and every expert of
+        // the model is what a cache without a budget has to hold.
+        let mut slot_bytes = 0usize;
+        let mut all_expert_bytes = 0usize;
         for (i, layer) in map.layers.iter().enumerate() {
             let Some(moe) = &layer.moe else {
                 continue;
             };
-            let layout = expert_layout(
-                &index.get(&moe.gate_experts)?,
-                &index.get(&moe.up_experts)?,
-                &index.get(&moe.down_experts)?,
-                moe,
-            )?;
+            let gate_meta = index.get(&moe.gate_experts)?;
+            let up_meta = index.get(&moe.up_experts)?;
+            let down_meta = index.get(&moe.down_experts)?;
+            let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
+            // A slot holds one expert of this layer and starts on a boundary
+            // every projection of it can be read from.
+            let slot = align_up(
+                layout.total,
+                lcm(
+                    lcm(gate_meta.ty.type_size(), up_meta.ty.type_size()),
+                    down_meta.ty.type_size(),
+                ),
+            );
+            slot_bytes = slot_bytes.max(slot);
+            all_expert_bytes =
+                all_expert_bytes.saturating_add(slot.saturating_mul(cfg.expert_count.unwrap_or(0)));
             if let Some(budget) = expert_budget {
-                if layout.total > budget {
+                if slot > budget {
                     return Err(EngineError::WeightTooLarge {
                         name: format!("one expert of layer {i}"),
-                        bytes: layout.total,
+                        bytes: slot,
                         budget,
                     });
                 }
@@ -509,6 +557,10 @@ impl<B: Backend> Engine<B> {
             .max(cfg.expert_ffn_length.unwrap_or(0))
             .max(cfg.shared_expert_ffn_length.unwrap_or(0));
         let experts = cfg.expert_count.unwrap_or(0);
+        // The routed experts of a layer are computed together. A model without
+        // experts still allocates one slot, so no buffer is ever empty.
+        let used = cfg.expert_used_count.unwrap_or(0).max(1);
+        let expert_width = cfg.expert_ffn_length.unwrap_or(0).max(1);
 
         let scratch = Scratch {
             x: backend.alloc(h * 4)?,
@@ -527,6 +579,15 @@ impl<B: Backend> Engine<B> {
             router: backend.alloc(experts * 4)?,
             expert_out: backend.alloc(h * 4)?,
             scalar: backend.alloc(4)?,
+            // The routed experts of a layer are computed together, so their
+            // activations sit one after the other: `used` blocks of `width`
+            // floats for the gate, the up and the SwiGLU, and of `h` floats
+            // for the down projection.
+            moe_gate: backend.alloc(used * expert_width * 4)?,
+            moe_up: backend.alloc(used * expert_width * 4)?,
+            moe_tmp: backend.alloc(used * expert_width * 4)?,
+            moe_down: backend.alloc(used * h * 4)?,
+            moe_weights: backend.alloc(used * 4)?,
         };
 
         Ok(Engine {
@@ -536,7 +597,7 @@ impl<B: Backend> Engine<B> {
             cfg: cfg.clone(),
             map: map.clone(),
             residency: Residency::new(weight_budget),
-            experts: Experts::new(expert_budget),
+            experts: Experts::new(expert_budget, slot_bytes, all_expert_bytes),
             k_cache,
             v_cache,
             ctx,
@@ -935,13 +996,14 @@ impl<B: Backend> Engine<B> {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let route = crate::moe::route(&scores, used, cfg.expert_weights_scale);
+        let used_count = route.experts.len();
 
         // The experts a token routes to. The weights of a layer are far too
         // large to hold for a model that does not fit, and only a few of them
         // are ever used, so each expert the routing picks is copied from the
-        // file straight into a buffer of its own -- gathering them into a
-        // staging vector on the host first would copy every byte twice, and for
-        // a real model that is a gigabyte a token.
+        // file straight into a slot of the slab the device keeps -- gathering
+        // them into a staging vector on the host first would copy every byte
+        // twice, and for a real model that is a gigabyte a token.
         let gate_meta = self.index.get(&moe.gate_experts)?;
         let up_meta = self.index.get(&moe.up_experts)?;
         let down_meta = self.index.get(&moe.down_experts)?;
@@ -955,70 +1017,89 @@ impl<B: Backend> Engine<B> {
         let up_host = host_bytes(&self.model, &self.index, &moe.up_experts)?;
         let down_host = host_bytes(&self.model, &self.index, &moe.down_experts)?;
 
-        let mut accumulated = false;
-        for (slot, expert) in route.experts.iter().enumerate() {
+        // Every routed expert gets its slot, and the three projections of the
+        // experts are then read by one launch each: the offsets of the experts
+        // in the slab are handed to a gather, which is what takes a layer from
+        // a launch per expert down to a launch per projection.
+        let mut gate_offsets: Vec<u64> = Vec::with_capacity(used_count);
+        let mut up_offsets: Vec<u64> = Vec::with_capacity(used_count);
+        let mut down_offsets: Vec<u64> = Vec::with_capacity(used_count);
+        for expert in route.experts.iter() {
             let gate = expert_slice(gate_host, *expert, gate_bytes, &moe.gate_experts)?;
             let up = expert_slice(up_host, *expert, up_bytes, &moe.up_experts)?;
             let down = expert_slice(down_host, *expert, down_bytes, &moe.down_experts)?;
 
-            let buf = self.experts.take(backend, layer, *expert, layout.total, |buf| {
-                backend.upload_at(buf, layout.gate, gate)?;
-                backend.upload_at(buf, layout.up, up)?;
-                backend.upload_at(buf, layout.down, down)?;
-                Ok(())
-            })?;
-
-            backend.gemv_at(
-                gate_meta.ty,
-                buf,
-                layout.gate,
-                width,
-                h,
-                &self.scratch.xb,
-                &mut self.scratch.gate,
-            )?;
-            backend.gemv_at(
-                up_meta.ty,
-                buf,
-                layout.up,
-                width,
-                h,
-                &self.scratch.xb,
-                &mut self.scratch.up,
-            )?;
-            backend.silu_mul(
-                &self.scratch.gate,
-                &self.scratch.up,
-                width,
-                &mut self.scratch.gate_tmp,
-            )?;
-            backend.gemv_at(
-                down_meta.ty,
-                buf,
-                layout.down,
-                h,
-                width,
-                &self.scratch.gate_tmp,
-                &mut self.scratch.expert_out,
-            )?;
-            let weight = route.weights[slot];
-            if accumulated {
-                backend.axpy(
-                    weight,
-                    &self.scratch.expert_out,
-                    &mut self.scratch.ffn_out,
-                    h,
-                )?;
-            } else {
-                backend.scale(
-                    weight,
-                    &self.scratch.expert_out,
-                    h,
-                    &mut self.scratch.ffn_out,
-                )?;
-                accumulated = true;
-            }
+            let slot = self
+                .experts
+                .take(backend, layer, *expert, layout.total, |buf, at| {
+                    backend.upload_at(buf, at + layout.gate, gate)?;
+                    backend.upload_at(buf, at + layout.up, up)?;
+                    backend.upload_at(buf, at + layout.down, down)?;
+                    Ok(())
+                })?;
+            gate_offsets.push((slot + layout.gate) as u64);
+            up_offsets.push((slot + layout.up) as u64);
+            down_offsets.push((slot + layout.down) as u64);
         }
+        let slab = self.experts.slab().ok_or_else(|| {
+            EngineError::MissingTensor("the slab of the experts is not there".to_string())
+        })?;
+        self.backend.upload(
+            &mut self.scratch.moe_weights,
+            &f32_bytes(&route.weights[..used_count]),
+        )?;
+
+        // The gate and the up projection are both computed from the one
+        // activation of the token, so every expert reads the same vector. The
+        // down projection is computed from the SwiGLU output of each expert,
+        // so each of them reads its own: that is what the stride says.
+        self.backend.gemv_gather(
+            gate_meta.ty,
+            slab,
+            &gate_offsets,
+            width,
+            h,
+            used_count,
+            0,
+            &self.scratch.xb,
+            &mut self.scratch.moe_gate,
+        )?;
+        self.backend.gemv_gather(
+            up_meta.ty,
+            slab,
+            &up_offsets,
+            width,
+            h,
+            used_count,
+            0,
+            &self.scratch.xb,
+            &mut self.scratch.moe_up,
+        )?;
+        self.backend.silu_mul(
+            &self.scratch.moe_gate,
+            &self.scratch.moe_up,
+            used_count * width,
+            &mut self.scratch.moe_tmp,
+        )?;
+        self.backend.gemv_gather(
+            down_meta.ty,
+            slab,
+            &down_offsets,
+            h,
+            width,
+            used_count,
+            width,
+            &self.scratch.moe_tmp,
+            &mut self.scratch.moe_down,
+        )?;
+        self.backend.weighted_sum(
+            &self.scratch.moe_down,
+            &self.scratch.moe_weights,
+            h,
+            used_count,
+            &mut self.scratch.ffn_out,
+        )?;
+        let accumulated = true;
 
         // The shared expert, when the model has one, runs for every token.
         if let (Some(gate_input), Some(gate), Some(up), Some(down)) = (
@@ -1027,10 +1108,7 @@ impl<B: Backend> Engine<B> {
             &moe.shared_up,
             &moe.shared_down,
         ) {
-            let shared_width = self
-                .index
-                .get(gate)?
-                .rows;
+            let shared_width = self.index.get(gate)?.rows;
             {
                 let meta = self.index.get(gate_input)?;
                 let host = host_bytes(&self.model, &self.index, gate_input)?;
@@ -1132,8 +1210,16 @@ mod slab_tests {
         assert_eq!(align_up(1, 34), 34);
         assert_eq!(align_up(34, 34), 34, "a whole block is left alone");
         assert_eq!(align_up(35, 34), 68);
-        assert_eq!(align_up(32768, 34), 32776, "the offset that broke a real model");
-        assert_eq!(align_up(7, 1), 7, "a type of one byte per element aligns to itself");
+        assert_eq!(
+            align_up(32768, 34),
+            32776,
+            "the offset that broke a real model"
+        );
+        assert_eq!(
+            align_up(7, 1),
+            7,
+            "a type of one byte per element aligns to itself"
+        );
     }
 
     #[test]

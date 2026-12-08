@@ -11,7 +11,11 @@ use quant::GgmlType;
 #[derive(Debug, Error)]
 pub enum KernelError {
     #[error("buffer {name} has {got} bytes, expected {want}")]
-    BadSize { name: &'static str, got: usize, want: usize },
+    BadSize {
+        name: &'static str,
+        got: usize,
+        want: usize,
+    },
     #[error("quant error: {0}")]
     Quant(#[from] quant::QuantError),
     #[error("backend error: {0}")]
@@ -90,17 +94,17 @@ impl RopeParams {
             .checked_mul(self.head_dim)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| {
-                KernelError::Backend("rope: the head count and head width do not fit in a usize".into())
+                KernelError::Backend(
+                    "rope: the head count and head width do not fit in a usize".into(),
+                )
             })
     }
 
     /// How many pairs are rotated, which is how many threads the kernel needs.
     pub(crate) fn pairs(&self) -> Result<usize, KernelError> {
-        self.heads
-            .checked_mul(self.rope_dim / 2)
-            .ok_or_else(|| {
-                KernelError::Backend("rope: the pair count does not fit in a usize".into())
-            })
+        self.heads.checked_mul(self.rope_dim / 2).ok_or_else(|| {
+            KernelError::Backend("rope: the pair count does not fit in a usize".into())
+        })
     }
 }
 
@@ -125,8 +129,7 @@ pub trait Backend {
     /// A copy that would run past the end of the buffer is refused and writes
     /// nothing: a buffer of the wrong size must never be written out of
     /// bounds.
-    fn upload_at(&self, dst: &mut Self::Buf, offset: usize, src: &[u8])
-        -> Result<(), KernelError>;
+    fn upload_at(&self, dst: &mut Self::Buf, offset: usize, src: &[u8]) -> Result<(), KernelError>;
 
     /// Compute `y = W·x` for the `rows × cols` block of the weight tensor `w`
     /// that starts `offset` BYTES into `w`.
@@ -165,6 +168,55 @@ pub trait Backend {
     ) -> Result<(), KernelError> {
         self.gemv_at(ty, w, 0, rows, cols, x, y)
     }
+
+    /// Compute `y[e * rows + r] = W_e[r]·x_e` for `count` matrices of
+    /// `rows × cols` weights that all live in `w`.
+    ///
+    /// The matrices are named by `offsets`: `count` byte offsets into `w`, one
+    /// per matrix, each a whole number of blocks of the type away from the
+    /// start of the buffer. This is the shape a mixture-of-experts layer has:
+    /// the experts a token routes to are not neighbours in the buffer, and
+    /// computing all of them in one launch is what keeps a token from paying a
+    /// launch per expert.
+    ///
+    /// The offsets are host values: the backend checks them against `w` before
+    /// it launches anything, so a matrix that is not inside the buffer is
+    /// refused rather than read by a kernel. `y` holds `count * rows` floats.
+    ///
+    /// `x_stride` is the distance in elements between the vector of one matrix
+    /// and the vector of the next: matrix `e` reads `x` from element
+    /// `e * x_stride`. A stride of `cols` gives every matrix its own vector --
+    /// the down projection of a mixture-of-experts layer, whose input is the
+    /// SwiGLU output of every routed expert, one after the other. A stride of
+    /// zero gives them all the same vector -- the gate and up projections,
+    /// which are all computed from the one activation of the token. `x` must
+    /// hold `cols + (count - 1) * x_stride` floats, and an input that is
+    /// shorter is refused.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_gather(
+        &self,
+        ty: GgmlType,
+        w: &Self::Buf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        x_stride: usize,
+        x: &Self::Buf,
+        y: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    /// `out[i] = Σ_e weights[e] * inputs[e * len + i]` for `count` lists of
+    /// `len` f32 elements: the routed experts of a layer, each with the weight
+    /// the router gave it.
+    fn weighted_sum(
+        &self,
+        inputs: &Self::Buf,
+        weights: &Self::Buf,
+        len: usize,
+        count: usize,
+        out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
 
     /// `y[i] += alpha * x[i]` for `len` f32 elements, so an expert output can
     /// be accumulated with its routing weight.
@@ -260,8 +312,13 @@ pub trait Backend {
         len: usize,
         out: &mut Self::Buf,
     ) -> Result<(), KernelError>;
-    fn add(&self, a: &Self::Buf, b: &Self::Buf, len: usize, out: &mut Self::Buf)
-        -> Result<(), KernelError>;
+    fn add(
+        &self,
+        a: &Self::Buf,
+        b: &Self::Buf,
+        len: usize,
+        out: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
     fn argmax(&self, x: &Self::Buf, len: usize) -> Result<u32, KernelError>;
     fn sync(&self) -> Result<(), KernelError>;
 
@@ -379,4 +436,3 @@ pub(crate) fn gemv_at_layout(
     }
     Ok(GemvLayout { row_bytes, need })
 }
-

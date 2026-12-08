@@ -15,7 +15,9 @@ pub struct CpuBuf {
 
 impl CpuBuf {
     pub fn new(bytes: usize) -> Self {
-        CpuBuf { bytes: vec![0u8; bytes] }
+        CpuBuf {
+            bytes: vec![0u8; bytes],
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -47,7 +49,11 @@ impl CpuBuf {
 
     fn need(&self, name: &'static str, want: usize) -> Result<(), KernelError> {
         if self.bytes.len() < want {
-            Err(KernelError::BadSize { name, got: self.bytes.len(), want })
+            Err(KernelError::BadSize {
+                name,
+                got: self.bytes.len(),
+                want,
+            })
         } else {
             Ok(())
         }
@@ -129,13 +135,11 @@ impl Backend for CpuRefBackend {
 
     fn upload_at(&self, dst: &mut CpuBuf, offset: usize, src: &[u8]) -> Result<(), KernelError> {
         let len = dst.bytes.len();
-        let end = offset
-            .checked_add(src.len())
-            .ok_or(KernelError::BadSize {
-                name: "upload_at",
-                got: src.len(),
-                want: len,
-            })?;
+        let end = offset.checked_add(src.len()).ok_or(KernelError::BadSize {
+            name: "upload_at",
+            got: src.len(),
+            want: len,
+        })?;
         let target = dst.bytes.get_mut(offset..end).ok_or(KernelError::BadSize {
             name: "upload_at",
             got: end,
@@ -168,15 +172,7 @@ impl Backend for CpuRefBackend {
         x: &CpuBuf,
         y: &mut CpuBuf,
     ) -> Result<(), KernelError> {
-        let layout = gemv_at_layout(
-            ty,
-            w.len(),
-            offset,
-            rows,
-            cols,
-            x.len(),
-            y.len(),
-        )?;
+        let layout = gemv_at_layout(ty, w.len(), offset, rows, cols, x.len(), y.len())?;
 
         // The weight block is a window into the tensor, not a copy of it: the
         // host bytes are sliced at the byte offset, exactly the way the CUDA
@@ -191,6 +187,111 @@ impl Backend for CpuRefBackend {
                 acc += row[c] * x.f32_at(c);
             }
             y.set_f32(r, acc);
+        }
+        Ok(())
+    }
+
+    /// The gathered form: one matrix per offset, each against its own vector.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_gather(
+        &self,
+        ty: GgmlType,
+        w: &CpuBuf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        x_stride: usize,
+        x: &CpuBuf,
+        y: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if offsets.len() < count {
+            return Err(KernelError::BadSize {
+                name: "gemv_gather offsets",
+                got: offsets.len(),
+                want: count,
+            });
+        }
+        y.need("gemv_gather y", count * rows * 4)?;
+        // Matrix `e` reads its vector from element `e * x_stride`, so the last
+        // one reads up to `cols + (count - 1) * x_stride`.
+        let x_want = cols
+            .checked_add(
+                (count - 1)
+                    .checked_mul(x_stride)
+                    .ok_or(KernelError::BadSize {
+                        name: "gemv_gather x",
+                        got: x.len(),
+                        want: usize::MAX,
+                    })?,
+            )
+            .ok_or(KernelError::BadSize {
+                name: "gemv_gather x",
+                got: x.len(),
+                want: usize::MAX,
+            })?;
+        x.need("gemv_gather x", x_want * 4)?;
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        let src = w.as_bytes();
+        let mut row = vec![0.0f32; cols];
+        for e in 0..count {
+            let offset = offsets[e] as usize;
+            // A matrix that does not lie inside the buffer is refused here,
+            // before a single byte of it is read.
+            let end = offset
+                .checked_add(rows * row_bytes)
+                .ok_or(KernelError::BadSize {
+                    name: "gemv_gather weights",
+                    got: w.len(),
+                    want: usize::MAX,
+                })?;
+            if end > w.len() {
+                return Err(KernelError::BadSize {
+                    name: "gemv_gather weights",
+                    got: w.len(),
+                    want: end,
+                });
+            }
+            let x_at = e * x_stride;
+            for r in 0..rows {
+                let at = offset + r * row_bytes;
+                dequantize(ty, &src[at..at + row_bytes], &mut row)?;
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += row[c] * x.f32_at(x_at + c);
+                }
+                y.set_f32(e * rows + r, acc);
+            }
+        }
+        Ok(())
+    }
+
+    fn weighted_sum(
+        &self,
+        inputs: &CpuBuf,
+        weights: &CpuBuf,
+        len: usize,
+        count: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let want = len
+            .checked_mul(count)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                KernelError::Backend("weighted_sum: the length does not fit in a usize".into())
+            })?;
+        inputs.need("weighted_sum inputs", want)?;
+        weights.need("weighted_sum weights", count * 4)?;
+        out.need("weighted_sum out", len * 4)?;
+        for i in 0..len {
+            let mut acc = 0.0f32;
+            for e in 0..count {
+                acc += weights.f32_at(e) * inputs.f32_at(e * len + i);
+            }
+            out.set_f32(i, acc);
         }
         Ok(())
     }
@@ -416,13 +517,7 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
-    fn add(
-        &self,
-        a: &CpuBuf,
-        b: &CpuBuf,
-        len: usize,
-        out: &mut CpuBuf,
-    ) -> Result<(), KernelError> {
+    fn add(&self, a: &CpuBuf, b: &CpuBuf, len: usize, out: &mut CpuBuf) -> Result<(), KernelError> {
         a.need("add a", len * 4)?;
         b.need("add b", len * 4)?;
         out.need("add out", len * 4)?;

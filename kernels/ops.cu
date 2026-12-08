@@ -399,6 +399,43 @@ extern "C" __global__ void add(
     out[i] = a[i] + b[i];
 }
 
+// y[i] += alpha * x[i], in one launch. `y` is read and written by the same
+// thread, so it is a plain pointer and not a read-only one: the `add` kernel
+// above reads its inputs through the read-only cache, which is not coherent
+// with the writes of the same kernel, and an accumulation cannot use it.
+extern "C" __global__ void axpy(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned int len,
+    float alpha)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    y[i] += alpha * x[i];
+}
+
+// out[i] = sum over the experts of weights[e] * in[e * len + i]: the routed
+// experts of a layer, each with the weight the router gave it, in one launch.
+extern "C" __global__ void weighted_sum(
+    const float* __restrict__ in,
+    const float* __restrict__ weights,
+    float* __restrict__ out,
+    unsigned int len,
+    unsigned int count)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    float acc = 0.0f;
+    for (unsigned int e = 0; e < count; ++e) {
+        acc += weights[e] * in[(size_t)e * len + i];
+    }
+    out[i] = acc;
+}
+
 // ----------------------------------------------------------------- kv_write
 
 extern "C" __global__ void kv_write_f16(

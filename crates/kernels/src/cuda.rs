@@ -34,6 +34,23 @@ const KERNEL_NAMES: &[&str] = &[
     "gemv_iq4_xs",
     "gemv_iq3_xxs",
     "gemv_iq3_s",
+    "gemv_gather_f32",
+    "gemv_gather_f16",
+    "gemv_gather_bf16",
+    "gemv_gather_q4_0",
+    "gemv_gather_q4_1",
+    "gemv_gather_q5_0",
+    "gemv_gather_q5_1",
+    "gemv_gather_q8_0",
+    "gemv_gather_q2_k",
+    "gemv_gather_q3_k",
+    "gemv_gather_q4_k",
+    "gemv_gather_q5_k",
+    "gemv_gather_q6_k",
+    "gemv_gather_iq4_nl",
+    "gemv_gather_iq4_xs",
+    "gemv_gather_iq3_xxs",
+    "gemv_gather_iq3_s",
     "gather_f32",
     "gather_f16",
     "gather_bf16",
@@ -59,6 +76,8 @@ const KERNEL_NAMES: &[&str] = &[
     "softmax_inplace",
     "silu_mul",
     "add",
+    "axpy",
+    "weighted_sum",
     "kv_write_f16",
 ];
 
@@ -137,18 +156,6 @@ impl Drop for CudaBuf {
     }
 }
 
-/// The temporary buffers `axpy` needs. The device has no fused `y += alpha * x`
-/// kernel, so the operation is composed from the committed ones and needs two
-/// temporaries. They are kept between calls so that a mixture-of-experts loop
-/// does not hit the device allocator once per expert.
-#[derive(Default)]
-struct AxpyScratch {
-    /// `alpha * x`.
-    scaled: Option<CudaBuf>,
-    /// `alpha * x + y`.
-    sum: Option<CudaBuf>,
-}
-
 pub struct CudaBackend {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
@@ -158,8 +165,8 @@ pub struct CudaBackend {
     /// The device bytes this backend holds right now. Every `CudaBuf` holds a
     /// handle on it, so a buffer that is dropped takes its bytes back out.
     allocated: Arc<AtomicUsize>,
-    /// The scratch buffers `axpy` composes its two steps with.
-    scratch: Mutex<AxpyScratch>,
+    /// The buffer the offsets of a gather are copied into, kept between calls.
+    gather_scratch: Mutex<Option<CudaBuf>>,
     /// What this backend measured. The counters are taken, never estimated,
     /// and a reader who wants a measurement of one run calls
     /// [`Backend::reset_stats`] before it.
@@ -213,8 +220,9 @@ impl CudaBackend {
 
         let mut modules = Vec::new();
         for file in &files {
-            let text = std::fs::read_to_string(file)
-                .map_err(|e| KernelError::Backend(format!("cannot read {}: {e}", file.display())))?;
+            let text = std::fs::read_to_string(file).map_err(|e| {
+                KernelError::Backend(format!("cannot read {}: {e}", file.display()))
+            })?;
             // cudarc 0.19 exposes PTX loading only through its nvrtc `Ptx`
             // type; `from_src` does not compile anything, it just carries the
             // text to cuModuleLoadData, so no nvrtc library is needed at
@@ -249,7 +257,7 @@ impl CudaBackend {
             modules,
             funcs,
             allocated: Arc::new(AtomicUsize::new(0)),
-            scratch: Mutex::new(AxpyScratch::default()),
+            gather_scratch: Mutex::new(None),
             stats: Mutex::new(BackendStats::default()),
         })
     }
@@ -397,31 +405,6 @@ impl CudaBackend {
             .map_err(|e| KernelError::Backend(format!("launch vecadd_scale n={n}: {e}")))
     }
 
-    /// `out[i] = a[i] + b[i]`, the committed `add` kernel. The three buffers
-    /// must be different ones: the kernel reads its inputs through the
-    /// read-only cache, which is not coherent with the writes of the same
-    /// kernel.
-    fn launch_add(
-        &self,
-        a: &CudaBuf,
-        b: &CudaBuf,
-        out: &mut CudaBuf,
-        len: usize,
-    ) -> Result<(), KernelError> {
-        let f = self.func("add")?;
-        let len_u32 = as_u32(len, "add length")?;
-        let cfg = LaunchConfig::for_num_elems(len_u32);
-        let mut builder = self.stream.launch_builder(f);
-        builder.arg(&a.data);
-        builder.arg(&b.data);
-        builder.arg(&mut out.data);
-        builder.arg(&len_u32);
-        // SAFETY: a, b and out each hold at least len floats.
-        unsafe { builder.launch(cfg) }
-            .map(|_| ())
-            .map_err(|e| KernelError::Backend(format!("launch add len={len}: {e}")))
-    }
-
     /// Launch one of the two rotary kernels.
     ///
     /// The kernels pair the elements of a head the way the convention says and
@@ -501,6 +484,34 @@ fn gemv_kernel(ty: GgmlType) -> &'static str {
     }
 }
 
+/// The committed kernel that computes the gathered form for one weight type.
+fn gemv_gather_kernel(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "gemv_gather_f32",
+        GgmlType::F16 => "gemv_gather_f16",
+        GgmlType::Bf16 => "gemv_gather_bf16",
+        GgmlType::Q4_0 => "gemv_gather_q4_0",
+        GgmlType::Q4_1 => "gemv_gather_q4_1",
+        GgmlType::Q5_0 => "gemv_gather_q5_0",
+        GgmlType::Q5_1 => "gemv_gather_q5_1",
+        GgmlType::Q8_0 => "gemv_gather_q8_0",
+        GgmlType::Q2K => "gemv_gather_q2_k",
+        GgmlType::Q3K => "gemv_gather_q3_k",
+        GgmlType::Q4K => "gemv_gather_q4_k",
+        GgmlType::Q5K => "gemv_gather_q5_k",
+        GgmlType::Q6K => "gemv_gather_q6_k",
+        GgmlType::Iq4Nl => "gemv_gather_iq4_nl",
+        GgmlType::Iq4Xs => "gemv_gather_iq4_xs",
+        GgmlType::Iq3Xxs => "gemv_gather_iq3_xxs",
+        GgmlType::Iq3S => "gemv_gather_iq3_s",
+    }
+}
+
+/// The launch of a kernel that gives one thread to each of `len` elements.
+fn elementwise_launch_config(len: u32) -> LaunchConfig {
+    LaunchConfig::for_num_elems(len)
+}
+
 /// The CUDA backend. Every operation is a launch of one of the committed
 /// kernels, except `argmax`, which is done on the host because the engine
 /// downloads the logits every step anyway.
@@ -543,13 +554,11 @@ impl Backend for CudaBackend {
 
     fn upload_at(&self, dst: &mut CudaBuf, offset: usize, src: &[u8]) -> Result<(), KernelError> {
         let len = dst.data.len();
-        let end = offset
-            .checked_add(src.len())
-            .ok_or(KernelError::BadSize {
-                name: "upload_at",
-                got: src.len(),
-                want: len,
-            })?;
+        let end = offset.checked_add(src.len()).ok_or(KernelError::BadSize {
+            name: "upload_at",
+            got: src.len(),
+            want: len,
+        })?;
         if end > len {
             return Err(KernelError::BadSize {
                 name: "upload_at",
@@ -557,11 +566,14 @@ impl Backend for CudaBackend {
                 want: len,
             });
         }
-        let mut view = dst.data.try_slice_mut(offset..end).ok_or(KernelError::BadSize {
-            name: "upload_at",
-            got: end,
-            want: len,
-        })?;
+        let mut view = dst
+            .data
+            .try_slice_mut(offset..end)
+            .ok_or(KernelError::BadSize {
+                name: "upload_at",
+                got: end,
+                want: len,
+            })?;
         let started = Instant::now();
         self.stream.memcpy_htod(src, &mut view).map_err(|e| {
             KernelError::Backend(format!("upload {} bytes at {offset}: {e}", src.len()))
@@ -632,22 +644,177 @@ impl Backend for CudaBackend {
         })
     }
 
-    /// `y[i] += alpha * x[i]`, composed from the committed kernels.
-    ///
-    /// The device has no fused `y += alpha * x`, so the operation is three
-    /// launches over three different buffers:
-    ///
-    /// ```text
-    /// scaled = alpha * x
-    /// sum    = scaled + y
-    /// y      = sum
-    /// ```
-    ///
-    /// The three steps deliberately do not share a buffer. The `add` kernel
-    /// reads its inputs through the read-only cache (`ld.global.nc`), which
-    /// is not coherent with the writes of the same kernel, so handing it `y`
-    /// as both an input and the output would read a stale value.
-    fn axpy(&self, alpha: f32, x: &CudaBuf, y: &mut CudaBuf, len: usize) -> Result<(), KernelError> {
+    /// The gathered form: `count` matrices of `rows × cols` weights that live
+    /// in one buffer at byte offsets of their own, each multiplied by its own
+    /// vector, in one launch.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_gather(
+        &self,
+        ty: GgmlType,
+        w: &CudaBuf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        x_stride: usize,
+        x: &CudaBuf,
+        y: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if count == 0 || rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let name = gemv_gather_kernel(ty);
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        let matrix_bytes = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| KernelError::Backend("gemv_gather: the matrix size overflows".into()))?;
+        if offsets.len() < count {
+            return Err(KernelError::BadSize {
+                name: "gemv_gather offsets",
+                got: offsets.len(),
+                want: count,
+            });
+        }
+        // Matrix `e` reads its vector from element `e * x_stride`, so the last
+        // one reads up to `cols + (count - 1) * x_stride`.
+        let x_want = cols
+            .checked_add(
+                (count - 1)
+                    .checked_mul(x_stride)
+                    .ok_or(KernelError::BadSize {
+                        name: "gemv_gather x",
+                        got: x.data.len(),
+                        want: usize::MAX,
+                    })?,
+            )
+            .ok_or(KernelError::BadSize {
+                name: "gemv_gather x",
+                got: x.data.len(),
+                want: usize::MAX,
+            })?;
+        need(x, "gemv_gather x", x_want * 4)?;
+        need(y, "gemv_gather y", count * rows * 4)?;
+
+        // The offsets are host values, so a matrix that does not lie inside
+        // the buffer is refused before the kernel is launched -- and no device
+        // memory is read back to check it, which would cost a synchronisation
+        // per projection.
+        for offset in offsets.iter().take(count) {
+            let offset = *offset as usize;
+            let end = offset
+                .checked_add(matrix_bytes)
+                .ok_or(KernelError::BadSize {
+                    name: "gemv_gather weights",
+                    got: w.data.len(),
+                    want: usize::MAX,
+                })?;
+            if end > w.data.len() {
+                return Err(KernelError::BadSize {
+                    name: "gemv_gather weights",
+                    got: w.data.len(),
+                    want: end,
+                });
+            }
+            // A row has to start on a block boundary, or the kernel would
+            // decode the wrong bytes.
+            if offset % ty.type_size() != 0 {
+                return Err(KernelError::Backend(format!(
+                    "gemv_gather: the offset {offset} is not a multiple of the {} bytes of a {ty:?} block",
+                    ty.type_size()
+                )));
+            }
+        }
+
+        // The offsets are a few dozen bytes, and the buffer they are copied
+        // into is kept between calls: the device allocator is not asked for a
+        // buffer three times a layer.
+        let bytes = count * 8;
+        let mut guard = self.gather_scratch.lock().map_err(|_| {
+            KernelError::Backend("gemv_gather: the scratch lock is poisoned".into())
+        })?;
+        if guard.as_ref().is_none_or(|b| b.len() < bytes) {
+            *guard = Some(self.alloc_bytes(bytes)?);
+        }
+        let scratch = guard.as_mut().ok_or_else(|| {
+            KernelError::Backend("gemv_gather: the scratch buffer is missing".into())
+        })?;
+        let raw: Vec<u8> = offsets[..count]
+            .iter()
+            .flat_map(|offset| offset.to_le_bytes())
+            .collect();
+        self.stream
+            .memcpy_htod(&raw, &mut scratch.data)
+            .map_err(|e| KernelError::Backend(format!("gemv_gather offsets: {e}")))?;
+
+        let f = self.func(name)?;
+        let total_rows = as_u32(count * rows, "gemv_gather rows")?;
+        let cfg = gemv_launch_config(total_rows);
+        let rows_u32 = as_u32(rows, "gemv_gather rows")?;
+        let cols_u32 = as_u32(cols, "gemv_gather cols")?;
+        let count_u32 = as_u32(count, "gemv_gather count")?;
+        let stride_u32 = as_u32(x_stride, "gemv_gather x_stride")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&w.data);
+        builder.arg(&scratch.data);
+        builder.arg(&x.data);
+        builder.arg(&mut y.data);
+        builder.arg(&rows_u32);
+        builder.arg(&cols_u32);
+        builder.arg(&count_u32);
+        builder.arg(&stride_u32);
+        // SAFETY: the host checked that every matrix lies inside `w` on a
+        // block boundary, that `x` holds `cols + (count - 1) * x_stride` floats
+        // and that `y` holds `count * rows` floats; the kernel reads and writes
+        // exactly those.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch {name} rows={rows} cols={cols} count={count} x_stride={x_stride}: {e}"
+            ))
+        })
+    }
+
+    fn weighted_sum(
+        &self,
+        inputs: &CudaBuf,
+        weights: &CudaBuf,
+        len: usize,
+        count: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if len == 0 {
+            return Ok(());
+        }
+        need(inputs, "weighted_sum inputs", len * count * 4)?;
+        need(weights, "weighted_sum weights", count * 4)?;
+        need(out, "weighted_sum out", len * 4)?;
+
+        let f = self.func("weighted_sum")?;
+        let len_u32 = as_u32(len, "weighted_sum len")?;
+        let count_u32 = as_u32(count, "weighted_sum count")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&inputs.data);
+        builder.arg(&weights.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        builder.arg(&count_u32);
+        // SAFETY: the host checked that the inputs hold `count * len` floats,
+        // the weights `count` floats and the output `len` floats.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!("launch weighted_sum len={len} count={count}: {e}"))
+        })
+    }
+
+    /// `y[i] += alpha * x[i]`, the committed `axpy` kernel: one launch, and
+    /// `y` is read and written by the same thread, so no scratch buffer is
+    /// needed and nothing is left over for the next call.
+    fn axpy(
+        &self,
+        alpha: f32,
+        x: &CudaBuf,
+        y: &mut CudaBuf,
+        len: usize,
+    ) -> Result<(), KernelError> {
         if len == 0 {
             return Ok(());
         }
@@ -655,30 +822,19 @@ impl Backend for CudaBackend {
         need(x, "axpy x", bytes)?;
         need(y, "axpy y", bytes)?;
 
-        let mut guard = self.scratch.lock().map_err(|_| {
-            KernelError::Backend("axpy: the scratch lock is poisoned".into())
-        })?;
-        if guard.scaled.as_ref().is_none_or(|b| b.len() < bytes) {
-            let buf = self.alloc_bytes(bytes)?;
-            guard.scaled = Some(buf);
-        }
-        if guard.sum.as_ref().is_none_or(|b| b.len() < bytes) {
-            let buf = self.alloc_bytes(bytes)?;
-            guard.sum = Some(buf);
-        }
-        let scratch: &mut AxpyScratch = &mut guard;
-        let (scaled, sum) = (&mut scratch.scaled, &mut scratch.sum);
-        let scaled = scaled
-            .as_mut()
-            .ok_or_else(|| KernelError::Backend("axpy: the scratch buffer is missing".into()))?;
-        let sum = sum
-            .as_mut()
-            .ok_or_else(|| KernelError::Backend("axpy: the scratch buffer is missing".into()))?;
-
-        self.launch_vecadd_scale(x, scaled, len, alpha, 0.0)?;
-        self.launch_add(scaled, y, sum, len)?;
-        self.launch_vecadd_scale(sum, y, len, 1.0, 0.0)?;
-        Ok(())
+        let f = self.func("axpy")?;
+        let len_u32 = as_u32(len, "axpy len")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&mut y.data);
+        builder.arg(&len_u32);
+        builder.arg(&alpha);
+        // SAFETY: both buffers hold at least `len` floats and the kernel reads
+        // and writes exactly those.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch axpy len={len}: {e}")))
     }
 
     /// `out[i] = alpha * x[i]`, the committed `vecadd_scale` kernel with an
@@ -800,9 +956,9 @@ impl Backend for CudaBackend {
         builder.arg(&row_u32);
         // SAFETY: the table holds rows * byte_len(ty, cols) bytes and out holds
         // cols floats; the kernel reads one row and writes cols floats.
-        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
-            KernelError::Backend(format!("launch {name} row={row} cols={cols}: {e}"))
-        })
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch {name} row={row} cols={cols}: {e}")))
     }
 
     fn rmsnorm(
@@ -1128,10 +1284,12 @@ mod tests {
     fn vecadd_scale_is_correct_when_the_output_is_the_input() {
         let b = CudaBackend::new().unwrap();
         let buf = b
-            .upload_bytes(&[1.0f32, 2.0, 3.0, 4.0]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>())
+            .upload_bytes(
+                &[1.0f32, 2.0, 3.0, 4.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
             .unwrap();
         let (ptr, _read) = buf.data.device_ptr(&b.stream);
         let n = 4u32;

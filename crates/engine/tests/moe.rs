@@ -18,9 +18,9 @@ use model::{validate, ArchConfig};
 use quant::GgmlType;
 use tempfile::tempdir;
 use testutil::{
-    moe_fixture_seeded, moe_fixture_seeded_with_quantised_down_experts,
-    moe_fixture_seeded_without_shared_expert, MOE_EXPERT_FFN, MOE_EXPERTS_USED, MOE_HIDDEN,
-    MOE_VOCAB,
+    moe_fixture_seeded, moe_fixture_seeded_with_dominant_experts,
+    moe_fixture_seeded_with_quantised_down_experts, moe_fixture_seeded_without_shared_expert,
+    MOE_EXPERTS_USED, MOE_EXPERT_FFN, MOE_HIDDEN, MOE_VOCAB,
 };
 
 fn write(bytes: Vec<u8>) -> (tempfile::TempDir, PathBuf) {
@@ -169,9 +169,18 @@ fn reference(
     }
 
     for (i, layer_cache) in cache.iter_mut().enumerate().take(blocks) {
-        let xb = rmsnorm(&x, &weights.tensor(&format!("blk.{i}.attn_norm.weight")), eps);
+        let xb = rmsnorm(
+            &x,
+            &weights.tensor(&format!("blk.{i}.attn_norm.weight")),
+            eps,
+        );
 
-        let mut q = matvec(&weights.tensor(&format!("blk.{i}.attn_q.weight")), q_dim, hidden, &xb);
+        let mut q = matvec(
+            &weights.tensor(&format!("blk.{i}.attn_q.weight")),
+            q_dim,
+            hidden,
+            &xb,
+        );
         let mut k = matvec(
             &weights.tensor(&format!("blk.{i}.attn_k.weight")),
             kv_dim,
@@ -246,7 +255,11 @@ fn reference(
             *x += p;
         }
 
-        let xb = rmsnorm(&x, &weights.tensor(&format!("blk.{i}.ffn_norm.weight")), eps);
+        let xb = rmsnorm(
+            &x,
+            &weights.tensor(&format!("blk.{i}.ffn_norm.weight")),
+            eps,
+        );
 
         // The mixture of experts.
         let scores = matvec(
@@ -262,8 +275,18 @@ fn reference(
 
         let mut moe = vec![0.0f32; hidden];
         for (expert, weight) in route(&scores, used, scale) {
-            let gate = matvec(&gate_all[expert * per..(expert + 1) * per], expert_ffn, hidden, &xb);
-            let up = matvec(&up_all[expert * per..(expert + 1) * per], expert_ffn, hidden, &xb);
+            let gate = matvec(
+                &gate_all[expert * per..(expert + 1) * per],
+                expert_ffn,
+                hidden,
+                &xb,
+            );
+            let up = matvec(
+                &up_all[expert * per..(expert + 1) * per],
+                expert_ffn,
+                hidden,
+                &xb,
+            );
             let hidden_state: Vec<f32> = gate
                 .iter()
                 .zip(up.iter())
@@ -387,6 +410,35 @@ fn a_model_whose_experts_are_of_different_types_matches_the_reference() {
     }
 }
 
+/// A model whose experts carry the answer.
+///
+/// Every expert of a layer is multiplied by its own activation: the down
+/// projection of the second expert is the second expert's SwiGLU output, never
+/// the first's. In the plain fixture the routed experts are a thousandth of
+/// the residual stream, so that mistake moves the logits by 2e-6 and an
+/// absolute tolerance of 1e-3 cannot see it. Here the experts dominate, and the
+/// same mistake moves the logits by more than the tolerance by a wide margin.
+#[test]
+fn a_model_whose_experts_dominate_matches_the_reference() {
+    let (_dir, path) = write(moe_fixture_seeded_with_dominant_experts(7));
+    let mut engine = engine_for(&path, 16);
+    let mut cache = Vec::new();
+
+    let mut token = 3u32;
+    for pos in 0..5 {
+        let expected = reference(&path, token, pos, &mut cache);
+        let got = engine.forward(token, pos).unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (index, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "position {pos} logit {index}: the engine gave {a} and the reference {b}"
+            );
+        }
+        token = sample_greedy(&expected);
+    }
+}
+
 #[test]
 fn a_model_without_a_shared_expert_matches_the_reference() {
     let (_dir, path) = write(moe_fixture_seeded_without_shared_expert(9));
@@ -428,7 +480,10 @@ fn a_mixture_of_experts_model_streams_the_same_answers_under_a_small_budget() {
     for pos in 0..3 {
         let expected = whole.forward(2, pos).unwrap();
         let got = streamed.forward(2, pos).unwrap();
-        assert_eq!(expected, got, "streaming changed the logits of position {pos}");
+        assert_eq!(
+            expected, got,
+            "streaming changed the logits of position {pos}"
+        );
     }
 }
 
@@ -528,8 +583,15 @@ fn a_budget_that_cannot_hold_one_expert_is_refused_and_says_so() {
     .expect("a budget of 1024 bytes cannot hold an expert of 24576 bytes");
 
     match err {
-        EngineError::WeightTooLarge { name, bytes, budget } => {
-            assert!(name.contains("expert"), "the refusal names the expert: {name}");
+        EngineError::WeightTooLarge {
+            name,
+            bytes,
+            budget,
+        } => {
+            assert!(
+                name.contains("expert"),
+                "the refusal names the expert: {name}"
+            );
             assert_eq!(bytes, one_expert_bytes());
             assert_eq!(budget, 1024);
         }
@@ -552,7 +614,9 @@ fn a_total_budget_is_split_between_the_weights_and_the_experts() {
             .unwrap();
 
     let weights = engine.weight_budget().expect("a budget was given");
-    let experts = engine.expert_budget().expect("a mixture of experts gets an expert budget");
+    let experts = engine
+        .expert_budget()
+        .expect("a mixture of experts gets an expert budget");
     assert_eq!(
         weights + experts,
         512 * 1024,
@@ -562,7 +626,10 @@ fn a_total_budget_is_split_between_the_weights_and_the_experts() {
     for pos in 0..3 {
         let expected = whole.forward(2, pos).unwrap();
         let got = engine.forward(2, pos).unwrap();
-        assert_eq!(expected, got, "the split budget changed the logits of position {pos}");
+        assert_eq!(
+            expected, got,
+            "the split budget changed the logits of position {pos}"
+        );
     }
     assert!(
         engine.resident_bytes() + engine.resident_expert_bytes() <= 512 * 1024,
@@ -604,6 +671,49 @@ fn a_mixture_of_experts_model_on_the_card_matches_the_cpu_reference() {
         token = sample_greedy(&expected);
     }
     assert!(worst < 1e-2, "the logits drifted by {worst}");
+}
+
+/// The model whose experts carry the answer, on the card, against the
+/// reference written from the arithmetic.
+///
+/// The card test above compares the card with the CPU reference backend, and
+/// both of them run the same engine: a mistake in the way the engine calls its
+/// kernels is shared by the two and cannot be seen there. This one compares the
+/// card with a reference that shares no code with the engine at all, on a
+/// model where a wrong mixture of experts moves the logits by more than the
+/// tolerance.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_model_whose_experts_dominate_on_the_card_matches_the_reference() {
+    use kernels::CudaBackend;
+
+    let (_dir, path) = write(moe_fixture_seeded_with_dominant_experts(7));
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = ArchConfig::from_metadata(model.metadata(), &model).unwrap();
+    let map = validate(&model, &cfg).unwrap();
+
+    let mut gpu = Engine::new(CudaBackend::new().unwrap(), &model, &cfg, &map, 16).unwrap();
+
+    let mut cache = Vec::new();
+    let mut token = 3u32;
+    let mut worst = 0.0f32;
+    for pos in 0..4 {
+        let expected = reference(&path, token, pos, &mut cache);
+        let got = gpu.forward(token, pos).unwrap();
+        for (a, b) in expected.iter().zip(got.iter()) {
+            worst = worst.max((a - b).abs());
+        }
+        assert_eq!(
+            sample_greedy(&expected),
+            sample_greedy(&got),
+            "the card chose a different token at position {pos}"
+        );
+        token = sample_greedy(&expected);
+    }
+    assert!(
+        worst < 1e-2,
+        "the logits drifted from the reference by {worst}"
+    );
 }
 
 /// The card counts the bytes that cross the bus, so this is the measurement

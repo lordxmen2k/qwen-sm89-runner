@@ -89,7 +89,11 @@ pub fn gguf_bytes(kv: &[(&str, Value)], tensors: &[(&str, &[u64], u32)]) -> Vec<
     out
 }
 
-pub fn gguf_bytes_with_data(kv: &[(&str, Value)], tensors: &[TensorSpec], alignment: u64) -> Vec<u8> {
+pub fn gguf_bytes_with_data(
+    kv: &[(&str, Value)],
+    tensors: &[TensorSpec],
+    alignment: u64,
+) -> Vec<u8> {
     let mut header = Vec::new();
     header.extend_from_slice(b"GGUF");
     header.extend_from_slice(&3u32.to_le_bytes());
@@ -197,12 +201,18 @@ fn dense_fixture(
         ("feed_forward_length".to_owned(), Value::U32(ffn as u32)),
         ("attention.head_count".to_owned(), Value::U32(4)),
         ("attention.head_count_kv".to_owned(), Value::U32(2)),
-        ("attention.key_length".to_owned(), Value::U32(head_dim as u32)),
+        (
+            "attention.key_length".to_owned(),
+            Value::U32(head_dim as u32),
+        ),
         (
             "attention.value_length".to_owned(),
             Value::U32(head_dim as u32),
         ),
-        ("rope.dimension_count".to_owned(), Value::U32(head_dim as u32)),
+        (
+            "rope.dimension_count".to_owned(),
+            Value::U32(head_dim as u32),
+        ),
         (
             "attention.layer_norm_rms_epsilon".to_owned(),
             Value::F32(1e-6),
@@ -230,10 +240,7 @@ fn dense_fixture(
             "tokenizer.ggml.token_type".to_owned(),
             Value::Array(vec![Value::I32(1); BYTE_VOCABULARY]),
         ));
-        keys.push((
-            "tokenizer.ggml.merges".to_owned(),
-            Value::Array(Vec::new()),
-        ));
+        keys.push(("tokenizer.ggml.merges".to_owned(), Value::Array(Vec::new())));
     }
     for (key, value) in extra {
         keys.push(((*key).to_owned(), value.clone()));
@@ -243,7 +250,12 @@ fn dense_fixture(
     let mut push = |name: String, dims: Vec<u64>| {
         let count: u64 = dims.iter().product();
         let data = fill(count);
-        specs.push(TensorSpec { name, dims, ty: 0, data });
+        specs.push(TensorSpec {
+            name,
+            dims,
+            ty: 0,
+            data,
+        });
     };
 
     push("token_embd.weight".into(), vec![hidden, vocab]);
@@ -355,6 +367,14 @@ pub fn moe_fixture_seeded_with_quantised_down_experts(seed: u32) -> Vec<u8> {
     moe_fixture(seed, true, 8)
 }
 
+/// The same model with the experts 20 times larger, so that what the routed
+/// experts contribute is the largest part of the answer rather than a
+/// thousandth of it. A mixture of experts computed against the wrong expert's
+/// activation cannot hide in a fixture like this one.
+pub fn moe_fixture_seeded_with_dominant_experts(seed: u32) -> Vec<u8> {
+    moe_fixture_with_expert_scale(seed, true, 0, 20.0)
+}
+
 /// The type id of Q8_0, as a GGUF file names it.
 const Q8_0: u32 = 8;
 
@@ -402,6 +422,21 @@ fn q8_0(values: &[f32]) -> Vec<u8> {
 }
 
 fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
+    moe_fixture_with_expert_scale(seed, shared, down_experts_ty, 1.0)
+}
+
+/// The same model with the three routed-expert tensors scaled.
+///
+/// A fixture whose experts are small beside the rest of the residual stream
+/// cannot tell a right mixture of experts from a wrong one: the difference
+/// between the two is far below the tolerance a float comparison needs. A
+/// model whose experts carry the answer can.
+fn moe_fixture_with_expert_scale(
+    seed: u32,
+    shared: bool,
+    down_experts_ty: u32,
+    expert_scale: f32,
+) -> Vec<u8> {
     let hidden = MOE_HIDDEN;
     let ffn = MOE_EXPERT_FFN;
     let experts = MOE_EXPERTS;
@@ -411,7 +446,10 @@ fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
 
     let key = |suffix: &str| format!("{MOE_ARCH}.{suffix}");
     let mut kv: Vec<(String, Value)> = vec![
-        ("general.architecture".to_owned(), Value::String(MOE_ARCH.into())),
+        (
+            "general.architecture".to_owned(),
+            Value::String(MOE_ARCH.into()),
+        ),
         ("general.alignment".to_owned(), Value::U32(32)),
         (key("block_count"), Value::U32(2)),
         (key("embedding_length"), Value::U32(hidden as u32)),
@@ -423,7 +461,10 @@ fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
         (key("rope.dimension_count"), Value::U32(head_dim as u32)),
         (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
         (key("expert_count"), Value::U32(experts as u32)),
-        (key("expert_used_count"), Value::U32(MOE_EXPERTS_USED as u32)),
+        (
+            key("expert_used_count"),
+            Value::U32(MOE_EXPERTS_USED as u32),
+        ),
         (key("expert_feed_forward_length"), Value::U32(ffn as u32)),
         (key("expert_weights_scale"), Value::F32(1.0)),
     ];
@@ -453,7 +494,13 @@ fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
     // what the tensor holds.
     let mut push = |name: String, dims: Vec<u64>, ty: u32| {
         let count: u64 = dims.iter().product();
-        let data = fill(count);
+        let mut data = fill(count);
+        if expert_scale != 1.0 && name.contains("exps") {
+            for value in data.chunks_exact_mut(4) {
+                let v = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+                value.copy_from_slice(&(v * expert_scale).to_le_bytes());
+            }
+        }
         let data = if ty == Q8_0 {
             let values: Vec<f32> = data
                 .chunks_exact(4)
@@ -463,7 +510,12 @@ fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
         } else {
             data
         };
-        specs.push(TensorSpec { name, dims, ty, data });
+        specs.push(TensorSpec {
+            name,
+            dims,
+            ty,
+            data,
+        });
     };
 
     push("token_embd.weight".into(), vec![hidden, MOE_VOCAB], 0);
@@ -474,7 +526,11 @@ fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
         push(format!("blk.{i}.attn_v.weight"), vec![hidden, kv_dim], 0);
         push(format!("blk.{i}.attn_q_norm.weight"), vec![head_dim], 0);
         push(format!("blk.{i}.attn_k_norm.weight"), vec![head_dim], 0);
-        push(format!("blk.{i}.attn_output.weight"), vec![q_dim, hidden], 0);
+        push(
+            format!("blk.{i}.attn_output.weight"),
+            vec![q_dim, hidden],
+            0,
+        );
         push(format!("blk.{i}.ffn_norm.weight"), vec![hidden], 0);
         push(
             format!("blk.{i}.ffn_gate_inp.weight"),
@@ -497,10 +553,22 @@ fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
             down_experts_ty,
         );
         if shared {
-            push(format!("blk.{i}.ffn_gate_inp_shexp.weight"), vec![hidden], 0);
-            push(format!("blk.{i}.ffn_gate_shexp.weight"), vec![hidden, ffn], 0);
+            push(
+                format!("blk.{i}.ffn_gate_inp_shexp.weight"),
+                vec![hidden],
+                0,
+            );
+            push(
+                format!("blk.{i}.ffn_gate_shexp.weight"),
+                vec![hidden, ffn],
+                0,
+            );
             push(format!("blk.{i}.ffn_up_shexp.weight"), vec![hidden, ffn], 0);
-            push(format!("blk.{i}.ffn_down_shexp.weight"), vec![ffn, hidden], 0);
+            push(
+                format!("blk.{i}.ffn_down_shexp.weight"),
+                vec![ffn, hidden],
+                0,
+            );
         }
     }
     push("output_norm.weight".into(), vec![hidden], 0);
@@ -515,7 +583,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_short_ascii_string_round_trips_through_the_tokenizer() {        let bytes = qwen3_fixture_seeded_with_tokenizer(7);
+    fn a_short_ascii_string_round_trips_through_the_tokenizer() {
+        let bytes = qwen3_fixture_seeded_with_tokenizer(7);
         let file = gguf::parse(&bytes).expect("the fixture parses");
         let tok = tokenizer::Tokenizer::from_metadata(&file.metadata).expect("the tokenizer");
         for text in ["hello", "hello world", "a"] {

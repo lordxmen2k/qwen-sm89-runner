@@ -3501,6 +3501,157 @@ $L__BB24_2:
 	ret;
 
 }
+	// .globl	axpy
+.visible .entry axpy(
+	.param .u64 axpy_param_0,
+	.param .u64 axpy_param_1,
+	.param .u32 axpy_param_2,
+	.param .f32 axpy_param_3
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .f32 	%f<5>;
+	.reg .b32 	%r<6>;
+	.reg .b64 	%rd<8>;
+
+
+	ld.param.u64 	%rd1, [axpy_param_0];
+	ld.param.u64 	%rd2, [axpy_param_1];
+	ld.param.u32 	%r2, [axpy_param_2];
+	ld.param.f32 	%f1, [axpy_param_3];
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mov.u32 	%r5, %tid.x;
+	mad.lo.s32 	%r1, %r3, %r4, %r5;
+	setp.ge.u32 	%p1, %r1, %r2;
+	@%p1 bra 	$L__BB25_2;
+
+	cvta.to.global.u64 	%rd3, %rd1;
+	mul.wide.u32 	%rd4, %r1, 4;
+	add.s64 	%rd5, %rd3, %rd4;
+	ld.global.nc.f32 	%f2, [%rd5];
+	cvta.to.global.u64 	%rd6, %rd2;
+	add.s64 	%rd7, %rd6, %rd4;
+	ld.global.f32 	%f3, [%rd7];
+	fma.rn.f32 	%f4, %f2, %f1, %f3;
+	st.global.f32 	[%rd7], %f4;
+
+$L__BB25_2:
+	ret;
+
+}
+	// .globl	weighted_sum
+.visible .entry weighted_sum(
+	.param .u64 weighted_sum_param_0,
+	.param .u64 weighted_sum_param_1,
+	.param .u64 weighted_sum_param_2,
+	.param .u32 weighted_sum_param_3,
+	.param .u32 weighted_sum_param_4
+)
+{
+	.reg .pred 	%p<7>;
+	.reg .f32 	%f<30>;
+	.reg .b32 	%r<23>;
+	.reg .b64 	%rd<36>;
+
+
+	ld.param.u64 	%rd14, [weighted_sum_param_0];
+	ld.param.u64 	%rd15, [weighted_sum_param_1];
+	ld.param.u64 	%rd13, [weighted_sum_param_2];
+	ld.param.u32 	%r11, [weighted_sum_param_3];
+	ld.param.u32 	%r12, [weighted_sum_param_4];
+	cvta.to.global.u64 	%rd1, %rd14;
+	cvta.to.global.u64 	%rd2, %rd15;
+	mov.u32 	%r13, %ntid.x;
+	mov.u32 	%r14, %ctaid.x;
+	mov.u32 	%r15, %tid.x;
+	mad.lo.s32 	%r1, %r14, %r13, %r15;
+	setp.ge.u32 	%p1, %r1, %r11;
+	@%p1 bra 	$L__BB26_10;
+
+	setp.eq.s32 	%p2, %r12, 0;
+	@%p2 bra 	$L__BB26_8;
+
+	cvt.u64.u32 	%rd3, %r11;
+	cvt.u64.u32 	%rd4, %r1;
+	and.b32  	%r22, %r12, 3;
+	add.s32 	%r17, %r12, -1;
+	setp.lt.u32 	%p3, %r17, 3;
+	mov.f32 	%f29, 0f00000000;
+	mov.u32 	%r21, 0;
+	@%p3 bra 	$L__BB26_5;
+
+	sub.s32 	%r20, %r12, %r22;
+	shl.b64 	%rd5, %rd3, 2;
+	mov.f32 	%f29, 0f00000000;
+	mov.u32 	%r21, 0;
+
+$L__BB26_4:
+	cvt.u64.u32 	%rd16, %r21;
+	mul.wide.u32 	%rd17, %r21, 4;
+	add.s64 	%rd18, %rd2, %rd17;
+	mul.lo.s64 	%rd19, %rd16, %rd3;
+	add.s64 	%rd20, %rd19, %rd4;
+	shl.b64 	%rd21, %rd20, 2;
+	add.s64 	%rd22, %rd1, %rd21;
+	ld.global.nc.f32 	%f11, [%rd22];
+	ld.global.nc.f32 	%f12, [%rd18];
+	fma.rn.f32 	%f13, %f12, %f11, %f29;
+	add.s64 	%rd23, %rd22, %rd5;
+	ld.global.nc.f32 	%f14, [%rd23];
+	ld.global.nc.f32 	%f15, [%rd18+4];
+	fma.rn.f32 	%f16, %f15, %f14, %f13;
+	add.s64 	%rd24, %rd23, %rd5;
+	ld.global.nc.f32 	%f17, [%rd24];
+	ld.global.nc.f32 	%f18, [%rd18+8];
+	fma.rn.f32 	%f19, %f18, %f17, %f16;
+	add.s64 	%rd25, %rd24, %rd5;
+	ld.global.nc.f32 	%f20, [%rd25];
+	ld.global.nc.f32 	%f21, [%rd18+12];
+	fma.rn.f32 	%f29, %f21, %f20, %f19;
+	add.s32 	%r21, %r21, 4;
+	add.s32 	%r20, %r20, -4;
+	setp.ne.s32 	%p4, %r20, 0;
+	@%p4 bra 	$L__BB26_4;
+
+$L__BB26_5:
+	setp.eq.s32 	%p5, %r22, 0;
+	@%p5 bra 	$L__BB26_9;
+
+	cvt.u64.u32 	%rd26, %r21;
+	mul.lo.s64 	%rd27, %rd26, %rd3;
+	add.s64 	%rd28, %rd27, %rd4;
+	shl.b64 	%rd29, %rd28, 2;
+	add.s64 	%rd35, %rd1, %rd29;
+	shl.b64 	%rd7, %rd3, 2;
+	mul.wide.u32 	%rd30, %r21, 4;
+	add.s64 	%rd34, %rd2, %rd30;
+
+$L__BB26_7:
+	.pragma "nounroll";
+	ld.global.nc.f32 	%f22, [%rd35];
+	ld.global.nc.f32 	%f23, [%rd34];
+	fma.rn.f32 	%f29, %f23, %f22, %f29;
+	add.s64 	%rd35, %rd35, %rd7;
+	add.s64 	%rd34, %rd34, 4;
+	add.s32 	%r22, %r22, -1;
+	setp.eq.s32 	%p6, %r22, 0;
+	@%p6 bra 	$L__BB26_9;
+	bra.uni 	$L__BB26_7;
+
+$L__BB26_8:
+	mov.f32 	%f29, 0f00000000;
+
+$L__BB26_9:
+	cvta.to.global.u64 	%rd31, %rd13;
+	mul.wide.u32 	%rd32, %r1, 4;
+	add.s64 	%rd33, %rd31, %rd32;
+	st.global.f32 	[%rd33], %f29;
+
+$L__BB26_10:
+	ret;
+
+}
 	// .globl	kv_write_f16
 .visible .entry kv_write_f16(
 	.param .u64 kv_write_f16_param_0,
@@ -3535,7 +3686,7 @@ $L__BB24_2:
 	mul.lo.s32 	%r2, %r7, %r5;
 	mul.lo.s32 	%r3, %r6, %r5;
 	setp.ge.u32 	%p1, %r1, %r3;
-	@%p1 bra 	$L__BB25_2;
+	@%p1 bra 	$L__BB27_2;
 
 	cvta.to.global.u64 	%rd5, %rd3;
 	cvt.u64.u32 	%rd6, %r1;
@@ -3553,9 +3704,9 @@ $L__BB24_2:
 	add.s64 	%rd13, %rd11, %rd12;
 	st.global.u16 	[%rd13], %rs1;
 
-$L__BB25_2:
+$L__BB27_2:
 	setp.ge.u32 	%p2, %r1, %r2;
-	@%p2 bra 	$L__BB25_4;
+	@%p2 bra 	$L__BB27_4;
 
 	cvt.u64.u32 	%rd14, %r1;
 	cvta.to.global.u64 	%rd15, %rd4;
@@ -3573,7 +3724,7 @@ $L__BB25_2:
 	add.s64 	%rd22, %rd20, %rd21;
 	st.global.u16 	[%rd22], %rs2;
 
-$L__BB25_4:
+$L__BB27_4:
 	ret;
 
 }

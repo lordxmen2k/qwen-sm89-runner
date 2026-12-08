@@ -131,6 +131,163 @@ BARRACUDA_GEMV(gemv_q5_k, q5k_elem, QK_K, 176)
 BARRACUDA_GEMV(gemv_iq3_xxs, iq3xxs_elem, QK_K, 98)
 BARRACUDA_GEMV(gemv_iq3_s, iq3s_elem, QK_K, 110)
 
+// The gathered form: `count` matrices of `rows x cols` weights that live in
+// one buffer, each at a byte offset of its own, and each multiplied by a vector
+// of its own. y[e * rows + r] = W[offsets[e] + r] . x[e * x_stride ..].
+//
+// The stride is what makes the down projection of a mixture-of-experts layer
+// one launch: its input is the SwiGLU output of every routed expert, one after
+// the other, so matrix `e` reads from element `e * cols`. A stride of zero
+// gives every matrix the same vector, which is what the gate and the up
+// projections need. The summation order inside a row is the order of the lanes,
+// exactly as in the plain kernel, so a row of a gather and the same row of a
+// plain gemv agree to the last bit.
+#define BARRACUDA_GEMV_GATHER(NAME, ELEM, BLOCK, TYPESIZE)                        \
+extern "C" __global__ void NAME(                                                 \
+    const unsigned char* __restrict__ w,                                         \
+    const unsigned long long* __restrict__ offsets,                               \
+    const float* __restrict__ x,                                                 \
+    float* __restrict__ y,                                                       \
+    unsigned int rows,                                                           \
+    unsigned int cols,                                                           \
+    unsigned int count,                                                          \
+    unsigned int x_stride)                                                       \
+{                                                                                \
+    const unsigned int global_row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;\
+    const unsigned int lane = threadIdx.x & 31u;                                 \
+    if (global_row >= rows * count) {                                            \
+        return;                                                                  \
+    }                                                                            \
+    const unsigned int expert = global_row / rows;                               \
+    const unsigned int row = global_row - expert * rows;                         \
+    const unsigned int nblocks = cols / BLOCK;                                   \
+    const unsigned char* weights = w + offsets[expert]                           \
+                                 + (size_t)row * nblocks * TYPESIZE;             \
+    const float* vec = x + (size_t)expert * x_stride;                            \
+    const unsigned int per_lane = BLOCK / 32u;                                   \
+    const unsigned int first = lane * per_lane;                                  \
+    float acc = 0.0f;                                                            \
+    for (unsigned int b = 0; b < nblocks; ++b) {                                 \
+        const unsigned char* blk = weights + (size_t)b * TYPESIZE;               \
+        const unsigned int base = b * BLOCK + first;                             \
+        float part = 0.0f;                                                       \
+        for (unsigned int k = 0; k < per_lane; ++k) {                            \
+            part += ELEM(blk, (int)(first + k)) * vec[base + k];                 \
+        }                                                                        \
+        acc += part;                                                             \
+    }                                                                            \
+    acc = barracuda_warp_sum(acc);                                               \
+    if (lane == 0) {                                                             \
+        y[global_row] = acc;                                                     \
+    }                                                                            \
+}
+
+BARRACUDA_GEMV_GATHER(gemv_gather_q4_0, q4_0_elem, 32, 18)
+BARRACUDA_GEMV_GATHER(gemv_gather_q4_1, q4_1_elem, 32, 20)
+BARRACUDA_GEMV_GATHER(gemv_gather_q5_0, q5_0_elem, 32, 22)
+BARRACUDA_GEMV_GATHER(gemv_gather_q5_1, q5_1_elem, 32, 24)
+BARRACUDA_GEMV_GATHER(gemv_gather_q8_0, q8_0_elem, 32, 34)
+BARRACUDA_GEMV_GATHER(gemv_gather_iq4_nl, iq4nl_elem, 32, 18)
+BARRACUDA_GEMV_GATHER(gemv_gather_q4_k, q4k_elem, QK_K, 144)
+BARRACUDA_GEMV_GATHER(gemv_gather_q6_k, q6k_elem, QK_K, 210)
+BARRACUDA_GEMV_GATHER(gemv_gather_iq4_xs, iq4xs_elem, QK_K, 136)
+BARRACUDA_GEMV_GATHER(gemv_gather_q2_k, q2k_elem, QK_K, 84)
+BARRACUDA_GEMV_GATHER(gemv_gather_q3_k, q3k_elem, QK_K, 110)
+BARRACUDA_GEMV_GATHER(gemv_gather_q5_k, q5k_elem, QK_K, 176)
+BARRACUDA_GEMV_GATHER(gemv_gather_iq3_xxs, iq3xxs_elem, QK_K, 98)
+BARRACUDA_GEMV_GATHER(gemv_gather_iq3_s, iq3s_elem, QK_K, 110)
+
+extern "C" __global__ void gemv_gather_f32(
+    const unsigned char* __restrict__ w,
+    const unsigned long long* __restrict__ offsets,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int count,
+    unsigned int x_stride)
+{
+    const unsigned int global_row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    if (global_row >= rows * count) {
+        return;
+    }
+    const unsigned int expert = global_row / rows;
+    const unsigned int row = global_row - expert * rows;
+    // The offset is in bytes, so it is added to the byte pointer and only then
+    // read as floats.
+    const float* weights =
+        (const float*)(w + offsets[expert]) + (size_t)row * cols;
+    const float* vec = x + (size_t)expert * x_stride;
+    float acc = 0.0f;
+    for (unsigned int c = lane; c < cols; c += 32u) {
+        acc += weights[c] * vec[c];
+    }
+    acc = barracuda_warp_sum(acc);
+    if (lane == 0) {
+        y[global_row] = acc;
+    }
+}
+
+extern "C" __global__ void gemv_gather_f16(
+    const unsigned char* __restrict__ w,
+    const unsigned long long* __restrict__ offsets,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int count,
+    unsigned int x_stride)
+{
+    const unsigned int global_row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    if (global_row >= rows * count) {
+        return;
+    }
+    const unsigned int expert = global_row / rows;
+    const unsigned int row = global_row - expert * rows;
+    const unsigned short* weights =
+        (const unsigned short*)(w + offsets[expert]) + (size_t)row * cols;
+    const float* vec = x + (size_t)expert * x_stride;
+    float acc = 0.0f;
+    for (unsigned int c = lane; c < cols; c += 32u) {
+        acc += __half2float(__ushort_as_half(weights[c])) * vec[c];
+    }
+    acc = barracuda_warp_sum(acc);
+    if (lane == 0) {
+        y[global_row] = acc;
+    }
+}
+
+extern "C" __global__ void gemv_gather_bf16(
+    const unsigned char* __restrict__ w,
+    const unsigned long long* __restrict__ offsets,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int count,
+    unsigned int x_stride)
+{
+    const unsigned int global_row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    if (global_row >= rows * count) {
+        return;
+    }
+    const unsigned int expert = global_row / rows;
+    const unsigned int row = global_row - expert * rows;
+    const unsigned char* weights = w + offsets[expert] + (size_t)row * cols * 2;
+    const float* vec = x + (size_t)expert * x_stride;
+    float acc = 0.0f;
+    for (unsigned int c = lane; c < cols; c += 32u) {
+        acc += bf16_elem(weights + (size_t)c * 2) * vec[c];
+    }
+    acc = barracuda_warp_sum(acc);
+    if (lane == 0) {
+        y[global_row] = acc;
+    }
+}
+
 // A bfloat16 row is `cols` two-byte values, so it is read element by element
 // rather than block by block.
 extern "C" __global__ void gemv_bf16(
