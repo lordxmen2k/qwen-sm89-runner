@@ -855,6 +855,20 @@ pub fn paint_chat(
     action
 }
 
+/// What the panel says while a model reasons and has not answered yet.
+///
+/// The reasoning itself is not painted: it is not the answer, and a reply that
+/// is half reasoning reads as a broken answer. The reasoning stays in the
+/// trace of the call and in `reasoning_content` of the endpoint.
+const THINKING_HINT: &str = "thinking…";
+
+/// What the panel shows of a reply: its answer, and whether the model is still
+/// reasoning and has not answered yet.
+fn shown_reply(content: &str) -> (&str, bool) {
+    let (reasoning, answer) = chat::split_thinking(content);
+    (answer, answer.is_empty() && !reasoning.is_empty())
+}
+
 /// Paints one message of a conversation.
 fn paint_message(ui: &mut Ui, palette: &theme::Palette, message: &chat::Message) {
     let (label, colour) = match message.role {
@@ -864,12 +878,18 @@ fn paint_message(ui: &mut Ui, palette: &theme::Palette, message: &chat::Message)
     };
     ui.add_space(4.0);
     ui.colored_label(colour, egui::RichText::new(label).strong());
-    let text = egui::RichText::new(message.content.as_str());
-    let text = match message.role {
-        chat::Role::Assistant => text.monospace(),
-        _ => text,
+    let (text, thinking) = match message.role {
+        chat::Role::Assistant => {
+            let (answer, thinking) = shown_reply(&message.content);
+            (egui::RichText::new(answer).monospace(), thinking)
+        }
+        _ => (egui::RichText::new(message.content.as_str()), false),
     };
-    ui.add(egui::Label::new(text).wrap());
+    if thinking {
+        ui.colored_label(palette.dim, THINKING_HINT);
+    } else {
+        ui.add(egui::Label::new(text).wrap());
+    }
 }
 
 /// What one painting of the log did.
@@ -1179,8 +1199,8 @@ mod tests {
     use super::{
         chat_layout, fact_label_width, fact_lines, fact_value_width, input_height, log_rows,
         min_tab_height, paint, paint_chat, paint_log, paint_stats, rows_of,
-        scrolled_first, send_shortcut, short_label, stacked_heights, stats_cap, stats_groups,
-        tail_first, Action, Fact, LogPainted, LogScroll, StatsExtras, EXPORT_LABEL,
+        scrolled_first, send_shortcut, short_label, shown_reply, stacked_heights, stats_cap,
+        stats_groups, tail_first, Action, Fact, LogPainted, LogScroll, StatsExtras, EXPORT_LABEL,
         FACT_LABEL_GAP, FACT_PAIR_GAP, FACT_VALUE_MIN, INPUT_FRAME, INPUT_ROWS, LIVE_TITLE,
         MAX_INPUT_ROWS, MIN_CHAT_HEIGHT, MIN_LOG_HEIGHT, MIN_SCROLL_HEIGHT, PANEL_GAP,
         RESOURCES_TITLE, ROW_GAP, STATS_TITLE,
@@ -1719,6 +1739,20 @@ mod tests {
     #[test]
     fn the_stats_panel_is_named_stats() {
         assert_eq!(STATS_TITLE, "Stats");
+    }
+
+    /// The panel shows the answer of a reply and never the reasoning the model
+    /// wrote before it; while the model is still reasoning it says so in one
+    /// dim line instead of painting half a thought as if it were the answer.
+    #[test]
+    fn the_reasoning_of_a_reply_is_not_painted_as_the_answer() {
+        assert_eq!(
+            shown_reply("<think>\nthe user greeted me\n</think>\n\nHello!"),
+            ("Hello!", false)
+        );
+        assert_eq!(shown_reply("<think>still thinking"), ("", true));
+        assert_eq!(shown_reply("just an answer"), ("just an answer", false));
+        assert_eq!(shown_reply(""), ("", false));
     }
 
     /// Everything a session measured is on the screen at once: the stats take

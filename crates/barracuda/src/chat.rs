@@ -212,9 +212,15 @@ impl Conversation {
     ///
     /// `stop` is why the reply ended, when the product knows. A reason it does
     /// not know is `None`: it is never read as one of the reasons it knows.
+    ///
+    /// The history keeps the answer of the reply and not the reasoning the
+    /// model wrote before it: the reasoning is not the answer, and a prompt
+    /// that carries the reasoning of every turn before it grows without
+    /// adding anything the model can use.
     pub fn finish(&mut self, timings: Timings, stop: Option<StopReason>) {
         if let Some(reply) = self.reply.take() {
-            self.messages.push(reply);
+            let (_, answer) = split_thinking(&reply.content);
+            self.messages.push(Message::new(Role::Assistant, answer));
         }
         self.timings = Some(timings);
         self.stop = stop;
@@ -263,6 +269,153 @@ pub fn prompt_of(messages: &[Message]) -> String {
     build_prompt(&turns)
 }
 
+/// The tag a model that reasons writes before its reasoning.
+const THINK_OPEN: &str = "<think>";
+
+/// The tag a model that reasons writes after its reasoning.
+const THINK_CLOSE: &str = "</think>";
+
+/// The reasoning of a reply, and the answer that follows it.
+///
+/// A model that reasons writes its reasoning between `<think>` and `</think>`
+/// and its answer after the closing tag. A reply that carries no tag is all
+/// answer: the product never guesses that a text is reasoning. A reply whose
+/// reasoning was never closed is all reasoning: there is no answer in it yet.
+///
+/// This is the shape the other servers use: llama.cpp puts the thoughts in
+/// `message.reasoning_content` and vLLM answers with `reasoning_content`
+/// beside `content`, so the answer is never mixed with the reasoning.
+///
+/// The reasoning is given as the model wrote it, white space and all: a
+/// client that reads a reply in pieces and one that reads it whole must hold
+/// the same reasoning. Only the answer is trimmed where it starts, because
+/// the new lines that follow the closing tag are not part of it.
+pub fn split_thinking(text: &str) -> (&str, &str) {
+    if let Some(close) = text.find(THINK_CLOSE) {
+        let before = &text[..close];
+        let reasoning = match before.find(THINK_OPEN) {
+            Some(open) => &before[open + THINK_OPEN.len()..],
+            None => before,
+        };
+        let answer = text[close + THINK_CLOSE.len()..].trim_start();
+        return (reasoning, answer);
+    }
+    if let Some(open) = text.find(THINK_OPEN) {
+        return (&text[open + THINK_OPEN.len()..], "");
+    }
+    ("", text)
+}
+
+/// Splits a reply that arrives in pieces into its reasoning and its answer.
+///
+/// A tag may be cut across two pieces, so a tail that could still become a tag
+/// is held back until the next piece says what it is. Nothing is ever dropped:
+/// every byte of the reply ends in the reasoning or in the answer.
+#[derive(Debug, Default)]
+pub struct ThinkSplit {
+    /// What was read and not yet told apart.
+    held: String,
+    /// Whether the reply is inside its reasoning.
+    thinking: bool,
+    /// Whether the reasoning ended.
+    closed: bool,
+    /// Whether any of the answer was given out.
+    answered: bool,
+}
+
+impl ThinkSplit {
+    /// A splitter that has read nothing.
+    pub fn new() -> ThinkSplit {
+        ThinkSplit::default()
+    }
+
+    /// Feeds one piece and answers what it added to the reasoning and to the
+    /// answer.
+    pub fn push(&mut self, piece: &str) -> (String, String) {
+        self.held.push_str(piece);
+        let mut reasoning = String::new();
+        let mut answer = String::new();
+        loop {
+            if self.closed {
+                answer.push_str(&self.held);
+                self.held.clear();
+                break;
+            }
+            if self.thinking {
+                match self.held.find(THINK_CLOSE) {
+                    Some(at) => {
+                        reasoning.push_str(&self.held[..at]);
+                        self.held.drain(..at + THINK_CLOSE.len());
+                        self.thinking = false;
+                        self.closed = true;
+                    }
+                    None => {
+                        let keep = partial_tail(&self.held, THINK_CLOSE);
+                        let cut = self.held.len() - keep;
+                        reasoning.push_str(&self.held[..cut]);
+                        self.held.drain(..cut);
+                        break;
+                    }
+                }
+            } else {
+                match self.held.find(THINK_OPEN) {
+                    Some(at) => {
+                        answer.push_str(&self.held[..at]);
+                        self.held.drain(..at + THINK_OPEN.len());
+                        self.thinking = true;
+                    }
+                    None => {
+                        let keep = partial_tail(&self.held, THINK_OPEN);
+                        let cut = self.held.len() - keep;
+                        answer.push_str(&self.held[..cut]);
+                        self.held.drain(..cut);
+                        break;
+                    }
+                }
+            }
+        }
+        // The new lines that follow the closing tag are not part of the
+        // answer, and they are dropped only while the answer has not begun.
+        if !self.answered {
+            let trimmed = answer.trim_start();
+            if trimmed.len() != answer.len() {
+                answer = trimmed.to_string();
+            }
+            if !answer.is_empty() {
+                self.answered = true;
+            }
+        }
+        (reasoning, answer)
+    }
+
+    /// What is left when the reply ended: a tail that was held back is
+    /// reasoning while the reply is still inside it, and answer otherwise.
+    pub fn finish(mut self) -> (String, String) {
+        let rest = std::mem::take(&mut self.held);
+        if self.thinking {
+            (rest, String::new())
+        } else {
+            let answer = if self.answered {
+                rest
+            } else {
+                rest.trim_start().to_string()
+            };
+            (String::new(), answer)
+        }
+    }
+}
+
+/// The length of the longest tail of `text` that is the beginning of `tag`.
+///
+/// A tail of zero says that nothing was held back.
+fn partial_tail(text: &str, tag: &str) -> usize {
+    let most = tag.len().saturating_sub(1).min(text.len());
+    (1..=most)
+        .rev()
+        .find(|&length| text.ends_with(&tag[..length]))
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +427,113 @@ mod tests {
         conversation.push_token("the first answer");
         conversation.finish(Timings::default(), Some(StopReason::EndOfText));
         conversation
+    }
+
+    /// A reply as a model that reasons writes it.
+    fn thinking_reply() -> String {
+        "<think>\nthe user greeted me, so I greet back\n</think>\n\nHello! How can I help?".to_string()
+    }
+
+    #[test]
+    fn a_reply_without_a_tag_is_all_answer() {
+        assert_eq!(split_thinking("just an answer"), ("", "just an answer"));
+        assert_eq!(split_thinking(""), ("", ""));
+    }
+
+    #[test]
+    fn the_reasoning_and_the_answer_are_told_apart() {
+        let reply = thinking_reply();
+        let (reasoning, answer) = split_thinking(&reply);
+        assert_eq!(reasoning, "\nthe user greeted me, so I greet back\n");
+        assert_eq!(answer, "Hello! How can I help?");
+    }
+
+    #[test]
+    fn a_reasoning_that_was_never_closed_has_no_answer_yet() {
+        let (reasoning, answer) = split_thinking("<think>still thinking");
+        assert_eq!(reasoning, "still thinking");
+        assert_eq!(answer, "");
+    }
+
+    #[test]
+    fn a_closing_tag_without_an_opening_one_still_splits() {
+        let (reasoning, answer) = split_thinking("the thought</think>the answer");
+        assert_eq!(reasoning, "the thought");
+        assert_eq!(answer, "the answer");
+    }
+
+    #[test]
+    fn the_history_keeps_the_answer_and_not_the_reasoning() {
+        let mut conversation = Conversation::new();
+        conversation.push_user("hello");
+        conversation.push_token(&thinking_reply());
+        conversation.finish(Timings::default(), Some(StopReason::EndOfText));
+
+        assert_eq!(conversation.messages().len(), 2);
+        assert_eq!(
+            conversation.messages()[1].content,
+            "Hello! How can I help?",
+            "the reasoning is not what the next prompt carries"
+        );
+        assert!(
+            !conversation.prompt().contains("the user greeted me"),
+            "the prompt of the next turn holds no reasoning: {}",
+            conversation.prompt()
+        );
+    }
+
+    #[test]
+    fn a_reply_that_arrives_in_pieces_is_split_the_same_way() {
+        let reply = thinking_reply();
+        // Every way of cutting the reply: one piece, one byte at a time, and
+        // the cuts that fall inside a tag.
+        for step in [reply.len(), 7, 3, 1] {
+            let mut split = ThinkSplit::new();
+            let mut reasoning = String::new();
+            let mut answer = String::new();
+            let mut at = 0;
+            while at < reply.len() {
+                let end = (at + step).min(reply.len());
+                let (r, a) = split.push(&reply[at..end]);
+                reasoning.push_str(&r);
+                answer.push_str(&a);
+                at = end;
+            }
+            let (r, a) = split.finish();
+            reasoning.push_str(&r);
+            answer.push_str(&a);
+            assert_eq!(
+                (reasoning.as_str(), answer.as_str()),
+                split_thinking(&reply),
+                "cut into pieces of {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_byte_of_a_reply_is_lost_or_told_apart_twice() {
+        let mut split = ThinkSplit::new();
+        let mut reasoning = String::new();
+        let mut answer = String::new();
+        for piece in ["<th", "ink>a", "b</thi", "nk>cd", "ef"] {
+            let (r, a) = split.push(piece);
+            reasoning.push_str(&r);
+            answer.push_str(&a);
+        }
+        let (r, a) = split.finish();
+        reasoning.push_str(&r);
+        answer.push_str(&a);
+        assert_eq!(reasoning, "ab");
+        assert_eq!(answer, "cdef");
+    }
+
+    #[test]
+    fn the_answer_of_a_reply_that_only_thinks_is_empty() {
+        let mut split = ThinkSplit::new();
+        let (reasoning, answer) = split.push("<think>and nothing else");
+        let (rest, none) = split.finish();
+        assert_eq!(reasoning + &rest, "and nothing else");
+        assert_eq!(answer + &none, "");
     }
 
     #[test]

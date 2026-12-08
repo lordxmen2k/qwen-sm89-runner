@@ -118,14 +118,38 @@ pub fn parse_completion_request(body: &str) -> Result<CompletionRequest, String>
 }
 
 /// The body of a chat completion.
+///
+/// `content` is the answer and `reasoning` is what the model thought before
+/// it, which the other servers carry in `reasoning_content` beside `content`:
+/// llama.cpp's `deepseek` reasoning format and vLLM's reasoning parsers both
+/// answer with that field, so a client that knows how to read it from them
+/// reads it from the product the same way. A reply with no reasoning has no
+/// such field at all, rather than an empty one that says nothing.
 pub fn chat_completion(
     id: &str,
     created: u64,
     model: &str,
     content: &str,
+    reasoning: &str,
     finish_reason: &str,
     timings: &Timings,
 ) -> String {
+    let mut message = vec![
+        (
+            "role".to_string(),
+            JsonValue::String("assistant".to_string()),
+        ),
+        (
+            "content".to_string(),
+            JsonValue::String(content.to_string()),
+        ),
+    ];
+    if !reasoning.is_empty() {
+        message.push((
+            "reasoning_content".to_string(),
+            JsonValue::String(reasoning.to_string()),
+        ));
+    }
     JsonValue::Object(vec![
         ("id".to_string(), JsonValue::String(id.to_string())),
         (
@@ -138,19 +162,7 @@ pub fn chat_completion(
             "choices".to_string(),
             JsonValue::Array(vec![JsonValue::Object(vec![
                 ("index".to_string(), JsonValue::Number(0.0)),
-                (
-                    "message".to_string(),
-                    JsonValue::Object(vec![
-                        (
-                            "role".to_string(),
-                            JsonValue::String("assistant".to_string()),
-                        ),
-                        (
-                            "content".to_string(),
-                            JsonValue::String(content.to_string()),
-                        ),
-                    ]),
-                ),
+                ("message".to_string(), JsonValue::Object(message)),
                 (
                     "finish_reason".to_string(),
                     JsonValue::String(finish_reason.to_string()),
@@ -202,23 +214,39 @@ pub fn completion(
 /// The last chunk of a stream carries the finish reason and the numbers of
 /// the reply, so that a client that reads the whole stream knows everything
 /// the non-streaming answer holds.
+///
+/// A chunk carries what the model added to its reasoning, what it added to its
+/// answer, or nothing at all when it only ends the stream. The reasoning is in
+/// `reasoning_content` and never in `content`, the way llama.cpp and vLLM
+/// stream it.
 pub fn chat_chunk(
     id: &str,
     created: u64,
     model: &str,
     content: Option<&str>,
+    reasoning: Option<&str>,
     finish_reason: Option<&str>,
     timings: Option<&Timings>,
 ) -> String {
     let mut choice = vec![("index".to_string(), JsonValue::Number(0.0))];
-    let delta = match content {
-        Some(text) => JsonValue::Object(vec![(
-            "content".to_string(),
-            JsonValue::String(text.to_string()),
-        )]),
-        None => JsonValue::Object(Vec::new()),
-    };
-    choice.push(("delta".to_string(), delta));
+    let mut delta = Vec::new();
+    if let Some(text) = content {
+        if !text.is_empty() {
+            delta.push((
+                "content".to_string(),
+                JsonValue::String(text.to_string()),
+            ));
+        }
+    }
+    if let Some(text) = reasoning {
+        if !text.is_empty() {
+            delta.push((
+                "reasoning_content".to_string(),
+                JsonValue::String(text.to_string()),
+            ));
+        }
+    }
+    choice.push(("delta".to_string(), JsonValue::Object(delta)));
     choice.push((
         "finish_reason".to_string(),
         match finish_reason {
@@ -456,7 +484,7 @@ mod tests {
     #[test]
     fn a_number_that_was_not_measured_is_null() {
         let timings = Timings::default();
-        let body = chat_completion("id", 1, "m", "hi", "stop", &timings);
+        let body = chat_completion("id", 1, "m", "hi", "", "stop", &timings);
         let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
         let usage = value.get("usage").expect("the body holds a usage");
         assert_eq!(usage.get("prompt_tokens"), Some(&JsonValue::Null));
@@ -473,6 +501,83 @@ mod tests {
     }
 
     #[test]
+    fn the_reasoning_of_a_reply_is_beside_the_content_and_never_inside_it() {
+        let timings = Timings::default();
+        let body = chat_completion(
+            "id",
+            1,
+            "m",
+            "Hello!",
+            "the user greeted me",
+            "stop",
+            &timings,
+        );
+        let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
+        let message = value
+            .get("choices")
+            .and_then(|choices| choices.as_array())
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .expect("the body holds the message");
+        assert_eq!(message.get("content").and_then(|c| c.as_str()), Some("Hello!"));
+        assert_eq!(
+            message.get("reasoning_content").and_then(|c| c.as_str()),
+            Some("the user greeted me"),
+            "the reasoning is the field the other servers use"
+        );
+    }
+
+    #[test]
+    fn a_reply_without_reasoning_has_no_such_field() {
+        let timings = Timings::default();
+        let body = chat_completion("id", 1, "m", "Hello!", "", "stop", &timings);
+        let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
+        let message = value
+            .get("choices")
+            .and_then(|choices| choices.as_array())
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .expect("the body holds the message");
+        assert_eq!(
+            message.get("reasoning_content"),
+            None,
+            "a field that says nothing is not written"
+        );
+    }
+
+    #[test]
+    fn a_chunk_carries_the_reasoning_and_the_answer_apart() {
+        let chunk = chat_chunk("id", 1, "m", Some("Hi"), Some("thinking"), None, None);
+        let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
+        let delta = value
+            .get("choices")
+            .and_then(|choices| choices.as_array())
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("delta"))
+            .expect("the chunk holds a delta");
+        assert_eq!(delta.get("content").and_then(|c| c.as_str()), Some("Hi"));
+        assert_eq!(
+            delta.get("reasoning_content").and_then(|c| c.as_str()),
+            Some("thinking")
+        );
+
+        // A chunk that only reasons carries no content at all.
+        let chunk = chat_chunk("id", 1, "m", Some(""), Some("more"), None, None);
+        let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
+        let delta = value
+            .get("choices")
+            .and_then(|choices| choices.as_array())
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("delta"))
+            .expect("the chunk holds a delta");
+        assert_eq!(delta.get("content"), None, "no empty content is written");
+        assert_eq!(
+            delta.get("reasoning_content").and_then(|c| c.as_str()),
+            Some("more")
+        );
+    }
+
+    #[test]
     fn the_last_chunk_of_a_stream_carries_the_numbers() {
         let timings = Timings {
             prompt_tokens: Some(4),
@@ -480,7 +585,7 @@ mod tests {
             total_tokens: Some(6),
             ..Timings::default()
         };
-        let chunk = chat_chunk("id", 1, "m", None, Some("stop"), Some(&timings));
+        let chunk = chat_chunk("id", 1, "m", None, None, Some("stop"), Some(&timings));
         let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
         assert_eq!(
             value

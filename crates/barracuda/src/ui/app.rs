@@ -557,12 +557,14 @@ impl BarracudaApp {
     /// Reads what the running turns of the conversations report.
     fn drain_turns(&mut self) -> bool {
         let mut changed = false;
+        let mut ended_any = false;
         for tab in self.tabs.iter_mut() {
             let Some(mut turn) = tab.chat.turn.take() else {
                 continue;
             };
             let (reported, ended) = drain_one(&mut turn, &mut tab.chat);
             changed |= reported;
+            ended_any |= ended;
             if !ended {
                 tab.chat.turn = Some(turn);
             }
@@ -574,9 +576,13 @@ impl BarracudaApp {
         if let Some(mut turn) = self.client.chat.turn.take() {
             let (reported, ended) = drain_one(&mut turn, &mut self.client.chat);
             changed |= reported;
+            ended_any |= ended;
             if !ended {
                 self.client.chat.turn = Some(turn);
             }
+        }
+        if ended_any {
+            drop_busy_notice(&mut self.notice);
         }
         changed
     }
@@ -1288,6 +1294,22 @@ fn watched_path(reports: &[SessionReport]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Drops the line that says a turn is still running, when the turn has ended.
+///
+/// A message sent while the model was answering is refused with that line. The
+/// answer has arrived by the time the turn ends, so the line that said to wait
+/// would only be wrong from then on — and a red line under a finished answer
+/// reads as a failure that never happened. A line about anything else is left
+/// where it is.
+fn drop_busy_notice(notice: &mut Option<String>) {
+    if matches!(
+        notice.as_deref(),
+        Some("the model is still answering") | Some("the endpoint is still answering")
+    ) {
+        *notice = None;
+    }
+}
+
 /// Writes the events of a trace to a file, as JSON Lines.
 ///
 /// One event is one line, so the file can be read by anything that reads JSON
@@ -1516,9 +1538,9 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, model_field_width, startup_model, watched_path, write_log,
-        BarracudaApp, ChatState, ClientTurn, Turn, DEFAULT_WINDOW, MIN_WINDOW, WINDOW_CHROME,
-        WINDOW_ITEM_SPACING,
+        client_request, drain_one, drop_busy_notice, model_field_width, startup_model, watched_path,
+        write_log, BarracudaApp, ChatState, ClientTurn, Turn, DEFAULT_WINDOW, MIN_WINDOW,
+        WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::endpoint_client;
@@ -2033,6 +2055,31 @@ mod tests {
         let written = write_log(&path, &[]);
 
         assert!(written.is_err(), "a path that is not a file cannot be written");
+    }
+
+    /// The banner that says a turn is still running goes when the turn ends,
+    /// and a banner about anything else stays.
+    #[test]
+    fn the_line_that_says_to_wait_goes_when_the_answer_arrives() {
+        let mut notice = Some("the model is still answering".to_string());
+        drop_busy_notice(&mut notice);
+        assert_eq!(notice, None, "the answer has arrived");
+
+        let mut notice = Some("the endpoint is still answering".to_string());
+        drop_busy_notice(&mut notice);
+        assert_eq!(notice, None, "the answer has arrived");
+
+        let mut notice = Some("cannot save the log to C:\\x.jsonl".to_string());
+        drop_busy_notice(&mut notice);
+        assert_eq!(
+            notice.as_deref(),
+            Some("cannot save the log to C:\\x.jsonl"),
+            "a line about something else is not dropped"
+        );
+
+        let mut notice: Option<String> = None;
+        drop_busy_notice(&mut notice);
+        assert_eq!(notice, None);
     }
 
     /// A report of a session, for the file the disk row is about.

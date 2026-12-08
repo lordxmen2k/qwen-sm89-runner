@@ -637,10 +637,21 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
             Err(_) => return failed("the session produced no answer"),
         }
     };
+    // The answer is the content and the reasoning is beside it, never inside
+    // it: a client that shows the content shows the answer.
+    let (reasoning, answer) = chat::split_thinking(&text);
     Outcome::Response(http::Response::json(
         200,
         "OK",
-        openai::chat_completion(&id, created, &model, &text, stop.as_str(), &timings),
+        openai::chat_completion(
+            &id,
+            created,
+            &model,
+            answer,
+            reasoning,
+            stop.as_str(),
+            &timings,
+        ),
     ))
 }
 
@@ -805,18 +816,26 @@ impl Stream {
     /// Writes the answer to the socket, as the events come.
     fn run(&self, out: &mut TcpStream) -> std::io::Result<()> {
         out.write_all(http::stream_header().as_bytes())?;
+        // A chat reply is told apart as it comes: what the model reasons and
+        // what it answers never share a chunk, the way llama.cpp and vLLM
+        // stream `reasoning_content` beside `content`.
+        let mut split = chat::ThinkSplit::new();
         loop {
             match self.receiver.recv() {
                 Ok(CallEvent::Token { text, .. }) => {
                     let chunk = match self.kind {
-                        StreamKind::Chat => openai::chat_chunk(
-                            &self.id,
-                            self.created,
-                            &self.model,
-                            Some(&text),
-                            None,
-                            None,
-                        ),
+                        StreamKind::Chat => {
+                            let (reasoning, answer) = split.push(&text);
+                            openai::chat_chunk(
+                                &self.id,
+                                self.created,
+                                &self.model,
+                                Some(&answer),
+                                Some(&reasoning),
+                                None,
+                                None,
+                            )
+                        }
                         StreamKind::Completion => openai::completion_chunk(
                             &self.id,
                             self.created,
@@ -831,14 +850,33 @@ impl Stream {
                 Ok(CallEvent::Finished { timings, stop, .. }) => {
                     let measured = chat::Timings::measured(&timings);
                     let chunk = match self.kind {
-                        StreamKind::Chat => openai::chat_chunk(
-                            &self.id,
-                            self.created,
-                            &self.model,
-                            None,
-                            Some(stop.as_str()),
-                            Some(&measured),
-                        ),
+                        StreamKind::Chat => {
+                            // What the splitter held back — a tail that could
+                            // still have become a tag — is written before the
+                            // stream ends, so no byte of the reply is lost.
+                            let (reasoning, answer) = split.finish();
+                            if !reasoning.is_empty() || !answer.is_empty() {
+                                let tail = openai::chat_chunk(
+                                    &self.id,
+                                    self.created,
+                                    &self.model,
+                                    Some(&answer),
+                                    Some(&reasoning),
+                                    None,
+                                    None,
+                                );
+                                write_event(out, &tail)?;
+                            }
+                            openai::chat_chunk(
+                                &self.id,
+                                self.created,
+                                &self.model,
+                                None,
+                                None,
+                                Some(stop.as_str()),
+                                Some(&measured),
+                            )
+                        }
                         StreamKind::Completion => openai::completion_chunk(
                             &self.id,
                             self.created,
