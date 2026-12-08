@@ -109,6 +109,36 @@ fn host_bytes<'s>(
         .ok_or_else(|| EngineError::MissingTensor(name.to_owned()))
 }
 
+/// The bytes of one block of a weight type.
+fn block_bytes(ty: GgmlType) -> usize {
+    ty.type_size()
+}
+
+/// The block of a type, once the bytes of one expert are known to be a whole
+/// number of them.
+///
+/// An expert that is not a whole number of blocks cannot be read by a kernel
+/// that walks blocks, whatever offset it is given, so the model is refused by
+/// name here rather than somewhere inside a launch.
+fn whole_blocks(ty: GgmlType, expert_bytes: usize, name: &str) -> Result<usize, EngineError> {
+    let block = block_bytes(ty);
+    if !expert_bytes.is_multiple_of(block) {
+        return Err(EngineError::UnsupportedShape(format!(
+            "one expert of {name} is {expert_bytes} bytes, which is not a whole number of the \
+             {block}-byte blocks of its type"
+        )));
+    }
+    Ok(block)
+}
+
+/// The smallest multiple of `alignment` that is not below `value`.
+fn align_up(value: usize, alignment: usize) -> usize {
+    if alignment == 0 {
+        return value;
+    }
+    value.div_ceil(alignment) * alignment
+}
+
 /// The tensors a forward pass moves onto the device one at a time.
 ///
 /// The expert tensors are not here: a mixture-of-experts layer gathers only
@@ -360,6 +390,20 @@ impl<B: Backend> Engine<B> {
     /// The budget of weight bytes this engine was given, when it has one.
     pub fn weight_budget(&self) -> Option<usize> {
         self.residency.budget()
+    }
+
+    /// What the device measured since it last forgot its counters, or `None`
+    /// when the device does not measure.
+    ///
+    /// The counters are taken by the backend, so a caller that wants the
+    /// numbers of one run calls [`Engine::reset_stats`] before it.
+    pub fn stats(&self) -> Option<kernels::BackendStats> {
+        self.backend.stats()
+    }
+
+    /// Forgets the counters of the device, so a measurement starts from zero.
+    pub fn reset_stats(&self) {
+        self.backend.reset_stats();
     }
 
     pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngineError> {
@@ -708,7 +752,22 @@ impl<B: Backend> Engine<B> {
         let up_bytes = up_meta.expert_bytes()?;
         let down_bytes = down_meta.expert_bytes()?;
         let chosen = route.experts.len();
-        let slab_len = chosen * (gate_bytes + up_bytes + down_bytes);
+
+        // The three groups of experts sit in one buffer, and a kernel reads a
+        // group from a whole number of its own blocks. A model may hold its
+        // three expert tensors in three different quantisations -- a real
+        // mixture-of-experts model does -- so each group starts at an offset
+        // that is a multiple of the block of the type it holds, and the gaps
+        // between them are padding.
+        // The gate group starts the buffer, so its own block needs no
+        // alignment. The check is still made: an expert that is not a whole
+        // number of blocks cannot be read from any offset.
+        whole_blocks(gate_meta.ty, gate_bytes, &moe.gate_experts)?;
+        let up_block = whole_blocks(up_meta.ty, up_bytes, &moe.up_experts)?;
+        let down_block = whole_blocks(down_meta.ty, down_bytes, &moe.down_experts)?;
+        let up_base = align_up(chosen * gate_bytes, up_block);
+        let down_base = align_up(up_base + chosen * up_bytes, down_block);
+        let slab_len = down_base + chosen * down_bytes;
 
         self.scratch.slab_host.clear();
         self.scratch.slab_host.reserve(slab_len);
@@ -726,6 +785,7 @@ impl<B: Backend> Engine<B> {
                         ))
                     })?);
             }
+            self.scratch.slab_host.resize(up_base, 0);
             for expert in &route.experts {
                 let at = expert * up_bytes;
                 self.scratch
@@ -736,6 +796,7 @@ impl<B: Backend> Engine<B> {
                         ))
                     })?);
             }
+            self.scratch.slab_host.resize(down_base, 0);
             for expert in &route.experts {
                 let at = expert * down_bytes;
                 self.scratch
@@ -753,9 +814,6 @@ impl<B: Backend> Engine<B> {
         }
         self.backend
             .upload(&mut self.scratch.slab, &self.scratch.slab_host)?;
-
-        let up_base = chosen * gate_bytes;
-        let down_base = chosen * (gate_bytes + up_bytes);
 
         let mut accumulated = false;
         for (slot, weight) in route.weights.iter().enumerate() {
@@ -908,5 +966,43 @@ impl<B: Backend> Engine<B> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::{align_up, block_bytes, whole_blocks};
+    use quant::GgmlType;
+
+    #[test]
+    fn an_offset_is_rounded_up_to_a_whole_block() {
+        assert_eq!(align_up(0, 34), 0, "nothing needs no room");
+        assert_eq!(align_up(1, 34), 34);
+        assert_eq!(align_up(34, 34), 34, "a whole block is left alone");
+        assert_eq!(align_up(35, 34), 68);
+        assert_eq!(align_up(32768, 34), 32776, "the offset that broke a real model");
+        assert_eq!(align_up(7, 1), 7, "a type of one byte per element aligns to itself");
+    }
+
+    #[test]
+    fn the_blocks_of_the_types_a_model_mixes_are_what_the_file_says() {
+        assert_eq!(block_bytes(GgmlType::Q8_0), 34);
+        assert_eq!(block_bytes(GgmlType::Q4K), 144);
+        assert_eq!(block_bytes(GgmlType::Q6K), 210);
+        assert_eq!(block_bytes(GgmlType::F32), 4);
+    }
+
+    #[test]
+    fn an_expert_of_whole_blocks_is_accepted_and_one_of_halves_is_refused() {
+        assert_eq!(whole_blocks(GgmlType::Q6K, 1_290_240, "down").unwrap(), 210);
+        let refused = whole_blocks(GgmlType::Q6K, 1_290_245, "blk.0.ffn_down_exps.weight");
+        let reason = match refused {
+            Err(err) => err.to_string(),
+            Ok(block) => panic!("a ragged expert was accepted as {block} bytes of blocks"),
+        };
+        assert!(
+            reason.contains("blk.0.ffn_down_exps.weight") && reason.contains("210"),
+            "the refusal has to name the tensor and the block: {reason}"
+        );
     }
 }

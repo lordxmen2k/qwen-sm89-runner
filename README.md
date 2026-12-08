@@ -222,11 +222,19 @@ and only the experts a token is routed to are moved at all. The answers are the
 same either way, which the tests pin. A load that fails says that it failed,
 with the reason the device gave.
 
-Measured on this machine, in the release profile, on a 12 GB card: the dense
-`Qwen3-32B-IQ3_XS` — 13,062 MiB of weights over 64 layers, in `IQ3_XXS` and
-`IQ3_S` — runs with a 4 GiB weight budget, so most of it streams. A prompt of
-five tokens took 26.5 s and sixteen tokens took 62.9 s, 0.25 tokens per second.
-The measurement is the acceptance run:
+Measured on this machine, in the release profile, on a 12 GB card, with a 4 GiB
+weight budget so most of the weights stream:
+
+| model | weights | prompt of 5 tokens | 16 tokens | rate |
+| --- | --- | --- | --- | --- |
+| `Qwen3-32B-IQ3_XS`, dense, 64 layers | 13,062 MiB | 32.0 s | 21.5 s | 0.74 tokens/s |
+| `Qwen3-30B-A3B-Q4_K_M`, 48 layers, 128 experts, 8 used | 17,763 MiB | 19.0 s | 16.9 s | 0.95 tokens/s |
+
+Both are larger than the card, and both answer. The mixture-of-experts model
+moves only the experts a token is routed to. The first prompt of a model pays
+for reading the file, so it is slower than the tokens after it; with the file
+already in the page cache the same mixture-of-experts run measured 3.72
+tokens/s. The measurement is the acceptance run:
 
 ```powershell
 cargo test --release --test real_model_run -- --ignored --nocapture
@@ -234,6 +242,17 @@ cargo test --release --test real_model_run -- --ignored --nocapture
 
 `BARRACUDA_WEIGHT_BUDGET_MB` sets another budget and `BARRACUDA_REAL_MODEL`
 another model; a machine without the file says so and the test passes.
+
+`tests/profile_run.rs` says where the seconds of a token go, from counters the
+device keeps rather than from an estimate:
+
+```powershell
+cargo test --release --test profile_run -- --ignored --nocapture
+```
+
+The kernels are measured on their own by `crates/kernels/tests/gemv_speed.rs`,
+which reports the rate at which a GEMV reads its weights, so a change to a
+kernel is judged by a number rather than by a feeling.
 
 What the operating system keeps is decided in the **Run** window of the
 application. A mode (`normal`, `balanced`, `performance`) is a policy: a share

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -9,7 +10,7 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
 
-use crate::{gemv_at_layout, Backend, KernelError, KvDType, RopeParams};
+use crate::{gemv_at_layout, Backend, BackendStats, KernelError, KvDType, RopeParams};
 
 /// Every kernel this backend can launch. The list grows as kernels are added;
 /// a name that is missing from the loaded PTX is a startup error, not a
@@ -159,6 +160,10 @@ pub struct CudaBackend {
     allocated: Arc<AtomicUsize>,
     /// The scratch buffers `axpy` composes its two steps with.
     scratch: Mutex<AxpyScratch>,
+    /// What this backend measured. The counters are taken, never estimated,
+    /// and a reader who wants a measurement of one run calls
+    /// [`Backend::reset_stats`] before it.
+    stats: Mutex<BackendStats>,
 }
 
 impl CudaBackend {
@@ -245,10 +250,21 @@ impl CudaBackend {
             funcs,
             allocated: Arc::new(AtomicUsize::new(0)),
             scratch: Mutex::new(AxpyScratch::default()),
+            stats: Mutex::new(BackendStats::default()),
         })
     }
 
+    /// Adds to one counter of the measurement.
+    fn measure(&self, add: impl FnOnce(&mut BackendStats)) {
+        if let Ok(mut stats) = self.stats.lock() {
+            add(&mut stats);
+        }
+    }
+
     pub(crate) fn func(&self, name: &str) -> Result<&CudaFunction, KernelError> {
+        // Every launch path asks for its kernel here, so counting here counts
+        // the launches of the whole backend.
+        self.measure(|stats| stats.launches += 1);
         self.funcs
             .get(name)
             .ok_or_else(|| KernelError::Backend(format!("kernel {name} is not loaded")))
@@ -272,10 +288,15 @@ impl CudaBackend {
     }
 
     pub fn upload_bytes(&self, src: &[u8]) -> Result<CudaBuf, KernelError> {
+        let started = Instant::now();
         let data = self
             .stream
             .clone_htod(src)
             .map_err(|e| KernelError::Backend(format!("upload {} bytes: {e}", src.len())))?;
+        self.measure(|stats| {
+            stats.upload_bytes += src.len() as u64;
+            stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        });
         self.allocated.fetch_add(src.len(), Ordering::Relaxed);
         Ok(CudaBuf {
             data,
@@ -285,10 +306,15 @@ impl CudaBackend {
     }
 
     pub fn download_bytes(&self, src: &CudaBuf, dst: &mut [u8]) -> Result<(), KernelError> {
+        let started = Instant::now();
         let host = self
             .stream
             .clone_dtoh(&src.data)
             .map_err(|e| KernelError::Backend(format!("download: {e}")))?;
+        self.measure(|stats| {
+            stats.download_bytes += host.len() as u64;
+            stats.download_nanos += started.elapsed().as_nanos() as u64;
+        });
         if host.len() != dst.len() {
             return Err(KernelError::BadSize {
                 name: "download",
@@ -301,9 +327,16 @@ impl CudaBackend {
     }
 
     pub fn sync_stream(&self) -> Result<(), KernelError> {
-        self.stream
+        let started = Instant::now();
+        let outcome = self
+            .stream
             .synchronize()
-            .map_err(|e| KernelError::Backend(format!("stream synchronize: {e}")))
+            .map_err(|e| KernelError::Backend(format!("stream synchronize: {e}")));
+        self.measure(|stats| {
+            stats.syncs += 1;
+            stats.sync_nanos += started.elapsed().as_nanos() as u64;
+        });
+        outcome
     }
 
     /// The M2 proof path. Kept as a permanent PTX-loading self-test.
@@ -426,6 +459,25 @@ impl CudaBackend {
     }
 }
 
+/// Threads of one GEMV block. Eight warps, so a block covers eight rows.
+const GEMV_THREADS: u32 = 256;
+
+/// The launch of a GEMV of `rows` rows.
+///
+/// The kernels give one warp to each row, so a block of [`GEMV_THREADS`]
+/// threads covers `GEMV_THREADS / 32` rows and the grid covers the rest. A
+/// launch that is wider than the rows wastes warps that return at once, which
+/// costs nothing but the threads.
+fn gemv_launch_config(rows: u32) -> LaunchConfig {
+    let rows_per_block = GEMV_THREADS / 32;
+    let blocks = rows.div_ceil(rows_per_block).max(1);
+    LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (GEMV_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// The committed kernel that computes `y = W·x` for one weight type.
 fn gemv_kernel(ty: GgmlType) -> &'static str {
     match ty {
@@ -471,10 +523,15 @@ impl Backend for CudaBackend {
         // replaced. The old allocation is freed when the field is
         // overwritten. The replacement holds exactly as many bytes as the
         // slice it replaces, so the device byte count does not move.
+        let started = Instant::now();
         let fresh = self
             .stream
             .clone_htod(src)
             .map_err(|e| KernelError::Backend(format!("upload {} bytes: {e}", src.len())))?;
+        self.measure(|stats| {
+            stats.upload_bytes += src.len() as u64;
+            stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        });
         dst.data = fresh;
         dst.bytes = src.len();
         Ok(())
@@ -521,7 +578,7 @@ impl Backend for CudaBackend {
         })?;
 
         let f = self.func(name)?;
-        let cfg = LaunchConfig::for_num_elems(as_u32(rows, "gemv rows")?);
+        let cfg = gemv_launch_config(as_u32(rows, "gemv rows")?);
         // The builder keeps a pointer to each argument, so the scalars must
         // live until the launch.
         let rows_u32 = as_u32(rows, "gemv rows")?;
@@ -642,6 +699,14 @@ impl Backend for CudaBackend {
 
     fn device_bytes(&self) -> usize {
         self.device_bytes_allocated()
+    }
+
+    fn stats(&self) -> Option<BackendStats> {
+        self.stats.lock().ok().map(|stats| *stats)
+    }
+
+    fn reset_stats(&self) {
+        self.measure(|stats| *stats = BackendStats::default());
     }
 
     fn gather_row(

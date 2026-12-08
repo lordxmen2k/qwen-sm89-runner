@@ -338,16 +338,70 @@ pub const MOE_ARCH: &str = "qwen3moe";
 /// which a token uses 2, a shared expert of width 32, vocabulary 32. Every
 /// tensor is F32.
 pub fn moe_fixture_seeded(seed: u32) -> Vec<u8> {
-    moe_fixture(seed, true)
+    moe_fixture(seed, true, 0)
 }
 
 /// The same model without the shared expert, so a build can be checked
 /// against a model whose every feed-forward weight is routed.
 pub fn moe_fixture_seeded_without_shared_expert(seed: u32) -> Vec<u8> {
-    moe_fixture(seed, false)
+    moe_fixture(seed, false, 0)
 }
 
-fn moe_fixture(seed: u32, shared: bool) -> Vec<u8> {
+/// The same model with the experts that project back down held as Q8_0, so a
+/// build is checked against a model whose three expert tensors are not all of
+/// one type. A real mixture-of-experts model is quantised this way: the gate
+/// and up projections of one quantisation and the down projection of another.
+pub fn moe_fixture_seeded_with_quantised_down_experts(seed: u32) -> Vec<u8> {
+    moe_fixture(seed, true, 8)
+}
+
+/// The type id of Q8_0, as a GGUF file names it.
+const Q8_0: u32 = 8;
+
+/// The bits of an f32 as an f16.
+///
+/// The fixtures hold small values, so the normal range is all that is needed:
+/// a value below the smallest f16 normal is flushed to zero and one above the
+/// largest is an infinity. The decoder reads the same bits back, so a fixture
+/// and a reader of it cannot disagree.
+fn f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = ((bits >> 13) & 0x3ff) as u16;
+    if value == 0.0 {
+        return sign;
+    }
+    if exponent >= 31 {
+        return sign | 0x7c00;
+    }
+    if exponent <= 0 {
+        return sign;
+    }
+    sign | ((exponent as u16) << 10) | mantissa
+}
+
+/// The values of a tensor as Q8_0 blocks: 32 values to a block, each block a
+/// scale in f16 followed by 32 signed bytes. The scale is the largest
+/// magnitude of the block over 127, which is the quantisation ggml uses.
+fn q8_0(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() / 32 * 34);
+    for block in values.chunks(32) {
+        let amax = block.iter().fold(0.0f32, |largest, v| largest.max(v.abs()));
+        let d = amax / 127.0;
+        out.extend_from_slice(&f16_bits(d).to_le_bytes());
+        for value in block {
+            let q = if d > 0.0 { (value / d).round() } else { 0.0 };
+            out.push(q.clamp(-127.0, 127.0) as i8 as u8);
+        }
+        // A block of the file always holds 32 quants, even when the tensor
+        // ends early: the reader walks whole blocks.
+        out.resize(out.len() + (32 - block.len()), 0);
+    }
+    out
+}
+
+fn moe_fixture(seed: u32, shared: bool, down_experts_ty: u32) -> Vec<u8> {
     let hidden = MOE_HIDDEN;
     let ffn = MOE_EXPERT_FFN;
     let experts = MOE_EXPERTS;
@@ -394,44 +448,63 @@ fn moe_fixture(seed: u32, shared: bool) -> Vec<u8> {
     };
 
     let mut specs: Vec<TensorSpec> = Vec::new();
-    let mut push = |name: String, dims: Vec<u64>| {
+    // The values of a tensor come from the same stream whatever type they are
+    // written as, so adding a type changes how a tensor is stored and never
+    // what the tensor holds.
+    let mut push = |name: String, dims: Vec<u64>, ty: u32| {
         let count: u64 = dims.iter().product();
         let data = fill(count);
-        specs.push(TensorSpec { name, dims, ty: 0, data });
+        let data = if ty == Q8_0 {
+            let values: Vec<f32> = data
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            q8_0(&values)
+        } else {
+            data
+        };
+        specs.push(TensorSpec { name, dims, ty, data });
     };
 
-    push("token_embd.weight".into(), vec![hidden, MOE_VOCAB]);
+    push("token_embd.weight".into(), vec![hidden, MOE_VOCAB], 0);
     for i in 0..2 {
-        push(format!("blk.{i}.attn_norm.weight"), vec![hidden]);
-        push(format!("blk.{i}.attn_q.weight"), vec![hidden, q_dim]);
-        push(format!("blk.{i}.attn_k.weight"), vec![hidden, kv_dim]);
-        push(format!("blk.{i}.attn_v.weight"), vec![hidden, kv_dim]);
-        push(format!("blk.{i}.attn_q_norm.weight"), vec![head_dim]);
-        push(format!("blk.{i}.attn_k_norm.weight"), vec![head_dim]);
-        push(format!("blk.{i}.attn_output.weight"), vec![q_dim, hidden]);
-        push(format!("blk.{i}.ffn_norm.weight"), vec![hidden]);
-        push(format!("blk.{i}.ffn_gate_inp.weight"), vec![hidden, experts]);
+        push(format!("blk.{i}.attn_norm.weight"), vec![hidden], 0);
+        push(format!("blk.{i}.attn_q.weight"), vec![hidden, q_dim], 0);
+        push(format!("blk.{i}.attn_k.weight"), vec![hidden, kv_dim], 0);
+        push(format!("blk.{i}.attn_v.weight"), vec![hidden, kv_dim], 0);
+        push(format!("blk.{i}.attn_q_norm.weight"), vec![head_dim], 0);
+        push(format!("blk.{i}.attn_k_norm.weight"), vec![head_dim], 0);
+        push(format!("blk.{i}.attn_output.weight"), vec![q_dim, hidden], 0);
+        push(format!("blk.{i}.ffn_norm.weight"), vec![hidden], 0);
+        push(
+            format!("blk.{i}.ffn_gate_inp.weight"),
+            vec![hidden, experts],
+            0,
+        );
         push(
             format!("blk.{i}.ffn_gate_exps.weight"),
             vec![hidden, ffn, experts],
+            0,
         );
         push(
             format!("blk.{i}.ffn_up_exps.weight"),
             vec![hidden, ffn, experts],
+            0,
         );
         push(
             format!("blk.{i}.ffn_down_exps.weight"),
             vec![ffn, hidden, experts],
+            down_experts_ty,
         );
         if shared {
-            push(format!("blk.{i}.ffn_gate_inp_shexp.weight"), vec![hidden]);
-            push(format!("blk.{i}.ffn_gate_shexp.weight"), vec![hidden, ffn]);
-            push(format!("blk.{i}.ffn_up_shexp.weight"), vec![hidden, ffn]);
-            push(format!("blk.{i}.ffn_down_shexp.weight"), vec![ffn, hidden]);
+            push(format!("blk.{i}.ffn_gate_inp_shexp.weight"), vec![hidden], 0);
+            push(format!("blk.{i}.ffn_gate_shexp.weight"), vec![hidden, ffn], 0);
+            push(format!("blk.{i}.ffn_up_shexp.weight"), vec![hidden, ffn], 0);
+            push(format!("blk.{i}.ffn_down_shexp.weight"), vec![ffn, hidden], 0);
         }
     }
-    push("output_norm.weight".into(), vec![hidden]);
-    push("output.weight".into(), vec![hidden, MOE_VOCAB]);
+    push("output_norm.weight".into(), vec![hidden], 0);
+    push("output.weight".into(), vec![hidden, MOE_VOCAB], 0);
 
     let kv_ref: Vec<(&str, Value)> = kv.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     gguf_bytes_with_data(&kv_ref, &specs, 32)

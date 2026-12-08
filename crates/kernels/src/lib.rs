@@ -261,6 +261,43 @@ pub trait Backend {
     fn device_bytes(&self) -> usize {
         0
     }
+
+    /// What this backend measured since it was created, or `None` when it
+    /// does not measure.
+    ///
+    /// A backend that does not measure reports nothing at all rather than
+    /// zeros, so a reader never sees a number that was never taken.
+    fn stats(&self) -> Option<BackendStats> {
+        None
+    }
+
+    /// Forgets the counters, so a measurement starts from zero.
+    fn reset_stats(&self) {}
+}
+
+/// Where a backend spent its bytes and its time.
+///
+/// Every field is a count of something this process did. A field is never an
+/// estimate: a backend that does not measure returns [`Backend::stats`] of
+/// `None` instead of a struct of zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackendStats {
+    /// Bytes copied from the host onto the device.
+    pub upload_bytes: u64,
+    /// Nanoseconds spent inside those copies, which includes allocating the
+    /// device buffer they land in.
+    pub upload_nanos: u64,
+    /// Bytes copied from the device to the host.
+    pub download_bytes: u64,
+    /// Nanoseconds spent inside those copies.
+    pub download_nanos: u64,
+    /// How many kernels were launched.
+    pub launches: u64,
+    /// How many times the host waited for the device to finish.
+    pub syncs: u64,
+    /// Nanoseconds the host spent waiting for the device to finish, which is
+    /// the work the device had not done when the host asked.
+    pub sync_nanos: u64,
 }
 
 /// The shape of one `gemv_at` call: the bytes one row of the block occupies

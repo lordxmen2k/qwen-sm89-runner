@@ -15,8 +15,12 @@ use gguf::GgufModel;
 use half::f16;
 use kernels::CpuRefBackend;
 use model::{validate, ArchConfig};
+use quant::GgmlType;
 use tempfile::tempdir;
-use testutil::{moe_fixture_seeded, moe_fixture_seeded_without_shared_expert, MOE_VOCAB};
+use testutil::{
+    moe_fixture_seeded, moe_fixture_seeded_with_quantised_down_experts,
+    moe_fixture_seeded_without_shared_expert, MOE_VOCAB,
+};
 
 fn write(bytes: Vec<u8>) -> (tempfile::TempDir, PathBuf) {
     let dir = tempdir().unwrap();
@@ -31,16 +35,21 @@ struct Weights {
 }
 
 impl Weights {
+    /// The values of a tensor, whatever type the file holds it in.
+    ///
+    /// A model of one quantisation and a model of several are read the same
+    /// way here, so the reference below does not change with the fixture.
     fn tensor(&self, name: &str) -> Vec<f32> {
         let t = self
             .model
             .tensor(name)
             .unwrap()
             .unwrap_or_else(|| panic!("the fixture has no tensor {name}"));
-        t.data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+        let count: usize = t.info.dims.iter().map(|d| *d as usize).product();
+        let ty = GgmlType::from_id(t.info.ggml_type).expect("a type this build decodes");
+        let mut out = vec![0.0f32; count];
+        quant::dequantize(ty, t.data, &mut out).expect("the tensor decodes");
+        out
     }
 
     fn dims(&self, name: &str) -> Vec<usize> {
@@ -331,6 +340,34 @@ fn engine_for(path: &Path, ctx: usize) -> Engine<CpuRefBackend> {
 #[test]
 fn a_mixture_of_experts_model_matches_the_reference_at_every_position() {
     let (_dir, path) = write(moe_fixture_seeded(7));
+    let mut engine = engine_for(&path, 16);
+    let mut cache = Vec::new();
+
+    let mut token = 3u32;
+    for pos in 0..5 {
+        let expected = reference(&path, token, pos, &mut cache);
+        let got = engine.forward(token, pos).unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (index, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "position {pos} logit {index}: the engine gave {a} and the reference {b}"
+            );
+        }
+        token = sample_greedy(&expected);
+    }
+}
+
+/// A model whose three expert tensors are not all of one type.
+///
+/// A real mixture-of-experts model is quantised this way, and the experts a
+/// token uses are gathered into one buffer, so the place each group of experts
+/// starts in that buffer has to suit the type of the group that starts there.
+/// A build that packs them back to back reads the down projection from an
+/// offset that is not a whole number of its blocks.
+#[test]
+fn a_model_whose_experts_are_of_different_types_matches_the_reference() {
+    let (_dir, path) = write(moe_fixture_seeded_with_quantised_down_experts(11));
     let mut engine = engine_for(&path, 16);
     let mut cache = Vec::new();
 
