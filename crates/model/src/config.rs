@@ -1,4 +1,4 @@
-use gguf::{GgufModel, Metadata};
+use gguf::{GgufError, GgufModel, Metadata, Value};
 
 use crate::detect::{detect_model, Detection};
 use crate::error::ModelError;
@@ -21,6 +21,23 @@ pub struct ArchConfig {
     pub vocab_size: usize,
     pub has_qk_norm: bool,
     pub tied_output: bool,
+    /// How many experts the model has, when the metadata names them.
+    ///
+    /// A dense model has none, and the field stays `None`.
+    pub expert_count: Option<usize>,
+    /// How many experts a token is routed to, when the metadata names it.
+    pub expert_used_count: Option<usize>,
+    /// How wide the feed-forward of one expert is, when the metadata names
+    /// it.
+    pub expert_ffn_length: Option<usize>,
+    /// How wide the feed-forward of the shared expert is, when the metadata
+    /// names it.
+    pub shared_expert_ffn_length: Option<usize>,
+    /// The scale llama.cpp multiplies the routing weights by; 1.0 when the
+    /// model states none.
+    pub expert_weights_scale: f32,
+    /// Whether a layer carries the shared expert's input gate.
+    pub shared_expert_gate: bool,
 }
 
 impl ArchConfig {
@@ -65,7 +82,10 @@ impl ArchConfig {
 
         let block_count = md.u32(&p("block_count"))? as usize;
         let embedding_length = md.u32(&p("embedding_length"))? as usize;
-        let feed_forward_length = md.u32(&p("feed_forward_length"))? as usize;
+        // A mixture-of-experts model may state no plain feed-forward width at
+        // all -- its experts carry their own -- so an absent key is zero here
+        // and `validate` refuses a dense layer that has no width to check.
+        let feed_forward_length = md.u32_or(&p("feed_forward_length"), 0) as usize;
         let head_count = md.u32(&p("attention.head_count"))? as usize;
         let head_count_kv = md.u32(&p("attention.head_count_kv"))? as usize;
 
@@ -85,7 +105,22 @@ impl ArchConfig {
         let has_qk_norm = model.tensor("blk.0.attn_q_norm.weight")?.is_some();
         let tied_output = model.tensor("output.weight")?.is_none();
 
-        Ok(ArchConfig {
+        // The experts of a mixture-of-experts model.  A dense model names
+        // none of them, and then every one of these stays empty.
+        let expert_count = read_usize(md, &p("expert_count"))?;
+        let expert_used_count = read_usize(md, &p("expert_used_count"))?;
+        let expert_ffn_length = read_expert_ffn_length(md, &p("expert_feed_forward_length"))?;
+        let shared_expert_ffn_length =
+            read_usize(md, &p("expert_shared_feed_forward_length"))?;
+        // The scale the routing weights carry, when the model states one.
+        let expert_weights_scale = md.f32_or(&p("expert_weights_scale"), 1.0);
+        // The shared expert is there when a layer carries its input gate.
+        let shared_expert_gate = model
+            .tensors()?
+            .iter()
+            .any(|t| t.info.name.ends_with(".ffn_gate_inp_shexp.weight"));
+
+        let cfg = ArchConfig {
             arch,
             block_count,
             embedding_length,
@@ -100,6 +135,137 @@ impl ArchConfig {
             vocab_size,
             has_qk_norm,
             tied_output,
-        })
+            expert_count,
+            expert_used_count,
+            expert_ffn_length,
+            shared_expert_ffn_length,
+            expert_weights_scale,
+            shared_expert_gate,
+        };
+        cfg.check_expert_facts()?;
+        Ok(cfg)
+    }
+
+    /// Checks the expert facts against each other.
+    ///
+    /// A count that cannot be true is refused: a model this build cannot
+    /// describe is a model it does not run.  A model with no experts has
+    /// nothing to check.
+    pub(crate) fn check_expert_facts(&self) -> Result<(), ModelError> {
+        if let Some(experts) = self.expert_count {
+            if experts < 1 {
+                return Err(ModelError::Unsupported(format!(
+                    "{}.expert_count is {experts}, and a model needs at least one expert",
+                    self.arch
+                )));
+            }
+        }
+        if let Some(used) = self.expert_used_count {
+            if used < 1 {
+                return Err(ModelError::Unsupported(format!(
+                    "{}.expert_used_count is {used}, and every token of a \
+                     mixture-of-experts model is routed to at least one expert",
+                    self.arch
+                )));
+            }
+            if let Some(experts) = self.expert_count {
+                if used > experts {
+                    return Err(ModelError::Unsupported(format!(
+                        "{}.expert_used_count is {used}, but the model has only {experts} \
+                         experts ({}.expert_count)",
+                        self.arch, self.arch
+                    )));
+                }
+            }
+        }
+        if let Some(width) = self.expert_ffn_length {
+            if width < 1 {
+                return Err(ModelError::Unsupported(format!(
+                    "{}.expert_feed_forward_length is {width}, and the feed-forward of an \
+                     expert is at least one wide",
+                    self.arch
+                )));
+            }
+        }
+        if let Some(width) = self.shared_expert_ffn_length {
+            if width < 1 {
+                return Err(ModelError::Unsupported(format!(
+                    "{}.expert_shared_feed_forward_length is {width}, and the feed-forward \
+                     of the shared expert is at least one wide",
+                    self.arch
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads an optional count from the metadata.
+///
+/// A value that is not an integer is refused: the metadata says something
+/// this build cannot read, and a count it cannot read is never guessed.
+fn read_usize(md: &Metadata, key: &str) -> Result<Option<usize>, ModelError> {
+    match md.get(key) {
+        None => Ok(None),
+        Some(value) => match integer(value) {
+            Some(count) => Ok(Some(count)),
+            None => Err(ModelError::Metadata(GgufError::WrongType(key.to_owned()))),
+        },
+    }
+}
+
+/// Reads how wide the feed-forward of one expert is.
+///
+/// The key holds either one width for every expert or one width per layer;
+/// llama.cpp accepts both.  An array is read only when every layer says the
+/// same width, because one number is what the configuration carries: an
+/// array of widths that disagree is a model this build cannot describe.
+fn read_expert_ffn_length(md: &Metadata, key: &str) -> Result<Option<usize>, ModelError> {
+    let Some(value) = md.get(key) else {
+        return Ok(None);
+    };
+    let Value::Array(items) = value else {
+        return match integer(value) {
+            Some(width) => Ok(Some(width)),
+            None => Err(ModelError::Metadata(GgufError::WrongType(key.to_owned()))),
+        };
+    };
+    let mut widths = Vec::with_capacity(items.len());
+    for item in items {
+        match integer(item) {
+            Some(width) => widths.push(width),
+            None => return Err(ModelError::Metadata(GgufError::WrongType(key.to_owned()))),
+        }
+    }
+    let Some(&first) = widths.first() else {
+        // An array with nothing in it names no width at all.
+        return Ok(None);
+    };
+    if widths.iter().all(|w| *w == first) {
+        return Ok(Some(first));
+    }
+    Err(ModelError::Unsupported(format!(
+        "the metadata key {key} holds one width per layer and they disagree ({}), so this \
+         build cannot tell how wide an expert is",
+        widths
+            .iter()
+            .map(|w| w.to_string())
+            .collect::<Vec<String>>()
+            .join(", ")
+    )))
+}
+
+/// The integer a metadata value holds, when it holds one.
+fn integer(value: &Value) -> Option<usize> {
+    match value {
+        Value::U8(v) => Some(*v as usize),
+        Value::U16(v) => Some(*v as usize),
+        Value::U32(v) => Some(*v as usize),
+        Value::U64(v) => usize::try_from(*v).ok(),
+        Value::I8(v) => usize::try_from(*v).ok(),
+        Value::I16(v) => usize::try_from(*v).ok(),
+        Value::I32(v) => usize::try_from(*v).ok(),
+        Value::I64(v) => usize::try_from(*v).ok(),
+        _ => None,
     }
 }

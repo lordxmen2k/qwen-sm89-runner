@@ -99,8 +99,10 @@ fn a_session_says_what_it_left_the_system() {
     rt.shutdown();
 }
 
-/// A reserve that leaves no budget is honoured: nothing fits, the trace says
-/// so, and the model is still attempted because the user asked for it.
+/// A reserve that leaves no budget is honoured: nothing fits, the trace warns
+/// with the numbers of the machine, and the attempt that follows fails because
+/// the device was given no room for a single weight. The reserve is a
+/// decision, so the product does not quietly take what the user kept.
 #[test]
 fn a_reserve_that_leaves_no_budget_makes_nothing_fit() {
     let dir = tempfile::tempdir().unwrap();
@@ -132,11 +134,21 @@ fn a_reserve_that_leaves_no_budget_makes_nothing_fit() {
             .any(|x| matches!(x.kind, EventKind::PlanComputed { fits: false, .. })),
         "the plan says it does not fit: {events:?}"
     );
+
+    let reason = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("the attempt is made and reported");
     assert!(
-        events
-            .iter()
-            .any(|x| matches!(x.kind, EventKind::EngineReady { .. })),
-        "the model is attempted anyway: {events:?}"
+        reason.contains("could not be run on this machine"),
+        "the failure says the model was attempted: {reason}"
+    );
+    assert!(
+        reason.contains("budget"),
+        "the failure says the budget is what stopped it: {reason}"
     );
 
     rt.shutdown();

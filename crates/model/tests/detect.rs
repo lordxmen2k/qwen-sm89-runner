@@ -33,17 +33,29 @@ fn spec(name: &str, dims: &[u64]) -> TensorSpec {
 }
 
 /// The metadata of a small dense transformer.
+///
+/// The keys live under the architecture's own namespace, as the keys of a
+/// real file do: the gate reads them under the name the file gives the
+/// architecture, and not under the name of the fixture.
 fn dense_kv(arch: &str) -> Vec<(&'static str, Value)> {
+    let key = |suffix: &str| -> &'static str {
+        Box::leak(format!("{arch}.{suffix}").into_boxed_str())
+    };
     vec![
         ("general.architecture", Value::String(arch.to_owned())),
         ("general.alignment", Value::U32(32)),
-        ("qwen3.block_count", Value::U32(1)),
-        ("qwen3.embedding_length", Value::U32(64)),
-        ("qwen3.feed_forward_length", Value::U32(128)),
-        ("qwen3.attention.head_count", Value::U32(4)),
-        ("qwen3.attention.head_count_kv", Value::U32(2)),
+        (key("block_count"), Value::U32(1)),
+        (key("embedding_length"), Value::U32(64)),
+        (key("feed_forward_length"), Value::U32(128)),
+        (key("attention.head_count"), Value::U32(4)),
+        (key("attention.head_count_kv"), Value::U32(2)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
     ]
 }
+
+/// What this build runs, as the refusal names it.
+const RUNS: &str =
+    "it runs models whose blocks are attention plus a dense or a mixture-of-experts feed-forward";
 
 /// The tensors of a small dense transformer.
 fn dense_tensors() -> Vec<TensorSpec> {
@@ -176,8 +188,12 @@ fn detects_a_mixture_of_experts_model() {
     assert!(detection.contradictions.is_empty());
 }
 
+/// A mixture of experts is a model this build runs: the experts are a
+/// feed-forward, and the build implements the expert tensors.  The old gate
+/// refused every mixture of experts because it named one architecture and
+/// one kind; the gate is the roles a model carries.
 #[test]
-fn refuses_a_mixture_of_experts_model_with_a_reason_that_is_true() {
+fn supports_a_mixture_of_experts_model() {
     let model = moe_model(40, 3);
     let detection = detect_model(&model);
 
@@ -188,24 +204,73 @@ fn refuses_a_mixture_of_experts_model_with_a_reason_that_is_true() {
             experts_used: Some(3),
         }
     );
-    assert!(!detection.can_run());
+    assert!(
+        detection.can_run(),
+        "a mixture of experts is a model this build runs: {:?}",
+        detection.refusal_reason()
+    );
+    assert!(
+        detection.unsupported_components().is_empty(),
+        "nothing of the model is outside the roles this build runs: {:?}",
+        detection.unsupported_components()
+    );
+}
 
+/// A mixture of experts whose experts are not complete is refused, and the
+/// refusal names the block that is short of a feed-forward.
+#[test]
+fn refuses_a_mixture_of_experts_model_with_an_incomplete_expert_set() {
+    // The block carries the router and two of the three expert tensors, and
+    // no dense feed-forward: it has no feed-forward this build can run.
+    let tensors = vec![
+        spec("token_embd.weight", &[64, 32]),
+        spec("blk.0.attn_norm.weight", &[64]),
+        spec("blk.0.attn_q.weight", &[64, 64]),
+        spec("blk.0.attn_k.weight", &[64, 32]),
+        spec("blk.0.attn_v.weight", &[64, 32]),
+        spec("blk.0.attn_output.weight", &[64, 64]),
+        spec("blk.0.ffn_norm.weight", &[64]),
+        spec("blk.0.ffn_gate_inp.weight", &[64, 8]),
+        spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]),
+        spec("blk.0.ffn_up_exps.weight", &[64, 128, 8]),
+        spec("output_norm.weight", &[64]),
+        spec("output.weight", &[64, 32]),
+    ];
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert!(!detection.can_run());
     let reason = detection.refusal_reason().expect("a refusal reason");
     assert!(
-        reason.contains("mixture-of-experts"),
-        "the reason names what the model is: {reason}"
+        reason.contains("block 0"),
+        "the reason names the block that is short: {reason}"
     );
     assert!(
-        reason.contains("40 experts"),
-        "the reason names the expert count: {reason}"
+        reason.contains("feed-forward"),
+        "the reason names what the block is short of: {reason}"
     );
+}
+
+/// A shared expert is optional: a model that carries one runs.
+#[test]
+fn supports_a_mixture_of_experts_model_with_a_shared_expert() {
+    let mut kv = dense_kv("qwen3");
+    kv.push(("qwen3.expert_count", Value::U32(8)));
+    kv.push(("qwen3.expert_used_count", Value::U32(2)));
+
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.ffn_gate_inp.weight", &[64, 8]));
+    tensors.push(spec("blk.0.ffn_gate_exps.weight", &[64, 128, 8]));
+    tensors.push(spec("blk.0.ffn_up_exps.weight", &[64, 128, 8]));
+    tensors.push(spec("blk.0.ffn_down_exps.weight", &[128, 64, 8]));
+    tensors.push(spec("blk.0.ffn_gate_shexp.weight", &[64, 128]));
+    tensors.push(spec("blk.0.ffn_up_shexp.weight", &[64, 128]));
+    tensors.push(spec("blk.0.ffn_down_shexp.weight", &[128, 64]));
+
+    let detection = detect_bytes(&kv, &tensors);
     assert!(
-        reason.contains("3 used per token"),
-        "the reason names how many experts are used: {reason}"
-    );
-    assert!(
-        reason.contains("dense qwen3"),
-        "the reason names what this build supports: {reason}"
+        detection.can_run(),
+        "a shared expert is optional: {:?}",
+        detection.refusal_reason()
     );
 }
 
@@ -354,22 +419,171 @@ fn a_model_whose_types_are_all_decodable_stays_supported() {
     );
 }
 
+/// The name of the architecture does not decide what this build runs: the
+/// roles the tensors carry do.  A model of another architecture that carries
+/// the roles this build runs is runnable.
 #[test]
-fn refuses_an_architecture_this_build_does_not_support() {
+fn supports_a_model_of_another_architecture_that_carries_the_roles_this_build_runs() {
     let detection = detect_bytes(&dense_kv("llama"), &dense_tensors());
 
     assert_eq!(detection.architecture.as_deref(), Some("llama"));
     assert_eq!(detection.kind, ModelKind::Dense);
+    assert!(
+        detection.can_run(),
+        "the roles of the model are the ones this build runs: {:?}",
+        detection.refusal_reason()
+    );
+}
+
+/// A model of the architecture this build names, carrying a role this build
+/// does not run, is refused: the gate is the roles, not the name.
+#[test]
+fn refuses_a_model_that_carries_a_role_this_build_does_not_run() {
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.ssm_conv1d.weight", &[64, 64]));
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert_eq!(detection.architecture.as_deref(), Some("qwen3"));
+    assert!(!detection.can_run());
+
+    let components = detection.unsupported_components();
+    assert_eq!(components.len(), 1, "one role is outside the gate: {components:?}");
+    assert_eq!(components[0].role, "ssm_conv1d");
+    assert_eq!(components[0].blocks, 1);
+    assert_eq!(components[0].example, "blk.0.ssm_conv1d.weight");
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("ssm_conv1d"),
+        "the reason names the role: {reason}"
+    );
+    assert!(
+        reason.contains("1 block"),
+        "the reason names how many blocks carry it: {reason}"
+    );
+    assert!(
+        reason.contains("blk.0.ssm_conv1d.weight"),
+        "the reason names one tensor that carries it: {reason}"
+    );
+    assert!(
+        reason.contains(RUNS),
+        "the reason names what this build runs: {reason}"
+    );
+}
+
+/// The components this build does not run are sorted by role, so the
+/// refusal reads the same way every time.
+#[test]
+fn the_unsupported_components_are_sorted_by_role() {
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.ssm_conv1d.weight", &[64, 64]));
+    tensors.push(spec("blk.0.hc_attn_up.weight", &[64, 64]));
+    tensors.push(spec("blk.0.aaa_tensor.weight", &[64, 64]));
+
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+    let roles: Vec<&str> = detection
+        .unsupported_components()
+        .iter()
+        .map(|c| c.role.as_str())
+        .collect();
+
+    assert_eq!(
+        roles,
+        vec!["aaa_tensor", "hc_attn_up", "ssm_conv1d"],
+        "the components are sorted by role: {roles:?}"
+    );
+}
+
+/// A tensor of the whole model that this build does not run is refused too,
+/// and it is named as it is in the file.
+#[test]
+fn refuses_a_model_that_carries_a_global_tensor_this_build_does_not_run() {
+    let mut tensors = dense_tensors();
+    tensors.push(spec("per_layer_token_embd.weight", &[64, 32]));
+
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+    assert!(!detection.can_run());
+
+    let components = detection.unsupported_components();
+    assert_eq!(components.len(), 1, "one role is outside the gate: {components:?}");
+    assert_eq!(components[0].role, "per_layer_token_embd");
+    assert_eq!(components[0].blocks, 0);
+    assert_eq!(components[0].example, "per_layer_token_embd.weight");
+}
+
+/// A bias is a component this build does not run: the build has no bias to
+/// add.
+#[test]
+fn refuses_a_model_that_carries_a_bias() {
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.attn_q.bias", &[64]));
+
+    let detection = detect_bytes(&dense_kv("qwen3"), &tensors);
+    assert!(!detection.can_run());
+
+    let components = detection.unsupported_components();
+    assert_eq!(components.len(), 1, "one role is outside the gate: {components:?}");
+    assert_eq!(components[0].role, "attn_q.bias");
+    assert_eq!(components[0].example, "blk.0.attn_q.bias");
+}
+
+/// A model whose later blocks have no attention is refused, and the refusal
+/// names the block that is short.
+#[test]
+fn refuses_a_model_whose_later_blocks_are_missing_attention() {
+    let mut kv = dense_kv("qwen3");
+    for (k, v) in kv.iter_mut() {
+        if k.ends_with(".block_count") {
+            *v = Value::U32(2);
+        }
+    }
+
+    let detection = detect_bytes(&kv, &dense_tensors());
     assert!(!detection.can_run());
 
     let reason = detection.refusal_reason().expect("a refusal reason");
     assert!(
-        reason.contains("llama"),
-        "the reason names the architecture: {reason}"
+        reason.contains("block 1"),
+        "the reason names the block: {reason}"
     );
     assert!(
-        reason.contains("dense qwen3"),
-        "the reason names what this build supports: {reason}"
+        reason.contains("attn"),
+        "the reason names what the block is missing: {reason}"
+    );
+}
+
+/// A model without the root-mean-square epsilon of its attention is refused,
+/// and the refusal names the key.
+#[test]
+fn refuses_a_model_that_is_missing_the_rms_epsilon_key() {
+    let mut kv = dense_kv("qwen3");
+    kv.retain(|(k, _)| !k.ends_with("attention.layer_norm_rms_epsilon"));
+
+    let detection = detect_bytes(&kv, &dense_tensors());
+    assert!(!detection.can_run());
+
+    let reason = detection.refusal_reason().expect("a refusal reason");
+    assert!(
+        reason.contains("attention.layer_norm_rms_epsilon"),
+        "the reason names the key: {reason}"
+    );
+}
+
+/// The same model gives the same refusal every time: the text is built from
+/// the roles and the metadata, and never from an order that could change.
+#[test]
+fn the_refusal_is_the_same_text_every_time() {
+    let mut tensors = dense_tensors();
+    tensors.push(spec("blk.0.ssm_conv1d.weight", &[64, 64]));
+    tensors.push(spec("blk.0.hc_attn_up.weight", &[64, 64]));
+
+    let first = detect_bytes(&dense_kv("qwen3"), &tensors);
+    let second = detect_bytes(&dense_kv("qwen3"), &tensors);
+
+    assert_eq!(first.refusal_reason(), second.refusal_reason());
+    assert_eq!(
+        first.unsupported_components(),
+        second.unsupported_components()
     );
 }
 
@@ -389,8 +603,8 @@ fn reports_unknown_when_the_architecture_is_missing() {
         "the reason says the architecture is unknown: {reason}"
     );
     assert!(
-        reason.contains("dense qwen3"),
-        "the reason names what this build supports: {reason}"
+        reason.contains(RUNS),
+        "the reason names what this build runs: {reason}"
     );
     assert!(
         detection
@@ -501,8 +715,8 @@ fn reports_a_contradiction_when_the_metadata_and_the_tensor_names_disagree() {
         "the reason reports the disagreement: {reason}"
     );
     assert!(
-        reason.contains("dense qwen3"),
-        "the reason names what this build supports: {reason}"
+        reason.contains(RUNS),
+        "the reason names what this build runs: {reason}"
     );
 }
 

@@ -10,12 +10,19 @@
 //!   attention with another kind of block, or unknown,
 //! * whether this build can run it, and why not when it cannot.
 //!
+//! What this build can run is decided by the roles the tensors of a model
+//! carry, and not by the name of its architecture.  A model is runnable
+//! when its blocks are attention plus a feed-forward that is either dense or
+//! a mixture of experts; a model that carries anything else is refused with
+//! every component it carries that this build does not run, named one by
+//! one, and with the structure that is short of what this build runs.
+//!
 //! The detector never guesses.  A value it cannot read is reported as
 //! unknown rather than filled in, and a disagreement between the metadata and
 //! the tensor names is reported as a contradiction rather than resolved
 //! silently.  Nothing here needs a GPU or the network.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gguf::{GgufFile, GgufModel, Metadata, TensorInfo, Value};
@@ -112,8 +119,9 @@ pub struct ModelFacts {
 pub enum Support {
     /// This build can run the model.
     Supported,
-    /// This build cannot run the model.  The reason says what was detected
-    /// and what this build does support.
+    /// This build cannot run the model.  The reason says what was detected,
+    /// which components of it this build does not run, what is short of what
+    /// this build runs, and what this build runs.
     Unsupported {
         /// A sentence naming both what was found and what this build runs.
         reason: String,
@@ -133,6 +141,17 @@ impl Support {
     pub fn is_supported(&self) -> bool {
         matches!(self, Support::Supported)
     }
+}
+
+/// One component of a model that this build does not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedComponent {
+    /// The tensor role, as the file names it, e.g. `ssm_conv1d` or `hc_attn_up`.
+    pub role: String,
+    /// How many blocks carry it.
+    pub blocks: usize,
+    /// One tensor name that carries it, verbatim.
+    pub example: String,
 }
 
 /// A disagreement between the metadata and the tensor names.
@@ -157,6 +176,9 @@ pub struct Detection {
     pub facts: ModelFacts,
     /// Whether this build can run the model.
     pub support: Support,
+    /// The components of the model that this build does not run, sorted by
+    /// role.  Empty when the model is supported.
+    pub unsupported_components: Vec<UnsupportedComponent>,
     /// The metadata and the tensor names disagreeing.  When this is not
     /// empty the kind is `Unknown`: the detector does not pick a side.
     pub contradictions: Vec<Contradiction>,
@@ -168,6 +190,14 @@ impl Detection {
     /// Whether this build can run the model.
     pub fn can_run(&self) -> bool {
         self.support.is_supported()
+    }
+
+    /// The components of the model that this build does not run.
+    ///
+    /// The list is sorted by role, so a reader of the refusal and a reader
+    /// of this list see the same components in the same order.
+    pub fn unsupported_components(&self) -> &[UnsupportedComponent] {
+        &self.unsupported_components
     }
 
     /// A sentence saying what was detected.
@@ -203,6 +233,12 @@ pub fn detect_file(file: &GgufFile) -> Detection {
 /// cannot be read -- some models carry a tensor type this build does not know
 /// -- the detection falls back to the metadata alone and says so in its
 /// notes.
+///
+/// The role check is complete only when every shard of the model has been
+/// read: a shard can carry a role the first shard does not, and a model whose
+/// later shard holds one is not a model this build runs.  This reads every
+/// shard the model was opened with; `detect_path` reads the first shard
+/// alone.
 pub fn detect_model(model: &GgufModel) -> Detection {
     match model.tensors() {
         Ok(tensors) => {
@@ -222,63 +258,194 @@ pub fn detect_model(model: &GgufModel) -> Detection {
 /// Detects what the model at `path` holds.
 ///
 /// Only the header of the first shard is read, and it is read through a
-/// read-only memory map: the weights are never loaded.
+/// read-only memory map: the weights are never loaded.  The role check is
+/// therefore only complete when the model is a single shard: a later shard
+/// can carry a role the first shard does not, and this cannot see it.
 pub fn detect_path(path: &Path) -> Result<Detection, gguf::GgufError> {
     let shard = gguf::Shard::open(path)?;
     Ok(detect_file(&shard.file))
 }
 
-/// One row of the support table.
-struct SupportRule {
-    /// The `general.architecture` value this row covers.
-    architecture: &'static str,
-    /// The kinds of this architecture this build can run.
-    kinds: &'static [KindRequirement],
-    /// How to name this build's support, for example `dense qwen3`.
-    label: &'static str,
-}
-
-/// Which kinds of an architecture this build can run.
-///
-/// The variants are the vocabulary a support-table row can use.  Only the
-/// kinds this build supports appear in the table today, so the unused ones
-/// are here for the next row rather than dead weight.
-#[allow(dead_code)]
+/// What a tensor role is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KindRequirement {
-    Dense,
-    MixtureOfExperts,
-    Hybrid,
+enum RoleGroup {
+    /// A tensor of the whole model rather than of a block.
+    Global,
+    /// The attention of a block.
+    Attention,
+    /// The dense feed-forward of a block.
+    DenseFeedForward,
+    /// The mixture-of-experts feed-forward of a block.
+    Experts,
 }
 
-impl KindRequirement {
-    fn matches(self, kind: &ModelKind) -> bool {
-        matches!(
-            (self, kind),
-            (KindRequirement::Dense, ModelKind::Dense)
-                | (
-                    KindRequirement::MixtureOfExperts,
-                    ModelKind::MixtureOfExperts { .. }
-                )
-                | (KindRequirement::Hybrid, ModelKind::Hybrid { .. })
-        )
+impl RoleGroup {
+    /// The word the "what this build runs" clause uses for this group.
+    ///
+    /// The label is the only place the group is named in prose, so the
+    /// clause and the table cannot drift apart: a test holds the two
+    /// together.
+    fn label(self) -> &'static str {
+        match self {
+            RoleGroup::Global => "global",
+            RoleGroup::Attention => "attention",
+            RoleGroup::DenseFeedForward => "dense",
+            RoleGroup::Experts => "mixture-of-experts",
+        }
     }
 }
 
-/// The support table.
+/// One tensor role this build runs.
+struct SupportedRole {
+    /// The role, as a tensor names it: `attn_q`, `ffn_gate_exps`.
+    role: &'static str,
+    /// What the role is for.
+    group: RoleGroup,
+    /// Whether a block of this build must carry the role.
+    ///
+    /// A block needs its attention, and a feed-forward that is either dense
+    /// or a mixture of experts.  The roles that are not required -- the
+    /// query and key norms of an attention block, the shared expert of a
+    /// mixture-of-experts block -- are run when the model carries them and
+    /// are never asked for.
+    required: bool,
+}
+
+/// The tensor roles this build runs.
 ///
-/// This is the only place in the crate that names an architecture.  Teaching
-/// the build a new architecture is a one-row edit: add the architecture
-/// string, the kinds of it the build can run, and the phrase to use when
-/// refusing something else.  Nothing else needs to change -- the detector
-/// looks the architecture up in this table, and the refusal reason is built
-/// from the same row, so a new architecture can never be claimed as supported
-/// without a row saying so.
-const SUPPORT_TABLE: &[SupportRule] = &[SupportRule {
-    architecture: "qwen3",
-    kinds: &[KindRequirement::Dense],
-    label: "dense qwen3",
-}];
+/// This is the one table of roles in the crate.  The gate reads it, the
+/// refusal names what a model carries that is not in it, and a reader who
+/// wants to know what this build can run reads it here.  A role that is
+/// not in this table is a component this build does not run, whatever the
+/// architecture of the model calls it: `ssm_*` of a gated delta net, `hc_*`
+/// of a hyper-connection, `indexer.*` of a sparse attention, a bias, and
+/// every name this build has never heard of.
+const SUPPORTED_ROLES: &[SupportedRole] = &[
+    // The tensors of the whole model.
+    SupportedRole {
+        role: "token_embd",
+        group: RoleGroup::Global,
+        required: false,
+    },
+    SupportedRole {
+        role: "output_norm",
+        group: RoleGroup::Global,
+        required: false,
+    },
+    SupportedRole {
+        role: "output",
+        group: RoleGroup::Global,
+        required: false,
+    },
+    // The attention of a block.
+    SupportedRole {
+        role: "attn_norm",
+        group: RoleGroup::Attention,
+        required: true,
+    },
+    SupportedRole {
+        role: "attn_q",
+        group: RoleGroup::Attention,
+        required: true,
+    },
+    SupportedRole {
+        role: "attn_k",
+        group: RoleGroup::Attention,
+        required: true,
+    },
+    SupportedRole {
+        role: "attn_v",
+        group: RoleGroup::Attention,
+        required: true,
+    },
+    SupportedRole {
+        role: "attn_output",
+        group: RoleGroup::Attention,
+        required: true,
+    },
+    SupportedRole {
+        role: "attn_q_norm",
+        group: RoleGroup::Attention,
+        required: false,
+    },
+    SupportedRole {
+        role: "attn_k_norm",
+        group: RoleGroup::Attention,
+        required: false,
+    },
+    // The dense feed-forward of a block.
+    SupportedRole {
+        role: "ffn_norm",
+        group: RoleGroup::DenseFeedForward,
+        required: false,
+    },
+    SupportedRole {
+        role: "ffn_gate",
+        group: RoleGroup::DenseFeedForward,
+        required: true,
+    },
+    SupportedRole {
+        role: "ffn_up",
+        group: RoleGroup::DenseFeedForward,
+        required: true,
+    },
+    SupportedRole {
+        role: "ffn_down",
+        group: RoleGroup::DenseFeedForward,
+        required: true,
+    },
+    // The mixture-of-experts feed-forward of a block.
+    SupportedRole {
+        role: "ffn_gate_inp",
+        group: RoleGroup::Experts,
+        required: true,
+    },
+    SupportedRole {
+        role: "ffn_gate_exps",
+        group: RoleGroup::Experts,
+        required: true,
+    },
+    SupportedRole {
+        role: "ffn_up_exps",
+        group: RoleGroup::Experts,
+        required: true,
+    },
+    SupportedRole {
+        role: "ffn_down_exps",
+        group: RoleGroup::Experts,
+        required: true,
+    },
+    SupportedRole {
+        role: "ffn_gate_inp_shexp",
+        group: RoleGroup::Experts,
+        required: false,
+    },
+    SupportedRole {
+        role: "ffn_gate_shexp",
+        group: RoleGroup::Experts,
+        required: false,
+    },
+    SupportedRole {
+        role: "ffn_up_shexp",
+        group: RoleGroup::Experts,
+        required: false,
+    },
+    SupportedRole {
+        role: "ffn_down_shexp",
+        group: RoleGroup::Experts,
+        required: false,
+    },
+];
+
+/// What this build runs, as one clause.
+///
+/// The clause is the one place the build says what it runs, so a reader
+/// cannot read two different stories from two places.  Its words are the
+/// labels of the block groups of [`SUPPORTED_ROLES`], and a test holds the
+/// two together: a group this build gains makes the test fail until the
+/// clause names it.
+const RUNS_CLAUSE: &str =
+    "models whose blocks are attention plus a dense or a mixture-of-experts feed-forward";
 
 /// Metadata key families that mean "this layer is not an attention layer".
 ///
@@ -467,8 +634,9 @@ fn block_index(name: &str) -> Option<u32> {
     parts.next()?.parse::<u32>().ok()
 }
 
-/// The role of a tensor: the part of its name that says what it does.
-fn tensor_role(name: &str) -> &str {
+/// The role segment of a tensor name: the part of its name that says what it
+/// does, taken from the name of a block tensor.
+fn tensor_role_segment(name: &str) -> &str {
     let mut parts = name.split('.');
     if parts.next() == Some("blk") {
         parts.next();
@@ -477,6 +645,56 @@ fn tensor_role(name: &str) -> &str {
         }
     }
     name.split('.').next().unwrap_or(name)
+}
+
+/// What a tensor is to this build.
+enum TensorComponent {
+    /// A role this build runs.
+    Supported(String),
+    /// A component this build does not run, named as the file names it.
+    Unsupported(String),
+}
+
+/// The group of a role, when this build runs it.
+fn role_group(role: &str) -> Option<RoleGroup> {
+    SUPPORTED_ROLES
+        .iter()
+        .find(|r| r.role == role)
+        .map(|r| r.group)
+}
+
+/// The role of a tensor, and whether this build runs it.
+///
+/// A block tensor is named `blk.<i>.<role>.weight` and a global tensor is
+/// named `<role>.weight`; the role is the part in between.  A name that does
+/// not have that shape -- a bias, a name with two parts in it, a name this
+/// build has never heard of -- keeps the whole of itself as its role, and
+/// such a role is not one this build runs.
+fn tensor_component(name: &str) -> TensorComponent {
+    let mut parts = name.split('.');
+    if parts.next() == Some("blk") {
+        let index = parts.next().and_then(|i| i.parse::<u32>().ok());
+        let rest: Vec<&str> = parts.collect();
+        if index.is_some() && !rest.is_empty() {
+            let rest = rest.join(".");
+            let role = rest.strip_suffix(".weight").unwrap_or(&rest);
+            let runs = rest.ends_with(".weight")
+                && matches!(role_group(role), Some(group) if group != RoleGroup::Global);
+            return if runs {
+                TensorComponent::Supported(role.to_owned())
+            } else {
+                TensorComponent::Unsupported(role.to_owned())
+            };
+        }
+        return TensorComponent::Unsupported(name.to_owned());
+    }
+    let role = name.strip_suffix(".weight").unwrap_or(name);
+    let runs = name.ends_with(".weight") && role_group(role) == Some(RoleGroup::Global);
+    if runs {
+        TensorComponent::Supported(role.to_owned())
+    } else {
+        TensorComponent::Unsupported(role.to_owned())
+    }
 }
 
 /// What the tensor names say about the blocks of the model.
@@ -499,7 +717,7 @@ fn read_block_tensors(tensors: &[TensorInfo]) -> BlockEvidence {
     let mut kind: Option<String> = None;
 
     for t in tensors {
-        let role = tensor_role(&t.name);
+        let role = tensor_role_segment(&t.name);
         let is_other = NON_ATTENTION_TENSOR_PREFIXES
             .iter()
             .any(|p| role.starts_with(p));
@@ -719,7 +937,7 @@ fn decodable_label() -> String {
     }
     match names.split_last() {
         None => "nothing".to_owned(),
-        Some((last, head)) if head.is_empty() => last.clone(),
+        Some((last, [])) => last.clone(),
         Some((last, head)) => format!("{} and {last}", head.join(", ")),
     }
 }
@@ -952,107 +1170,337 @@ fn detect_inner(md: &Metadata, tensors: Option<&[TensorInfo]>) -> Detection {
         });
     }
 
-    let support = support_for(architecture.as_deref(), &kind, &contradictions);
-    // An architecture this build runs is not enough: every tensor of a model is
-    // mapped before anything is planned, so a single type this build cannot
-    // decode stops the load. The refusal belongs here, where the type can be
-    // named, and not in the middle of a load.
-    let support = match (support, tensors) {
-        (Support::Supported, Some(tensors)) => match undecodable_types(tensors) {
-            Some(types) => Support::Unsupported {
-                reason: format!(
-                    "this is {} whose tensors use {}, which this build cannot decode; \
-                     it decodes {}",
-                    kind_phrase(&kind),
-                    types,
-                    decodable_label()
-                ),
-            },
-            None => Support::Supported,
-        },
-        (support, _) => support,
-    };
+    // The gate: the roles the tensors carry, and the structure of the
+    // blocks.  An architecture this build runs is not enough, and an
+    // architecture this build does not name is not a reason to refuse one:
+    // every tensor of a model is mapped before anything is planned, so a
+    // single type this build cannot decode stops the load.  The refusal
+    // belongs here, where the type can be named, and not in the middle of a
+    // load.
+    let gate = role_gate(md, architecture.as_deref(), tensors);
+    let undecodable = tensors.and_then(undecodable_types);
+    let support = support_for(
+        architecture.as_deref(),
+        &kind,
+        &contradictions,
+        &gate,
+        undecodable.as_deref(),
+    );
 
     Detection {
         architecture,
         kind,
         facts,
         support,
+        unsupported_components: gate.components,
         contradictions,
         notes,
     }
 }
 
-/// Looks the architecture up in the support table.
+/// What the role gate found.
+struct RoleGate {
+    /// The components of the model this build does not run, sorted by role.
+    components: Vec<UnsupportedComponent>,
+    /// The structural problems of the model, in the order they were found.
+    problems: Vec<String>,
+}
+
+/// The evidence one unsupported role carries.
+struct ComponentEvidence {
+    /// The blocks that carry the role.
+    blocks: BTreeSet<u32>,
+    /// One tensor name that carries it.
+    example: String,
+}
+
+/// Checks the roles of the tensors of a model against the roles this build
+/// runs.
+///
+/// The check is complete only when every shard of the model has been read: a
+/// shard can carry a role the first shard does not, and a gate that saw only
+/// the first shard would call such a model runnable.
+fn role_gate(
+    md: &Metadata,
+    architecture: Option<&str>,
+    tensors: Option<&[TensorInfo]>,
+) -> RoleGate {
+    let mut components: BTreeMap<String, ComponentEvidence> = BTreeMap::new();
+    let mut block_roles: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    let mut problems: Vec<String> = Vec::new();
+
+    match tensors {
+        Some(list) => {
+            for t in list {
+                match tensor_component(&t.name) {
+                    TensorComponent::Supported(role) => {
+                        if let Some(block) = block_index(&t.name) {
+                            block_roles.entry(block).or_default().insert(role);
+                        }
+                    }
+                    TensorComponent::Unsupported(role) => {
+                        let evidence = components.entry(role).or_insert_with(|| ComponentEvidence {
+                            blocks: BTreeSet::new(),
+                            example: t.name.clone(),
+                        });
+                        if let Some(block) = block_index(&t.name) {
+                            evidence.blocks.insert(block);
+                        }
+                    }
+                }
+            }
+        }
+        None => problems.push(
+            "the tensor list could not be read, so the roles of the model could not be checked"
+                .to_owned(),
+        ),
+    }
+
+    if let Some(arch) = architecture {
+        // The metadata this build reads under the architecture namespace.
+        let key = |suffix: &str| format!("{arch}.{suffix}");
+        let block_count = required_count(md, &key("block_count"), &mut problems);
+        required_count(md, &key("embedding_length"), &mut problems);
+        required_count(md, &key("attention.head_count"), &mut problems);
+        required_count(md, &key("attention.head_count_kv"), &mut problems);
+        required_number(md, &key("attention.layer_norm_rms_epsilon"), &mut problems);
+
+        // Every block the metadata says the model has must be a block this
+        // build runs.  The blocks that are short of the same thing are said
+        // together, so that a model of forty blocks does not print forty
+        // clauses.
+        if let Some(count) = block_count {
+            let mut short: Vec<(Vec<&str>, Vec<u32>)> = Vec::new();
+            let mut without_feed_forward: Vec<u32> = Vec::new();
+            for index in 0..count {
+                let roles = block_roles.get(&index);
+                let missing: Vec<&str> = SUPPORTED_ROLES
+                    .iter()
+                    .filter(|r| r.group == RoleGroup::Attention && r.required)
+                    .filter(|r| !roles.is_some_and(|s| s.contains(r.role)))
+                    .map(|r| r.role)
+                    .collect();
+                if !missing.is_empty() {
+                    match short.iter_mut().find(|(set, _)| *set == missing) {
+                        Some((_, blocks)) => blocks.push(index),
+                        None => short.push((missing, vec![index])),
+                    }
+                }
+                if !group_is_satisfied(roles, RoleGroup::DenseFeedForward)
+                    && !group_is_satisfied(roles, RoleGroup::Experts)
+                {
+                    without_feed_forward.push(index);
+                }
+            }
+
+            for (missing, blocks) in short {
+                let tensors = if missing.len() == 1 {
+                    format!("the {} tensor {}", RoleGroup::Attention.label(), missing[0])
+                } else {
+                    format!(
+                        "the {} tensors {}",
+                        RoleGroup::Attention.label(),
+                        missing.join(", ")
+                    )
+                };
+                problems.push(block_clause(
+                    &blocks,
+                    &format!("is missing {tensors}"),
+                    &format!("are missing {tensors}"),
+                ));
+            }
+            if !without_feed_forward.is_empty() {
+                problems.push(block_clause(
+                    &without_feed_forward,
+                    &format!(
+                        "has no {} or {} feed-forward",
+                        RoleGroup::DenseFeedForward.label(),
+                        RoleGroup::Experts.label()
+                    ),
+                    &format!(
+                        "have no {} or {} feed-forward",
+                        RoleGroup::DenseFeedForward.label(),
+                        RoleGroup::Experts.label()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let components = components
+        .into_iter()
+        .map(|(role, evidence)| UnsupportedComponent {
+            role,
+            blocks: evidence.blocks.len(),
+            example: evidence.example,
+        })
+        .collect();
+
+    RoleGate {
+        components,
+        problems,
+    }
+}
+
+/// Whether a block carries every role its group requires.
+fn group_is_satisfied(roles: Option<&BTreeSet<String>>, group: RoleGroup) -> bool {
+    SUPPORTED_ROLES
+        .iter()
+        .filter(|r| r.group == group && r.required)
+        .all(|r| roles.is_some_and(|s| s.contains(r.role)))
+}
+
+/// A clause naming the blocks that are short of something.
+///
+/// One block is named by its index.  Several are named by their number and
+/// by the first of them, so that the reader is told how many there are and
+/// can find the rest, without a model of forty blocks printing forty
+/// clauses.
+fn block_clause(blocks: &[u32], one: &str, many: &str) -> String {
+    match blocks {
+        [block] => format!("block {block} {one}"),
+        many_blocks => format!("{} blocks {many} ({})", many_blocks.len(), block_list(many_blocks)),
+    }
+}
+
+/// The blocks of a clause, named one by one up to a limit.
+///
+/// The number of the blocks that are left out is said, so that the reader
+/// knows how many there are that the clause does not name.
+fn block_list(blocks: &[u32]) -> String {
+    const SHOWN: usize = 8;
+    if blocks.len() <= SHOWN {
+        return blocks
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<String>>()
+            .join(", ");
+    }
+    let head: Vec<String> = blocks[..SHOWN].iter().map(|b| b.to_string()).collect();
+    format!("{} and {} more", head.join(", "), blocks.len() - SHOWN)
+}
+
+/// Reads a metadata key that must hold a count, naming it when it does not.
+fn required_count(md: &Metadata, key: &str, problems: &mut Vec<String>) -> Option<u32> {
+    match read_int(md, key) {
+        IntRead::Value(value) => Some(value),
+        IntRead::Missing => {
+            problems.push(format!("the metadata has no {key} key"));
+            None
+        }
+        IntRead::Malformed => {
+            problems.push(format!("the metadata key {key} is not a usable integer"));
+            None
+        }
+    }
+}
+
+/// Reads a metadata key that must hold a number, naming it when it does not.
+fn required_number(md: &Metadata, key: &str, problems: &mut Vec<String>) -> Option<f32> {
+    match md.get(key) {
+        None => {
+            problems.push(format!("the metadata has no {key} key"));
+            None
+        }
+        Some(Value::F32(value)) => Some(*value),
+        Some(Value::F64(value)) => Some(*value as f32),
+        Some(_) => {
+            problems.push(format!("the metadata key {key} is not a number"));
+            None
+        }
+    }
+}
+
+/// The components this build does not run, as one phrase.
+fn component_phrase(components: &[UnsupportedComponent]) -> String {
+    components
+        .iter()
+        .map(|c| {
+            let blocks = if c.blocks == 1 {
+                "1 block".to_owned()
+            } else {
+                format!("{} blocks", c.blocks)
+            };
+            format!("{} ({}, e.g. {})", c.role, blocks, c.example)
+        })
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+/// Decides whether this build can run a model, from the roles it carries.
+///
+/// The gate is the role table and not the name of the architecture: a model
+/// is runnable when its tensors are the ones this build implements, whatever
+/// the model calls itself.  A model that is refused is told what it is, what
+/// of it this build does not run, what is short of what this build runs, and
+/// what this build runs.
 fn support_for(
     architecture: Option<&str>,
     kind: &ModelKind,
     contradictions: &[Contradiction],
+    gate: &RoleGate,
+    undecodable: Option<&str>,
 ) -> Support {
-    let label = supported_label();
-    let architecture = match architecture {
-        Some(a) => a,
-        None => {
-            let what = match kind {
-                ModelKind::Unknown => {
-                    "this is a model whose architecture could not be identified from the metadata"
-                        .to_owned()
-                }
-                other => format!(
-                    "this is {} whose architecture could not be identified from the metadata",
-                    kind_phrase(other)
-                ),
-            };
-            return Support::Unsupported {
-                reason: format!("{what}; this build runs {label} only"),
-            };
-        }
-    };
-
-    let row = SUPPORT_TABLE
-        .iter()
-        .find(|r| r.architecture.eq_ignore_ascii_case(architecture));
-
-    let kind_supported = match row {
-        Some(row) => row.kinds.iter().any(|k| k.matches(kind)),
-        None => false,
-    };
-    if kind_supported {
+    let refused = architecture.is_none()
+        || undecodable.is_some()
+        || !contradictions.is_empty()
+        || !gate.components.is_empty()
+        || !gate.problems.is_empty();
+    if !refused {
         return Support::Supported;
     }
 
-    let what = if contradictions.is_empty() {
-        format!(
-            "this is {} with architecture {}",
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(types) = undecodable {
+        // The wording of this refusal is the one the build has always used
+        // for a tensor type it cannot decode: the type stops the load
+        // before anything else matters.
+        clauses.push(format!(
+            "this is {} whose tensors use {}, which this build cannot decode; it decodes {}",
             kind_phrase(kind),
-            architecture
-        )
-    } else {
+            types,
+            decodable_label()
+        ));
+    } else if architecture.is_none() {
+        let what = match kind {
+            ModelKind::Unknown => {
+                "this is a model whose architecture could not be identified from the metadata"
+                    .to_owned()
+            }
+            other => format!(
+                "this is {} whose architecture could not be identified from the metadata",
+                kind_phrase(other)
+            ),
+        };
+        clauses.push(what);
+    } else if !contradictions.is_empty() {
         let mut parts = Vec::with_capacity(contradictions.len());
         for c in contradictions {
             parts.push(format!("{}: {} but {}", c.subject, c.metadata, c.tensors));
         }
-        format!(
+        clauses.push(format!(
             "the metadata and the tensor names disagree about the {}",
             parts.join("; ")
-        )
-    };
+        ));
+    } else if let Some(arch) = architecture {
+        clauses.push(format!(
+            "this is {} with architecture {}",
+            kind_phrase(kind),
+            arch
+        ));
+    }
+
+    if !gate.components.is_empty() {
+        clauses.push(format!(
+            "this build does not run: {}",
+            component_phrase(&gate.components)
+        ));
+    }
+    clauses.extend(gate.problems.iter().cloned());
+    clauses.push(format!("it runs {RUNS_CLAUSE}"));
 
     Support::Unsupported {
-        reason: format!("{what}; this build runs {label} only"),
-    }
-}
-
-/// How to name what this build supports.
-fn supported_label() -> String {
-    let labels: Vec<&str> = SUPPORT_TABLE.iter().map(|r| r.label).collect();
-    match labels.len() {
-        0 => "nothing".to_owned(),
-        1 => labels[0].to_owned(),
-        _ => {
-            let (last, head) = labels.split_last().unwrap_or((&"", &[]));
-            format!("{} and {}", head.join(", "), last)
-        }
+        reason: clauses.join("; "),
     }
 }
 
@@ -1103,5 +1551,43 @@ pub fn expert_phrase(count: Option<u32>, used: Option<u32>) -> String {
         (Some(c), None) => format!("{c} experts, an unstated number used per token"),
         (None, Some(u)) => format!("an unstated number of experts, {u} used per token"),
         (None, None) => "the number of experts could not be read".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clause that says what this build runs must name every kind of
+    /// block the role table holds: the table says what the build runs, and
+    /// the clause says the same thing to the reader, and the two cannot
+    /// drift apart while this test holds them together.
+    ///
+    /// The global tensors are not named in the clause: the clause is about
+    /// the blocks of a model.
+    #[test]
+    fn the_runs_clause_names_every_kind_of_block_this_build_runs() {
+        for group in [
+            RoleGroup::Attention,
+            RoleGroup::DenseFeedForward,
+            RoleGroup::Experts,
+        ] {
+            assert!(
+                RUNS_CLAUSE.contains(group.label()),
+                "the clause does not name the {} of a block: {RUNS_CLAUSE}",
+                group.label()
+            );
+        }
+    }
+
+    /// A role is in the table once: two rows with the same role would make
+    /// the gate depend on the order of the table.
+    #[test]
+    fn every_role_is_in_the_table_once() {
+        let mut roles: Vec<&str> = SUPPORTED_ROLES.iter().map(|r| r.role).collect();
+        roles.sort_unstable();
+        let count = roles.len();
+        roles.dedup();
+        assert_eq!(roles.len(), count, "a role is in the table twice");
     }
 }

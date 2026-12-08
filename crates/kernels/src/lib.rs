@@ -39,6 +39,32 @@ pub trait Backend {
     fn upload(&self, dst: &mut Self::Buf, src: &[u8]) -> Result<(), KernelError>;
     fn download(&self, src: &Self::Buf, dst: &mut [u8]) -> Result<(), KernelError>;
 
+    /// Compute `y = W·x` for the `rows × cols` block of the weight tensor `w`
+    /// that starts `offset` BYTES into `w`.
+    ///
+    /// The offset is a byte offset, because an expert slice of a quantized
+    /// three-dimensional tensor does not start on an element boundary. It has
+    /// to start on a block boundary though: the quantized kernels read whole
+    /// ggml blocks, and the f32 and f16 kernels read whole elements, so a
+    /// block that started in the middle of one would decode the wrong bytes.
+    /// An offset that is not a multiple of the type's block size is refused.
+    ///
+    /// The weight tensor is read in place. Nothing is copied: the CPU
+    /// reference slices the host bytes at the offset, and the CUDA backend
+    /// takes a device view over the same range.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_at(
+        &self,
+        ty: GgmlType,
+        w: &Self::Buf,
+        offset: usize,
+        rows: usize,
+        cols: usize,
+        x: &Self::Buf,
+        y: &mut Self::Buf,
+    ) -> Result<(), KernelError>;
+
+    /// Compute `y = W·x` for the whole of `w`.
     fn gemv(
         &self,
         ty: GgmlType,
@@ -47,6 +73,31 @@ pub trait Backend {
         cols: usize,
         x: &Self::Buf,
         y: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        self.gemv_at(ty, w, 0, rows, cols, x, y)
+    }
+
+    /// `y[i] += alpha * x[i]` for `len` f32 elements, so an expert output can
+    /// be accumulated with its routing weight.
+    fn axpy(
+        &self,
+        alpha: f32,
+        x: &Self::Buf,
+        y: &mut Self::Buf,
+        len: usize,
+    ) -> Result<(), KernelError>;
+
+    /// `out[i] = alpha * x[i]` for `len` f32 elements.
+    ///
+    /// `out` may be the same buffer as `x`: the operation is element-wise, so
+    /// each element is read before it is written and the result is the same
+    /// either way.
+    fn scale(
+        &self,
+        alpha: f32,
+        x: &Self::Buf,
+        len: usize,
+        out: &mut Self::Buf,
     ) -> Result<(), KernelError>;
 
     fn gather_row(
@@ -131,3 +182,75 @@ pub trait Backend {
         0
     }
 }
+
+/// The shape of one `gemv_at` call: the bytes one row of the block occupies
+/// and the bytes the whole block occupies.
+pub(crate) struct GemvLayout {
+    /// The bytes one row of the block occupies.
+    pub row_bytes: usize,
+    /// The bytes the whole block occupies.
+    pub need: usize,
+}
+
+/// The checks every `gemv_at` has to pass, shared by both backends so that
+/// the device refuses exactly what the CPU reference refuses.
+///
+/// The returned layout describes the block that was asked for. A request that
+/// does not fit in the buffers it names is an error, never a read past the
+/// end of an allocation.
+pub(crate) fn gemv_at_layout(
+    ty: GgmlType,
+    w_len: usize,
+    offset: usize,
+    rows: usize,
+    cols: usize,
+    x_len: usize,
+    y_len: usize,
+) -> Result<GemvLayout, KernelError> {
+    // The kernels read whole ggml blocks, so a column count that is not a
+    // multiple of the block size is refused rather than truncated.
+    let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+    let block_bytes = quant::type_size(ty.id())?;
+    if !offset.is_multiple_of(block_bytes) {
+        return Err(KernelError::Backend(format!(
+            "gemv_at: the offset {offset} is not a multiple of the {ty:?} block size of {block_bytes} bytes"
+        )));
+    }
+    let need = rows.checked_mul(row_bytes).ok_or_else(|| {
+        KernelError::Backend("gemv_at: the weight block size does not fit in a usize".into())
+    })?;
+    let end = offset.checked_add(need).ok_or_else(|| {
+        KernelError::Backend(
+            "gemv_at: the weight offset plus the block size does not fit in a usize".into(),
+        )
+    })?;
+    if w_len < end {
+        return Err(KernelError::BadSize {
+            name: "gemv weight",
+            got: w_len,
+            want: end,
+        });
+    }
+    let x_want = cols.checked_mul(4).ok_or_else(|| {
+        KernelError::Backend("gemv_at: the column count does not fit in a usize".into())
+    })?;
+    if x_len < x_want {
+        return Err(KernelError::BadSize {
+            name: "gemv x",
+            got: x_len,
+            want: x_want,
+        });
+    }
+    let y_want = rows.checked_mul(4).ok_or_else(|| {
+        KernelError::Backend("gemv_at: the row count does not fit in a usize".into())
+    })?;
+    if y_len < y_want {
+        return Err(KernelError::BadSize {
+            name: "gemv y",
+            got: y_len,
+            want: y_want,
+        });
+    }
+    Ok(GemvLayout { row_bytes, need })
+}
+

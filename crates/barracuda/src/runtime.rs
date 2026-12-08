@@ -14,7 +14,7 @@ use std::time::{Instant, SystemTime};
 use engine::{sample_greedy, sample_top_k_top_p, Engine, EngineError, Rng};
 use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend};
-use model::detect::{detect_path, Detection};
+use model::detect::{detect_model, detect_path, Detection};
 use model::{
     overage_note, plan, reserve_note, validate, ArchConfig, LayerMap, MachineMemory, OsReserve,
     RunMode,
@@ -671,6 +671,23 @@ impl Worker {
 
         let model = GgufModel::open(&path)
             .map_err(|e| LoadFailure::Unreported(format!("cannot open {}: {e}", path.display())))?;
+        // The detection above read the header of the first shard, because that
+        // is all a model needs to be recognised. The gate that decides whether
+        // the model runs has to see every shard: a later shard can carry a
+        // role the first one does not, and a model is refused for what it
+        // holds, not for what its first file happens to show.
+        let detection = detect_model(&model);
+        if let Some(reason) = detection.refusal_reason() {
+            self.handle.emit(EventKind::Note {
+                text: "every shard of the model was read, and the model was refused for what \
+                       a later shard carries"
+                    .to_string(),
+            });
+            self.handle.emit(EventKind::OpenRefused {
+                reason: reason.clone(),
+            });
+            return Err(LoadFailure::Reported(reason));
+        }
         let cfg = ArchConfig::from_detected(model.metadata(), &model, &detection)
             .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         let map = validate(&model, &cfg).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
@@ -850,12 +867,42 @@ impl Worker {
             });
         });
 
+        // What the device may hold of the weights. A model that fits keeps
+        // every weight on the device, which is the fastest thing to do. A
+        // model that does not fit is streamed: the engine is given what is
+        // left of the device after the cache and the activations, and it moves
+        // the weights of a layer onto the device while it computes that layer.
+        let chosen_plan = plan(
+            &model,
+            &cfg,
+            configuration.ctx,
+            tuning::budget(&hardware, configuration.backend, reserve),
+        )
+        .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let weight_budget = if chosen_plan.fits {
+            None
+        } else {
+            let fixed = chosen_plan.total_bytes - chosen_plan.weights_bytes;
+            let left = tuning::budget(&hardware, configuration.backend, reserve)
+                .saturating_sub(fixed);
+            self.handle.emit(EventKind::Note {
+                text: format!(
+                    "the weights of this model are {} MiB and the device can hold {} MiB of \
+                     them, so the weights are streamed from the file as each layer is computed",
+                    chosen_plan.weights_bytes / (1024 * 1024),
+                    left / (1024 * 1024)
+                ),
+            });
+            Some(left)
+        };
+
         let engine = build_engine(
             configuration.backend,
             &model,
             &cfg,
             &map,
             configuration.ctx,
+            weight_budget,
         )
         .map_err(|e| {
             // A model that does not fit is attempted, so the failure says
@@ -1139,21 +1186,40 @@ impl AnyEngine {
 }
 
 /// Builds the engine of a candidate.
+///
+/// `weight_budget` is how many bytes of weights the device may hold. Without
+/// one the engine keeps every weight it touches, which is what a model that
+/// fits wants. With one the engine streams: the weights of a layer are moved
+/// onto the device while the layer is computed and given back afterwards, so a
+/// model larger than the device still runs.
 fn build_engine(
     backend: BackendChoice,
     model: &GgufModel,
     cfg: &ArchConfig,
     map: &LayerMap,
     ctx: usize,
+    weight_budget: Option<usize>,
 ) -> Result<AnyEngine, String> {
     match backend {
         BackendChoice::CpuRef => Ok(AnyEngine::Cpu(
-            Engine::new(CpuRefBackend::new(), model, cfg, map, ctx).map_err(|e| e.to_string())?,
+            match weight_budget {
+                Some(budget) => {
+                    Engine::with_weight_budget(CpuRefBackend::new(), model, cfg, map, ctx, budget)
+                }
+                None => Engine::new(CpuRefBackend::new(), model, cfg, map, ctx),
+            }
+            .map_err(|e| e.to_string())?,
         )),
         BackendChoice::Cuda => {
             let cuda = CudaBackend::new().map_err(|e| format!("cannot open the card: {e}"))?;
             Ok(AnyEngine::Cuda(
-                Engine::new(cuda, model, cfg, map, ctx).map_err(|e| e.to_string())?,
+                match weight_budget {
+                    Some(budget) => {
+                        Engine::with_weight_budget(cuda, model, cfg, map, ctx, budget)
+                    }
+                    None => Engine::new(cuda, model, cfg, map, ctx),
+                }
+                .map_err(|e| e.to_string())?,
             ))
         }
     }
@@ -1233,7 +1299,7 @@ fn measure(
     tok: &Tokenizer,
     ctx: usize,
 ) -> Option<f64> {
-    let mut engine = build_engine(backend, model, cfg, map, ctx).ok()?;
+    let mut engine = build_engine(backend, model, cfg, map, ctx, None).ok()?;
     let ids = tok.encode(CALIBRATION_PROMPT).ok()?;
     if ids.is_empty() {
         return None;

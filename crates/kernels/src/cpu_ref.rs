@@ -2,7 +2,7 @@ use half::f16;
 
 use quant::{dequantize, GgmlType};
 
-use crate::{Backend, KernelError, KvDType};
+use crate::{gemv_at_layout, Backend, KernelError, KvDType};
 
 /// A plain byte buffer. Every backend buffer is byte-addressed: f32 arrays are
 /// len * 4 bytes in little-endian order, quantized weights are raw block bytes,
@@ -109,30 +109,71 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
-    fn gemv(
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_at(
         &self,
         ty: GgmlType,
         w: &CpuBuf,
+        offset: usize,
         rows: usize,
         cols: usize,
         x: &CpuBuf,
         y: &mut CpuBuf,
     ) -> Result<(), KernelError> {
-        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
-        w.need("gemv weight", rows * row_bytes)?;
-        x.need("gemv x", cols * 4)?;
-        y.need("gemv y", rows * 4)?;
+        let layout = gemv_at_layout(
+            ty,
+            w.len(),
+            offset,
+            rows,
+            cols,
+            x.len(),
+            y.len(),
+        )?;
 
+        // The weight block is a window into the tensor, not a copy of it: the
+        // host bytes are sliced at the byte offset, exactly the way the CUDA
+        // backend takes a device view over the same range.
         let src = w.as_bytes();
         let mut row = vec![0.0f32; cols];
         for r in 0..rows {
-            let at = r * row_bytes;
-            dequantize(ty, &src[at..at + row_bytes], &mut row)?;
+            let at = offset + r * layout.row_bytes;
+            dequantize(ty, &src[at..at + layout.row_bytes], &mut row)?;
             let mut acc = 0.0f32;
             for c in 0..cols {
                 acc += row[c] * x.f32_at(c);
             }
             y.set_f32(r, acc);
+        }
+        Ok(())
+    }
+
+    fn axpy(&self, alpha: f32, x: &CpuBuf, y: &mut CpuBuf, len: usize) -> Result<(), KernelError> {
+        let want = len.checked_mul(4).ok_or_else(|| {
+            KernelError::Backend("axpy: the length does not fit in a usize".into())
+        })?;
+        x.need("axpy x", want)?;
+        y.need("axpy y", want)?;
+        for i in 0..len {
+            y.set_f32(i, y.f32_at(i) + alpha * x.f32_at(i));
+        }
+        Ok(())
+    }
+
+    fn scale(
+        &self,
+        alpha: f32,
+        x: &CpuBuf,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let want = len.checked_mul(4).ok_or_else(|| {
+            KernelError::Backend("scale: the length does not fit in a usize".into())
+        })?;
+        x.need("scale x", want)?;
+        out.need("scale out", want)?;
+        // One element at a time, so `out` may be the same buffer as `x`.
+        for i in 0..len {
+            out.set_f32(i, alpha * x.f32_at(i));
         }
         Ok(())
     }

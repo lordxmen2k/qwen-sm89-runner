@@ -13,4 +13,5 @@ kernels = { path = "../kernels" }
 
 [dev-dependencies]
 tempfile.workspace = true
+half.workspace = true
 testutil = { path = "../testutil" }

@@ -451,6 +451,7 @@ fn dense_detection() -> model::detect::Detection {
             tensor_count: 310,
         },
         support: model::detect::Support::Supported,
+        unsupported_components: Vec::new(),
         contradictions: Vec::new(),
         notes: Vec::new(),
     }
@@ -471,9 +472,16 @@ fn refused_detection() -> model::detect::Detection {
         },
         support: model::detect::Support::Unsupported {
             reason: "this is a mixture-of-experts model (128 experts, 8 used per token) with \
-                     architecture qwen3moe; this build runs dense qwen3 only"
+                     architecture qwen3moe; this build does not run: ssm_conv1d (30 blocks, e.g. \
+                     blk.0.ssm_conv1d.weight); it runs models whose blocks are attention plus a \
+                     dense or a mixture-of-experts feed-forward"
                 .into(),
         },
+        unsupported_components: vec![model::detect::UnsupportedComponent {
+            role: "ssm_conv1d".into(),
+            blocks: 30,
+            example: "blk.0.ssm_conv1d.weight".into(),
+        }],
         contradictions: Vec::new(),
         notes: Vec::new(),
     }
@@ -610,7 +618,7 @@ fn the_facts_of_a_session_show_the_experts_and_the_refusal_of_a_model_it_cannot_
     );
     assert!(
         value("Support")
-            .map(|text| text.contains("dense qwen3"))
+            .map(|text| text.contains("it runs"))
             .unwrap_or(false),
         "the facts say what this build runs: {:?}",
         value("Support")

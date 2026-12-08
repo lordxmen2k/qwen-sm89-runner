@@ -42,6 +42,30 @@ impl GgufModel {
         &self.shards[0].file.metadata
     }
 
+    /// Opens the same model again, from the same files.
+    ///
+    /// A caller that has to keep the weights of a model while something else
+    /// owns the model itself -- an engine that streams weights out of the file
+    /// -- opens its own mapping instead of borrowing one, because a borrow
+    /// would tie the two together for as long as both live.
+    pub fn reopen(&self) -> Result<GgufModel, GgufError> {
+        let mut shards = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            shards.push(Shard::open(&shard.path)?);
+        }
+        Ok(GgufModel { shards })
+    }
+
+    /// The shards of the model, in the order they were opened.
+    ///
+    /// A caller that needs the bytes of one tensor many times -- an engine
+    /// that streams weights to a device instead of holding them all -- reads
+    /// them from here, through `Shard::bytes`, rather than rebuilding the
+    /// whole tensor list on every lookup.
+    pub fn shards(&self) -> &[Shard] {
+        &self.shards
+    }
+
     pub fn tensors(&self) -> Result<Vec<TensorRef<'_>>, GgufError> {
         let mut out = Vec::new();
         for shard in &self.shards {

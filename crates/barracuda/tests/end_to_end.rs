@@ -281,7 +281,7 @@ fn a_model_this_build_cannot_run_is_refused_before_anything_is_planned() {
         .expect("the trace carries the reason");
     assert!(reason.contains("llama"), "the reason names the architecture: {reason}");
     assert!(
-        reason.contains("dense qwen3"),
+        reason.contains("it runs"),
         "the reason names what this build runs: {reason}"
     );
 
@@ -307,7 +307,9 @@ fn a_model_this_build_cannot_run_is_refused_before_anything_is_planned() {
     rt.shutdown();
 }
 
-/// A model of an architecture this build does not run, on disk.
+/// A model whose blocks carry roles this build does not run, on disk: it has
+/// no attention normalisation, no key or value projection and no
+/// feed-forward, so whatever it calls itself it cannot be run here.
 fn llama_fixture() -> Vec<u8> {
     use gguf::Value;
     use testutil::{gguf_bytes_with_data, TensorSpec};

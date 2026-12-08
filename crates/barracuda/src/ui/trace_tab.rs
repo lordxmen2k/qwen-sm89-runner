@@ -1401,6 +1401,7 @@ mod tests {
                     tensor_count: 310,
                 },
                 support: model::detect::Support::Supported,
+                unsupported_components: Vec::new(),
                 contradictions: Vec::new(),
                 notes: Vec::new(),
             }),

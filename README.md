@@ -161,14 +161,17 @@ model that is split into shards is fetched whole, because its shards are opened
 together. A repository that is private or gated needs a token: see
 [The Hugging Face token](#the-hugging-face-token).
 
-This build runs dense `qwen3` whose tensors use `F32`, `F16`, `BF16`, `Q4_0`,
-`Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
-`IQ4_NL` or `IQ4_XS`. A model of another architecture, a mixture-of-experts
-model, or a model whose tensors use another quantisation is detected from the
-header of its file and refused before anything is opened, planned or moved onto
-the card, with the reason: what the model is, what it uses, and what this build
-runs. A quantisation this build does not decode is named — `IQ3_S`, `IQ1_M` —
-and never reported as a bare id.
+This build runs any model whose blocks are attention plus a feed-forward —
+dense or a mixture of experts — whatever its architecture calls itself, and
+whose tensors use `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
+`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL` or `IQ4_XS`. What decides
+whether a model runs is the tensor roles it carries, not the name in its
+metadata: a model is detected from the header of its file and refused before
+anything is opened, planned or moved onto the card, with the reason — what the
+model is, which components this build does not run (with how many blocks carry
+each and one tensor that carries it), which blocks are missing an attention
+tensor, and what this build runs. A quantisation this build does not decode is
+named — `IQ3_S`, `IQ1_M` — and never reported as a bare id.
 
 Every one of those decoders is checked against golden vectors produced by
 ggml's own NumPy implementation (`gguf-py/gguf/quants.py`), which shares no code
@@ -179,8 +182,12 @@ vectors.
 A model that needs more memory than the machine has is not refused: the trace
 says what the model needs and what the card, the system memory and the disk
 have — `unknown` for anything the probe could not measure — and the load is
-attempted anyway. A load that then fails says that it failed, with the reason
-the device gave.
+attempted anyway. When the weights do not fit, they are **streamed**: the
+weights stay in the file, the ones a layer needs are moved onto the device
+while that layer is computed and given back when the next layer needs the room,
+and only the experts a token is routed to are moved at all. The answers are the
+same either way, which the tests pin. A load that fails says that it failed,
+with the reason the device gave.
 
 What the operating system keeps is decided in the **Run** window of the
 application. A mode (`normal`, `balanced`, `performance`) is a policy: a share
@@ -340,7 +347,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-497 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
+561 passed, 0 failed, 40 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 
@@ -354,9 +361,15 @@ cargo test -p model --test detect -- --ignored
 
 - **The division line is still a placeholder**, so `legal-check` exits 6 and a
   release may not be packaged. No substitute was invented.
-- **Only dense `qwen3` runs.** Two real models were exercised: the dense
-  Qwen3-0.6B, which runs, and a 35B hybrid mixture-of-experts, which is detected
-  and refused.
+- **A model whose blocks are anything else does not run, and says why.** Two
+  real models were exercised: the dense Qwen3-0.6B, which runs, and a 35B
+  hybrid mixture-of-experts, which is detected and refused with the list of
+  components this build does not run — the gated delta net, the
+  hyper-connections, the sparse-attention indexer, the per-layer embedding and
+  the next-token head — each with the number of blocks that carry it. A
+  mixture-of-experts model whose blocks are attention plus experts runs; that
+  path is checked against a reference written from the arithmetic, on the CPU
+  and on the card.
 - **A process that is killed leaves `endpoint.txt` behind**, naming a port
   nothing serves. A clean exit removes it; a hard kill cannot.
 - **The conversation panels do not paint the numbers of a reply.** They are the

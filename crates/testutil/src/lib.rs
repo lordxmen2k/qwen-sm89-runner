@@ -255,13 +255,129 @@ pub fn qwen3_fixture_seeded_with_tokenizer(seed: u32) -> Vec<u8> {
     qwen3_fixture_with_vocab(BYTE_VOCABULARY as u64, true, &mut fill)
 }
 
+/// The hidden width of the mixture-of-experts fixture.
+pub const MOE_HIDDEN: u64 = 64;
+/// The width of one expert feed-forward of the fixture.
+pub const MOE_EXPERT_FFN: u64 = 32;
+/// How many experts the fixture has.
+pub const MOE_EXPERTS: u64 = 4;
+/// How many experts one token of the fixture uses.
+pub const MOE_EXPERTS_USED: u64 = 2;
+/// The vocabulary of the fixture.
+pub const MOE_VOCAB: u64 = 32;
+/// The architecture string of the fixture.
+pub const MOE_ARCH: &str = "qwen3moe";
+
+/// A tiny mixture-of-experts model with a shared expert: 2 layers, hidden 64,
+/// 4 query heads, 2 key-value heads, head dim 16, 4 experts of width 32 of
+/// which a token uses 2, a shared expert of width 32, vocabulary 32. Every
+/// tensor is F32.
+pub fn moe_fixture_seeded(seed: u32) -> Vec<u8> {
+    moe_fixture(seed, true)
+}
+
+/// The same model without the shared expert, so a build can be checked
+/// against a model whose every feed-forward weight is routed.
+pub fn moe_fixture_seeded_without_shared_expert(seed: u32) -> Vec<u8> {
+    moe_fixture(seed, false)
+}
+
+fn moe_fixture(seed: u32, shared: bool) -> Vec<u8> {
+    let hidden = MOE_HIDDEN;
+    let ffn = MOE_EXPERT_FFN;
+    let experts = MOE_EXPERTS;
+    let q_dim = 64u64;
+    let kv_dim = 32u64;
+    let head_dim = 16u64;
+
+    let key = |suffix: &str| format!("{MOE_ARCH}.{suffix}");
+    let mut kv: Vec<(String, Value)> = vec![
+        ("general.architecture".to_owned(), Value::String(MOE_ARCH.into())),
+        ("general.alignment".to_owned(), Value::U32(32)),
+        (key("block_count"), Value::U32(2)),
+        (key("embedding_length"), Value::U32(hidden as u32)),
+        (key("feed_forward_length"), Value::U32(ffn as u32)),
+        (key("attention.head_count"), Value::U32(4)),
+        (key("attention.head_count_kv"), Value::U32(2)),
+        (key("attention.key_length"), Value::U32(head_dim as u32)),
+        (key("attention.value_length"), Value::U32(head_dim as u32)),
+        (key("rope.dimension_count"), Value::U32(head_dim as u32)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        (key("expert_count"), Value::U32(experts as u32)),
+        (key("expert_used_count"), Value::U32(MOE_EXPERTS_USED as u32)),
+        (key("expert_feed_forward_length"), Value::U32(ffn as u32)),
+        (key("expert_weights_scale"), Value::F32(1.0)),
+    ];
+    if shared {
+        kv.push((
+            key("expert_shared_feed_forward_length"),
+            Value::U32(ffn as u32),
+        ));
+    }
+
+    let mut state = (seed as u64) | 1;
+    let mut fill = move |count: u64| {
+        let mut out = Vec::with_capacity((count * 4) as usize);
+        for _ in 0..count {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+            out.extend_from_slice(&((unit - 0.5) * 0.1).to_le_bytes());
+        }
+        out
+    };
+
+    let mut specs: Vec<TensorSpec> = Vec::new();
+    let mut push = |name: String, dims: Vec<u64>| {
+        let count: u64 = dims.iter().product();
+        let data = fill(count);
+        specs.push(TensorSpec { name, dims, ty: 0, data });
+    };
+
+    push("token_embd.weight".into(), vec![hidden, MOE_VOCAB]);
+    for i in 0..2 {
+        push(format!("blk.{i}.attn_norm.weight"), vec![hidden]);
+        push(format!("blk.{i}.attn_q.weight"), vec![hidden, q_dim]);
+        push(format!("blk.{i}.attn_k.weight"), vec![hidden, kv_dim]);
+        push(format!("blk.{i}.attn_v.weight"), vec![hidden, kv_dim]);
+        push(format!("blk.{i}.attn_q_norm.weight"), vec![head_dim]);
+        push(format!("blk.{i}.attn_k_norm.weight"), vec![head_dim]);
+        push(format!("blk.{i}.attn_output.weight"), vec![q_dim, hidden]);
+        push(format!("blk.{i}.ffn_norm.weight"), vec![hidden]);
+        push(format!("blk.{i}.ffn_gate_inp.weight"), vec![hidden, experts]);
+        push(
+            format!("blk.{i}.ffn_gate_exps.weight"),
+            vec![hidden, ffn, experts],
+        );
+        push(
+            format!("blk.{i}.ffn_up_exps.weight"),
+            vec![hidden, ffn, experts],
+        );
+        push(
+            format!("blk.{i}.ffn_down_exps.weight"),
+            vec![ffn, hidden, experts],
+        );
+        if shared {
+            push(format!("blk.{i}.ffn_gate_inp_shexp.weight"), vec![hidden]);
+            push(format!("blk.{i}.ffn_gate_shexp.weight"), vec![hidden, ffn]);
+            push(format!("blk.{i}.ffn_up_shexp.weight"), vec![hidden, ffn]);
+            push(format!("blk.{i}.ffn_down_shexp.weight"), vec![ffn, hidden]);
+        }
+    }
+    push("output_norm.weight".into(), vec![hidden]);
+    push("output.weight".into(), vec![hidden, MOE_VOCAB]);
+
+    let kv_ref: Vec<(&str, Value)> = kv.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    gguf_bytes_with_data(&kv_ref, &specs, 32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_short_ascii_string_round_trips_through_the_tokenizer() {
-        let bytes = qwen3_fixture_seeded_with_tokenizer(7);
+    fn a_short_ascii_string_round_trips_through_the_tokenizer() {        let bytes = qwen3_fixture_seeded_with_tokenizer(7);
         let file = gguf::parse(&bytes).expect("the fixture parses");
         let tok = tokenizer::Tokenizer::from_metadata(&file.metadata).expect("the tokenizer");
         for text in ["hello", "hello world", "a"] {

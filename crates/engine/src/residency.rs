@@ -1,0 +1,209 @@
+//! The weights a device holds while a token is computed.
+//!
+//! A model can be larger than the memory of the device that runs it. The
+//! weights stay in the file, which the operating system pages in from RAM or
+//! from disk as they are read, and this cache moves the tensors a layer needs
+//! onto the device and gives them back when the budget says it must.
+//!
+//! The cache is a least-recently-used list. A tensor that is asked for again
+//! is not uploaded twice, and the tensor that has gone longest without being
+//! used is the first to leave. Nothing here changes what a forward pass
+//! computes: the same bytes reach the same kernels in the same order whether
+//! a tensor was resident or freshly uploaded.
+
+use std::collections::HashMap;
+
+use kernels::Backend;
+
+use crate::error::EngineError;
+
+struct Entry<B: Backend> {
+    buf: B::Buf,
+    bytes: usize,
+}
+
+/// The device buffers of the weights, under a budget.
+pub struct Residency<B: Backend> {
+    budget: Option<usize>,
+    used: usize,
+    entries: HashMap<String, Entry<B>>,
+    /// The names in use, least recent first.
+    order: Vec<String>,
+}
+
+impl<B: Backend> Residency<B> {
+    /// A cache that may hold `budget` bytes of weights, or everything when
+    /// there is no budget.
+    pub fn new(budget: Option<usize>) -> Residency<B> {
+        Residency {
+            budget,
+            used: 0,
+            entries: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    /// The bytes of weights the device holds right now.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    /// How many tensors the device holds right now.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the device holds no weight at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The budget this cache was given.
+    pub fn budget(&self) -> Option<usize> {
+        self.budget
+    }
+
+    /// Whether the tensor is on the device already.
+    pub fn holds(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    /// The device buffer of a tensor, uploading it from `host` when the device
+    /// does not hold it.
+    ///
+    /// When the tensor is larger than the whole budget no eviction can make
+    /// room for it, and the caller is told which tensor and how large it is
+    /// rather than being handed a device that cannot hold it.
+    pub fn take<'r>(
+        &'r mut self,
+        backend: &B,
+        name: &str,
+        host: &[u8],
+    ) -> Result<&'r B::Buf, EngineError> {
+        if self.entries.contains_key(name) {
+            self.touch(name);
+            let entry = self.entries.get(name).ok_or_else(|| {
+                EngineError::MissingTensor(name.to_owned())
+            })?;
+            return Ok(&entry.buf);
+        }
+
+        let need = host.len();
+        if let Some(budget) = self.budget {
+            if need > budget {
+                return Err(EngineError::WeightTooLarge {
+                    name: name.to_owned(),
+                    bytes: need,
+                    budget,
+                });
+            }
+            self.evict_until_fits(budget, need);
+        }
+
+        let mut buf = backend.alloc(need)?;
+        backend.upload(&mut buf, host)?;
+        self.used += need;
+        self.order.push(name.to_owned());
+        self.entries.insert(name.to_owned(), Entry { buf, bytes: need });
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_owned()))?;
+        Ok(&entry.buf)
+    }
+
+    /// Marks a tensor as used now.
+    fn touch(&mut self, name: &str) {
+        if let Some(at) = self.order.iter().position(|held| held == name) {
+            let name = self.order.remove(at);
+            self.order.push(name);
+        }
+    }
+
+    /// Gives back the least recently used tensors until `need` more bytes fit
+    /// inside `budget`.
+    fn evict_until_fits(&mut self, budget: usize, need: usize) {
+        while self.used + need > budget {
+            let Some(oldest) = self.order.first().cloned() else {
+                return;
+            };
+            self.order.remove(0);
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.used -= entry.bytes;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Residency;
+    use kernels::CpuRefBackend;
+
+    fn backend() -> CpuRefBackend {
+        CpuRefBackend::new()
+    }
+
+    #[test]
+    fn a_tensor_that_is_asked_for_twice_is_uploaded_once() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(None);
+        let first = cache.take(&backend, "w", &[1u8, 2, 3, 4]).unwrap();
+        assert_eq!(first.len(), 4);
+        assert_eq!(cache.len(), 1);
+        cache.take(&backend, "w", &[1u8, 2, 3, 4]).unwrap();
+        assert_eq!(cache.len(), 1, "the second ask must not upload again");
+        assert_eq!(cache.used(), 4);
+    }
+
+    #[test]
+    fn the_least_recently_used_tensor_leaves_first() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(Some(8));
+        cache.take(&backend, "a", &[0u8; 4]).unwrap();
+        cache.take(&backend, "b", &[0u8; 4]).unwrap();
+        // "a" is used again, so "b" is now the oldest.
+        cache.take(&backend, "a", &[0u8; 4]).unwrap();
+        cache.take(&backend, "c", &[0u8; 4]).unwrap();
+
+        assert!(cache.holds("a"), "the tensor used most recently stays");
+        assert!(!cache.holds("b"), "the tensor unused longest leaves");
+        assert!(cache.holds("c"));
+        assert!(cache.used() <= 8);
+    }
+
+    #[test]
+    fn a_tensor_larger_than_the_budget_is_refused_by_name() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(Some(4));
+        let err = match cache.take(&backend, "huge", &[0u8; 8]) {
+            Err(err) => err,
+            Ok(_) => panic!("a tensor larger than the budget must be refused"),
+        };
+        assert!(err.to_string().contains("huge"), "{err}");
+        assert!(cache.is_empty(), "a refused tensor leaves nothing behind");
+    }
+
+    #[test]
+    fn eviction_never_leaves_the_cache_over_its_budget() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(Some(10));
+        for round in 0..20 {
+            let name = format!("t{round}");
+            cache.take(&backend, &name, &[0u8; 6]).unwrap();
+            assert!(cache.used() <= 10, "round {round} held {} bytes", cache.used());
+        }
+    }
+
+    #[test]
+    fn a_cache_without_a_budget_never_evicts() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(None);
+        for round in 0..8 {
+            let name = format!("t{round}");
+            cache.take(&backend, &name, &[0u8; 1024]).unwrap();
+        }
+        assert_eq!(cache.len(), 8);
+        assert_eq!(cache.used(), 8 * 1024);
+    }
+}
