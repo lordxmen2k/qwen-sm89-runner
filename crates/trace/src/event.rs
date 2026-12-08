@@ -145,6 +145,15 @@ pub enum EventKind {
     BackendChosen { backend: String },
     EngineReady { ctx: usize, device_bytes: u64 },
     CallStarted { call_id: u64, prompt: String, params: String },
+    /// The prompt of a call was tokenized, and this is how many tokens it is.
+    ///
+    /// It comes after the call started and before the first token: the count
+    /// is not known until the prompt has been tokenized, so it cannot be part
+    /// of the event that says the call started. A reader that watches a call
+    /// while it runs — the window, or anything else that reads the trace —
+    /// has the number from the first moment it exists, and not only when the
+    /// call is over.
+    CallPrompted { call_id: u64, prompt_tokens: u32 },
     Token { call_id: u64, index: u32, token_id: u32, text: String },
     /// A call ends.
     ///

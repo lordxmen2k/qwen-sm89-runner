@@ -344,6 +344,10 @@ pub fn describe(kind: &EventKind) -> String {
             prompt,
             params,
         } => format!("call {call_id} started: {prompt} ({params})"),
+        EventKind::CallPrompted {
+            call_id,
+            prompt_tokens,
+        } => format!("call {call_id} read the prompt: {prompt_tokens} tokens"),
         EventKind::Token {
             call_id,
             index,
@@ -556,6 +560,7 @@ fn call_ids(events: &[Event]) -> Vec<u64> {
 fn call_id_of(kind: &EventKind) -> Option<u64> {
     match kind {
         EventKind::CallStarted { call_id, .. }
+        | EventKind::CallPrompted { call_id, .. }
         | EventKind::Token { call_id, .. }
         | EventKind::CallFinished { call_id, .. }
         | EventKind::CallTimed { call_id, .. }
@@ -978,11 +983,16 @@ fn running_call_of(events: &[Event], call_id: u64) -> Option<LiveCall> {
     let mut started = None;
     let mut ended = false;
     let mut tokens = 0u32;
+    let mut prompt_tokens = None;
     for event in events {
         match &event.kind {
             EventKind::CallStarted {
                 call_id: id, ..
             } if *id == call_id => started = Some(event.at),
+            EventKind::CallPrompted {
+                call_id: id,
+                prompt_tokens: counted,
+            } if *id == call_id => prompt_tokens = Some(*counted),
             EventKind::Token { call_id: id, .. } if *id == call_id => {
                 tokens = tokens.saturating_add(1);
             }
@@ -999,7 +1009,7 @@ fn running_call_of(events: &[Event], call_id: u64) -> Option<LiveCall> {
         return None;
     }
     Some(LiveCall {
-        prompt_tokens: None,
+        prompt_tokens,
         tokens,
         started: started?,
     })

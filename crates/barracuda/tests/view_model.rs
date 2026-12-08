@@ -162,6 +162,30 @@ fn a_call_of_a_trace_that_is_running_shows_the_tokens_it_has_produced() {
 }
 
 #[test]
+fn a_call_of_a_trace_that_is_running_reports_the_tokens_of_its_prompt() {
+    // The count of the tokens of a prompt is known the moment the prompt has
+    // been tokenized, so a reader that watches the trace sees it while the
+    // call runs and not only when the call is over.
+    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let events = [
+        ev_at(1, started, started_call(3)),
+        ev_at(
+            2,
+            started,
+            EventKind::CallPrompted { call_id: 3, prompt_tokens: 18 },
+        ),
+        ev_at(3, started + std::time::Duration::from_millis(500), token_of(3, 0)),
+    ];
+
+    let live = running_call(&events).expect("the call of the trace is running");
+    assert_eq!(live.prompt_tokens, Some(18));
+
+    let rows = live_rows(&live, started + std::time::Duration::from_secs(2));
+    assert_eq!(value_of(&rows, "Prompt tokens"), "18");
+    assert_eq!(value_of(&rows, "Generated tokens"), "1");
+}
+
+#[test]
 fn a_call_that_has_ended_is_not_running() {
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
     let events = [

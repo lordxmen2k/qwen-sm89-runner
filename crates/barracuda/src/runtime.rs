@@ -1049,6 +1049,14 @@ impl Worker {
         }
         let budget = params.max_tokens.min(remaining);
 
+        // The count of the tokens of the prompt is known from here on, so the
+        // trace says it now and not only when the call is over: whatever
+        // watches the call — the window, or a reader of the trace — has the
+        // number while the call runs.
+        self.handle.emit(EventKind::CallPrompted {
+            call_id,
+            prompt_tokens: ids.len() as u32,
+        });
         if let Some(sink) = sink {
             let _ = sink.send(CallEvent::Started {
                 prompt_tokens: ids.len() as u32,

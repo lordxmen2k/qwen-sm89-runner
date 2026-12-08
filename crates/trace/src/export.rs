@@ -73,6 +73,7 @@ fn kind_tag(kind: &EventKind) -> &'static str {
         EventKind::BackendChosen { .. } => "backend_chosen",
         EventKind::EngineReady { .. } => "engine_ready",
         EventKind::CallStarted { .. } => "call_started",
+        EventKind::CallPrompted { .. } => "call_prompted",
         EventKind::Token { .. } => "token",
         EventKind::CallFinished { .. } => "call_finished",
         EventKind::CallTimed { .. } => "call_timed",
@@ -185,6 +186,13 @@ fn write_fields(out: &mut String, kind: &EventKind) {
             field_u64(out, "call_id", *call_id);
             field_string(out, "prompt", prompt);
             field_string(out, "params", params);
+        }
+        EventKind::CallPrompted {
+            call_id,
+            prompt_tokens,
+        } => {
+            field_u64(out, "call_id", *call_id);
+            field_u32(out, "prompt_tokens", *prompt_tokens);
         }
         EventKind::Token {
             call_id,

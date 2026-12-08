@@ -601,6 +601,10 @@ fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
             prompt: required_string(value, "prompt")?,
             params: required_string(value, "params")?,
         },
+        "call_prompted" => EventKind::CallPrompted {
+            call_id: required_number(value, "call_id")? as u64,
+            prompt_tokens: required_number(value, "prompt_tokens")? as u32,
+        },
         "token" => EventKind::Token {
             call_id: required_number(value, "call_id")? as u64,
             index: required_number(value, "index")? as u32,
