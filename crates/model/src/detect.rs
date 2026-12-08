@@ -878,6 +878,8 @@ fn ggml_type_name(id: u32) -> String {
             GgmlType::Q6K => "Q6_K".to_owned(),
             GgmlType::Iq4Nl => "IQ4_NL".to_owned(),
             GgmlType::Iq4Xs => "IQ4_XS".to_owned(),
+            GgmlType::Iq3Xxs => "IQ3_XXS".to_owned(),
+            GgmlType::Iq3S => "IQ3_S".to_owned(),
             GgmlType::Bf16 => "BF16".to_owned(),
         };
     }

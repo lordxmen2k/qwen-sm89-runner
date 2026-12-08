@@ -11,6 +11,11 @@ network. Re-run this script when a type is added or a decoder changes:
 
     python tools/verify/quant_golden.py
 
+Pass the ids to write only those vectors, which leaves the committed ones
+untouched:
+
+    python tools/verify/quant_golden.py 18 21
+
 `gguf` has to be importable: install the `gguf` wheel, or point
 `GGUF_PY_PATH` at a directory that contains the `gguf` package (for example a
 checkout of llama.cpp's `gguf-py`).
@@ -55,7 +60,9 @@ TYPES = [
     12,  # Q4_K
     13,  # Q5_K
     14,  # Q6_K
+    18,  # IQ3_XXS
     20,  # IQ4_NL
+    21,  # IQ3_S
     23,  # IQ4_XS
     30,  # BF16
 ]
@@ -98,7 +105,12 @@ def vector(qtype: GGMLQuantizationType) -> tuple[int, bytes, bytes]:
 def main() -> int:
     out_dir = Path(__file__).resolve().parents[2] / "crates" / "quant" / "tests" / "data"
     out_dir.mkdir(parents=True, exist_ok=True)
-    for type_id in TYPES:
+    # `python tools/verify/quant_golden.py 18 21` writes only those vectors, so
+    # adding a type does not rewrite the vectors that are already committed.
+    wanted = [int(arg) for arg in sys.argv[1:]] or TYPES
+    for type_id in wanted:
+        if type_id not in TYPES:
+            raise SystemExit(f"type {type_id} is not one this build decodes")
         qtype = GGMLQuantizationType(type_id)
         count, raw, want = vector(qtype)
         name = qtype.name.lower()

@@ -113,6 +113,8 @@ BARRACUDA_GATHER(gather_iq4_nl, iq4nl_elem, 32, 18)
 BARRACUDA_GATHER(gather_q2_k, q2k_elem, QK_K, 84)
 BARRACUDA_GATHER(gather_q3_k, q3k_elem, QK_K, 110)
 BARRACUDA_GATHER(gather_q5_k, q5k_elem, QK_K, 176)
+BARRACUDA_GATHER(gather_iq3_xxs, iq3xxs_elem, QK_K, 98)
+BARRACUDA_GATHER(gather_iq3_s, iq3s_elem, QK_K, 110)
 
 extern "C" __global__ void gather_bf16(
     const unsigned char* __restrict__ table,

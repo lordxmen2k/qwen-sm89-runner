@@ -186,6 +186,8 @@ fn gemv_of_every_block_type_matches_the_cpu_reference() {
         ("q2_k", GgmlType::Q2K, 256, 84, &[80, 82][..], 77),
         ("q3_k", GgmlType::Q3K, 256, 110, &[108][..], 78),
         ("q5_k", GgmlType::Q5K, 256, 176, &[0, 2][..], 79),
+        ("iq3_xxs", GgmlType::Iq3Xxs, 256, 98, &[0][..], 80),
+        ("iq3_s", GgmlType::Iq3S, 256, 110, &[0][..], 81),
     ] {
         let w = random_blocks(bytes, rows * cols / block, fp16_at, seed);
         let x = random_f32(cols, seed + 1);
@@ -280,6 +282,8 @@ fn quantized_elements_match_the_cpu_reference_bit_for_bit() {
         ("q2_k", GgmlType::Q2K, 84, 1, &[80, 82][..], 97),
         ("q3_k", GgmlType::Q3K, 110, 1, &[108][..], 98),
         ("q5_k", GgmlType::Q5K, 176, 1, &[0, 2][..], 99),
+        ("iq3_xxs", GgmlType::Iq3Xxs, 98, 1, &[0][..], 100),
+        ("iq3_s", GgmlType::Iq3S, 110, 1, &[0][..], 101),
     ] {
         let block = random_blocks(block_bytes, nblocks, fp16_at, seed);
 

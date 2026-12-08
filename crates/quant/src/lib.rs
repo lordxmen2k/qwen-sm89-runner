@@ -1,4 +1,5 @@
 mod dequant;
+mod iq3_grids;
 mod types;
 
 pub use dequant::dequantize;

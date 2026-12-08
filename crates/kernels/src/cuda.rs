@@ -31,6 +31,8 @@ const KERNEL_NAMES: &[&str] = &[
     "gemv_q6_k",
     "gemv_iq4_nl",
     "gemv_iq4_xs",
+    "gemv_iq3_xxs",
+    "gemv_iq3_s",
     "gather_f32",
     "gather_f16",
     "gather_bf16",
@@ -46,6 +48,8 @@ const KERNEL_NAMES: &[&str] = &[
     "gather_q6_k",
     "gather_iq4_nl",
     "gather_iq4_xs",
+    "gather_iq3_xxs",
+    "gather_iq3_s",
     "rmsnorm",
     "rmsnorm_heads",
     "rope_norm",
@@ -440,6 +444,8 @@ fn gemv_kernel(ty: GgmlType) -> &'static str {
         GgmlType::Q6K => "gemv_q6_k",
         GgmlType::Iq4Nl => "gemv_iq4_nl",
         GgmlType::Iq4Xs => "gemv_iq4_xs",
+        GgmlType::Iq3Xxs => "gemv_iq3_xxs",
+        GgmlType::Iq3S => "gemv_iq3_s",
     }
 }
 
@@ -663,6 +669,8 @@ impl Backend for CudaBackend {
             GgmlType::Q6K => "gather_q6_k",
             GgmlType::Iq4Nl => "gather_iq4_nl",
             GgmlType::Iq4Xs => "gather_iq4_xs",
+            GgmlType::Iq3Xxs => "gather_iq3_xxs",
+            GgmlType::Iq3S => "gather_iq3_s",
         };
         if row >= rows {
             return Err(KernelError::Backend(format!(

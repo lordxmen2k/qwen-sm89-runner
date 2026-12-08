@@ -124,7 +124,7 @@ fn cut_short_model_of(ty: u32, cut: usize) -> GgufModel {
 /// refused: the quantisation, by the name ggml gives it.
 #[test]
 fn a_real_file_names_the_quantisation_it_holds() {
-    let detection = detect_model(&small_model_of(21)); // IQ3_S
+    let detection = detect_model(&small_model_of(19)); // IQ1_S
 
     assert_eq!(detection.architecture.as_deref(), Some(ARCH));
     assert_eq!(detection.kind, ModelKind::Dense);
@@ -132,7 +132,7 @@ fn a_real_file_names_the_quantisation_it_holds() {
 
     let reason = detection.refusal_reason().expect("a refusal reason");
     assert!(
-        reason.contains("IQ3_S"),
+        reason.contains("IQ1_S"),
         "the reason names the quantisation: {reason}"
     );
     assert!(
@@ -145,7 +145,7 @@ fn a_real_file_names_the_quantisation_it_holds() {
 /// tensors it does hold, and nothing claims the list was unreadable.
 #[test]
 fn a_real_file_is_read_whatever_the_types_are() {
-    let detection = detect_model(&small_model_of(21));
+    let detection = detect_model(&small_model_of(19));
     let reason = detection.refusal_reason().expect("a refusal reason");
 
     assert!(
@@ -179,6 +179,16 @@ fn a_real_file_whose_types_are_decoded_runs() {
         "a Q4_K model runs: {:?}",
         detect_model(&block_aligned_model_of(12)).refusal_reason()
     );
+    assert!(
+        detect_model(&block_aligned_model_of(18)).can_run(),
+        "an IQ3_XXS model runs: {:?}",
+        detect_model(&block_aligned_model_of(18)).refusal_reason()
+    );
+    assert!(
+        detect_model(&block_aligned_model_of(21)).can_run(),
+        "an IQ3_S model runs: {:?}",
+        detect_model(&block_aligned_model_of(21)).refusal_reason()
+    );
 }
 
 /// Every type id of ggml a real file can hold is named, or the refusal tells
@@ -191,9 +201,7 @@ fn every_undecoded_type_of_a_real_file_is_named() {
         (15, "Q8_K"),
         (16, "IQ2_XXS"),
         (17, "IQ2_XS"),
-        (18, "IQ3_XXS"),
         (19, "IQ1_S"),
-        (21, "IQ3_S"),
         (22, "IQ2_S"),
         (29, "IQ1_M"),
     ] {

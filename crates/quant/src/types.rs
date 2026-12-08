@@ -34,7 +34,9 @@ pub enum GgmlType {
     Q4K,
     Q5K,
     Q6K,
+    Iq3Xxs,
     Iq4Nl,
+    Iq3S,
     Iq4Xs,
     Bf16,
 }
@@ -54,7 +56,9 @@ impl GgmlType {
             12 => GgmlType::Q4K,
             13 => GgmlType::Q5K,
             14 => GgmlType::Q6K,
+            18 => GgmlType::Iq3Xxs,
             20 => GgmlType::Iq4Nl,
+            21 => GgmlType::Iq3S,
             23 => GgmlType::Iq4Xs,
             30 => GgmlType::Bf16,
             other => return Err(QuantError::UnknownType(other)),
@@ -75,7 +79,9 @@ impl GgmlType {
             GgmlType::Q4K => 12,
             GgmlType::Q5K => 13,
             GgmlType::Q6K => 14,
+            GgmlType::Iq3Xxs => 18,
             GgmlType::Iq4Nl => 20,
+            GgmlType::Iq3S => 21,
             GgmlType::Iq4Xs => 23,
             GgmlType::Bf16 => 30,
         }
@@ -95,6 +101,8 @@ impl GgmlType {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq4Xs => 256,
         }
     }
@@ -114,7 +122,9 @@ impl GgmlType {
             GgmlType::Q4K => 144,
             GgmlType::Q5K => 176,
             GgmlType::Q6K => 210,
+            GgmlType::Iq3Xxs => 98,
             GgmlType::Iq4Nl => 18,
+            GgmlType::Iq3S => 110,
             GgmlType::Iq4Xs => 136,
         }
     }

@@ -1,5 +1,6 @@
 use half::f16;
 
+use crate::iq3_grids::{IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
 use crate::types::{GgmlType, QuantError};
 
 pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
@@ -18,7 +19,9 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
         GgmlType::Q4K => dequant_q4k(src, dst),
         GgmlType::Q5K => dequant_q5k(src, dst),
         GgmlType::Q6K => dequant_q6k(src, dst),
+        GgmlType::Iq3Xxs => dequant_iq3_xxs(src, dst),
         GgmlType::Iq4Nl => dequant_iq4nl(src, dst),
+        GgmlType::Iq3S => dequant_iq3_s(src, dst),
         GgmlType::Iq4Xs => dequant_iq4xs(src, dst),
     }
 }
@@ -411,6 +414,101 @@ fn dequant_iq4xs(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
                 let byte = qs[ib * 16 + j];
                 out[base + j] = dl * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
                 out[base + 16 + j] = dl * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sign a grid byte takes: the reference decoder reads a sign mask of eight
+/// bits and flips the value when the bit of its place in the group of eight is
+/// set. Mirrors `signs & kmask_iq2xs[j] ? -1.f : 1.f`.
+fn signed(signs: u8, place: usize) -> f32 {
+    if signs & KMASK_IQ2XS[place] != 0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+// Mirrors dequantize_row_iq3_xxs in ggml/src/ggml-quants.c.
+//
+// block_iq3_xxs is { fp16 d; u8 qs[3*QK_K/8] } = 98 bytes. The first 64 bytes of
+// `qs` are the grid indices, two per group of eight values; the last 32 bytes
+// hold, per group of 32 values, four sign bytes of seven bits and a four-bit
+// scale in the top of the word.
+fn dequant_iq3_xxs(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(256).enumerate() {
+        let blk = &src[b * 98..(b + 1) * 98];
+        let d = half_at(blk, 0);
+        let qs = &blk[2..66];
+        let scales_and_signs = &blk[66..98];
+
+        for ib32 in 0..8 {
+            let at = 4 * ib32;
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[at],
+                scales_and_signs[at + 1],
+                scales_and_signs[at + 2],
+                scales_and_signs[at + 3],
+            ]);
+            let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+            let base = ib32 * 32;
+
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize].to_le_bytes();
+                for j in 0..4 {
+                    out[base + 8 * l + j] = db * grid1[j] as f32 * signed(signs, j);
+                    out[base + 8 * l + 4 + j] = db * grid2[j] as f32 * signed(signs, j + 4);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Mirrors dequantize_row_iq3_s in ggml/src/ggml-quants.c.
+//
+// block_iq3_s is { fp16 d; u8 qs[QK_K/4]; u8 qh[QK_K/32]; u8 signs[QK_K/8];
+// u8 scales[QK_K/64] } = 110 bytes. Two groups of 32 values share one scale
+// byte, one low nibble each, and the ninth bit of every grid index comes from
+// `qh`.
+fn dequant_iq3_s(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
+    for (b, out) in dst.chunks_exact_mut(256).enumerate() {
+        let blk = &src[b * 110..(b + 1) * 110];
+        let d = half_at(blk, 0);
+        let qs = &blk[2..66];
+        let qh = &blk[66..74];
+        let signs = &blk[74..106];
+        let scales = &blk[106..110];
+
+        for pair in 0..4 {
+            let ib32 = 2 * pair;
+            let db = [
+                d * ((1 + 2 * (scales[pair] & 0xf) as u32) as f32),
+                d * ((1 + 2 * (scales[pair] >> 4) as u32) as f32),
+            ];
+
+            for half in 0..2 {
+                let high = qh[2 * pair + half] as u32;
+                let qs_base = ib32 * 8 + half * 8;
+                let signs_base = ib32 * 4 + half * 4;
+                let base = ib32 * 32 + half * 32;
+
+                for l in 0..4 {
+                    let first = qs[qs_base + 2 * l] as u32 | ((high << (8 - 2 * l)) & 256);
+                    let second = qs[qs_base + 2 * l + 1] as u32 | ((high << (7 - 2 * l)) & 256);
+                    let grid1 = IQ3S_GRID[first as usize].to_le_bytes();
+                    let grid2 = IQ3S_GRID[second as usize].to_le_bytes();
+                    let sign = signs[signs_base + l];
+                    for j in 0..4 {
+                        out[base + 8 * l + j] = db[half] * grid1[j] as f32 * signed(sign, j);
+                        out[base + 8 * l + 4 + j] =
+                            db[half] * grid2[j] as f32 * signed(sign, j + 4);
+                    }
+                }
             }
         }
     }

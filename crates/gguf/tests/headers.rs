@@ -39,7 +39,7 @@ fn the_headers_of_a_model_are_read_whatever_the_types_are() {
     let model = model_of(
         &[
             spec("a.weight", &[256], 12, 144),  // Q4_K
-            spec("b.weight", &[256], 21, 110),  // IQ3_S, which this build does not decode
+            spec("b.weight", &[256], 19, 50),   // IQ1_S, which this build does not decode
             spec("c.weight", &[8], 0, 32),      // F32
         ],
         0,
@@ -47,7 +47,7 @@ fn the_headers_of_a_model_are_read_whatever_the_types_are() {
 
     let names: Vec<&str> = model.tensor_infos().iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["a.weight", "b.weight", "c.weight"]);
-    assert_eq!(model.tensor_infos()[1].ggml_type, 21);
+    assert_eq!(model.tensor_infos()[1].ggml_type, 19);
 
     // The bytes of such a model still cannot be handed over.
     assert!(
@@ -104,7 +104,7 @@ fn a_tensor_that_is_not_a_whole_number_of_blocks_has_no_length() {
 /// cannot be said, so nothing is claimed about its data.
 #[test]
 fn a_type_this_build_does_not_decode_is_not_called_truncated() {
-    let model = model_of(&[spec("a.weight", &[256], 21, 0)], 0);
+    let model = model_of(&[spec("a.weight", &[256], 19, 0)], 0);
     assert!(
         model.unreadable_tensors().is_empty(),
         "nothing is claimed about the data of a type that cannot be measured"

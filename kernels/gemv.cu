@@ -156,6 +156,8 @@ BARRACUDA_GEMV(gemv_iq4_nl, iq4nl_elem, 32, 18)
 BARRACUDA_GEMV(gemv_q2_k, q2k_elem, QK_K, 84)
 BARRACUDA_GEMV(gemv_q3_k, q3k_elem, QK_K, 110)
 BARRACUDA_GEMV(gemv_q5_k, q5k_elem, QK_K, 176)
+BARRACUDA_GEMV(gemv_iq3_xxs, iq3xxs_elem, QK_K, 98)
+BARRACUDA_GEMV(gemv_iq3_s, iq3s_elem, QK_K, 110)
 
 // A bfloat16 row is `cols` two-byte values, so it is read element by element
 // rather than block by block.

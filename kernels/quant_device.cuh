@@ -19,6 +19,8 @@
 
 #include <cuda_fp16.h>
 
+#include "iq3_grids.cuh"
+
 #define QK_K 256
 
 static __device__ const signed char kvalues_iq4nl[16] = {
@@ -269,6 +271,67 @@ __device__ __forceinline__ float iq4nl_elem(const unsigned char* blk, int j) {
 __device__ __forceinline__ float bf16_elem(const unsigned char* p) {
     const unsigned int bits = ((unsigned int)p[0] | ((unsigned int)p[1] << 8)) << 16;
     return __int_as_float((int)bits);
+}
+
+// block_iq3_xxs: { fp16 d; u8 qs[3*QK_K/8] } = 98 bytes. Mirrors
+// dequantize_row_iq3_xxs: the first 64 bytes of qs are grid indices, two per
+// group of eight values, and the last 32 bytes hold per group of 32 values a
+// word whose top four bits are the scale and whose seven-bit fields are sign
+// indices into ksigns_iq2xs.
+__device__ __forceinline__ float iq3xxs_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const unsigned char* qs = blk + 2;
+    const unsigned char* scales_and_signs = blk + 66;
+
+    const int ib32 = j >> 5;          // 0..7, one per 32 weights
+    const int t = j & 31;
+    const int l = t >> 3;             // 0..3, one per 8 weights
+    const int within = t & 7;         // 0..7, the place inside the group of 8
+
+    const unsigned char* w = scales_and_signs + 4 * ib32;
+    const unsigned int aux32 = (unsigned int)w[0] | ((unsigned int)w[1] << 8)
+                             | ((unsigned int)w[2] << 16) | ((unsigned int)w[3] << 24);
+    const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+    const unsigned char signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+
+    const int which = within >> 2;    // 0 takes the first grid, 1 the second
+    const unsigned int entry = iq3xxs_grid[qs[ib32 * 8 + 2 * l + which]];
+    const unsigned char g = (unsigned char)((entry >> (8 * (within & 3))) & 0xFF);
+    const float sign = (signs & kmask_iq2xs[within]) ? -1.0f : 1.0f;
+    return db * (float)g * sign;
+}
+
+// block_iq3_s: { fp16 d; u8 qs[QK_K/4]; u8 qh[QK_K/32]; u8 signs[QK_K/8];
+// u8 scales[QK_K/64] } = 110 bytes. Mirrors dequantize_row_iq3_s: two groups of
+// 32 values share one scale byte, one nibble each, and the ninth bit of every
+// grid index comes from qh.
+__device__ __forceinline__ float iq3s_elem(const unsigned char* blk, int j) {
+    const float d = fp16_to_f32(blk);
+    const unsigned char* qs = blk + 2;
+    const unsigned char* qh = blk + 66;
+    const unsigned char* signs = blk + 74;
+    const unsigned char* scales = blk + 106;
+
+    const int ib32 = j >> 5;          // 0..7
+    const int t = j & 31;
+    const int l = t >> 3;
+    const int within = t & 7;
+    const int pair = ib32 >> 1;       // 0..3, the scale byte
+    const int half = ib32 & 1;        // which group of the pair
+
+    const unsigned char sc = scales[pair];
+    const int nib = half ? (sc >> 4) : (sc & 0xf);
+    const float db = d * (float)(1 + 2 * nib);
+
+    const unsigned int high = qh[2 * pair + half];
+    const int which = within >> 2;
+    const int shift = which ? (7 - 2 * l) : (8 - 2 * l);
+    const unsigned int index = (unsigned int)qs[ib32 * 8 + 2 * l + which] | ((high << shift) & 256u);
+    const unsigned int entry = iq3s_grid[index];
+    const unsigned char g = (unsigned char)((entry >> (8 * (within & 3))) & 0xFF);
+    const unsigned char sign_bits = signs[ib32 * 4 + l];
+    const float sign = (sign_bits & kmask_iq2xs[within]) ? -1.0f : 1.0f;
+    return db * (float)g * sign;
 }
 
 #endif

@@ -164,7 +164,8 @@ together. A repository that is private or gated needs a token: see
 This build runs any model whose blocks are attention plus a feed-forward —
 dense or a mixture of experts — whatever its architecture calls itself, and
 whose tensors use `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
-`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL` or `IQ4_XS`. What decides
+`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL` or
+`IQ4_XS`. What decides
 whether a model runs is the tensor roles it carries, not the name in its
 metadata: a model is detected from the header of its file and refused before
 anything is opened, planned or moved onto the card, with the reason — what the
@@ -207,7 +208,9 @@ Every one of those decoders is checked against golden vectors produced by
 ggml's own NumPy implementation (`gguf-py/gguf/quants.py`), which shares no code
 with this repository, and every device kernel is checked bit for bit against the
 CPU reference on a real card. `tools/verify/quant_golden.py` regenerates the
-vectors.
+vectors, and `.scratch/gen_iq3.py` regenerates the codebooks of the IQ3
+quantisations from `ggml/src/ggml-common.h`, so no table in this repository was
+typed by hand.
 
 A model that needs more memory than the machine has is not refused: the trace
 says what the model needs and what the card, the system memory and the disk

@@ -1355,6 +1355,8 @@ fn dominant_quantisation(model: &GgufModel) -> String {
         Ok(GgmlType::Q6K) => "q6_k".to_string(),
         Ok(GgmlType::Iq4Nl) => "iq4_nl".to_string(),
         Ok(GgmlType::Iq4Xs) => "iq4_xs".to_string(),
+        Ok(GgmlType::Iq3Xxs) => "iq3_xxs".to_string(),
+        Ok(GgmlType::Iq3S) => "iq3_s".to_string(),
         Ok(GgmlType::Bf16) => "bf16".to_string(),
         Err(_) => format!("ggml type {ty}"),
     }

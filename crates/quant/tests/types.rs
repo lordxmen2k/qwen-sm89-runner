@@ -16,7 +16,9 @@ const SUPPORTED: &[(u32, GgmlType, usize, usize)] = &[
     (12, GgmlType::Q4K, 256, 144),
     (13, GgmlType::Q5K, 256, 176),
     (14, GgmlType::Q6K, 256, 210),
+    (18, GgmlType::Iq3Xxs, 256, 98),
     (20, GgmlType::Iq4Nl, 32, 18),
+    (21, GgmlType::Iq3S, 256, 110),
     (23, GgmlType::Iq4Xs, 256, 136),
     (30, GgmlType::Bf16, 1, 2),
 ];

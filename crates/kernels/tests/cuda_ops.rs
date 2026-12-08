@@ -431,6 +431,8 @@ fn gather_row_matches_the_cpu_reference_for_every_type() {
         (GgmlType::Q2K, random_blocks(84, rows * cols / 256, &[80, 82], 427)),
         (GgmlType::Q3K, random_blocks(110, rows * cols / 256, &[108], 428)),
         (GgmlType::Q5K, random_blocks(176, rows * cols / 256, &[0, 2], 429)),
+        (GgmlType::Iq3Xxs, random_blocks(98, rows * cols / 256, &[0], 431)),
+        (GgmlType::Iq3S, random_blocks(110, rows * cols / 256, &[0], 432)),
         (GgmlType::Bf16, random_bf16(rows * cols, 430)),
     ];
 
@@ -491,6 +493,8 @@ fn gather_row_is_bit_identical_to_the_cpu_reference() {
         (GgmlType::Q2K, random_blocks(84, rows, &[80, 82], 447)),
         (GgmlType::Q3K, random_blocks(110, rows, &[108], 448)),
         (GgmlType::Q5K, random_blocks(176, rows, &[0, 2], 449)),
+        (GgmlType::Iq3Xxs, random_blocks(98, rows, &[0], 451)),
+        (GgmlType::Iq3S, random_blocks(110, rows, &[0], 452)),
         (GgmlType::Bf16, random_bf16(rows * cols, 450)),
     ];
 
