@@ -6,6 +6,7 @@
 
 pub mod about;
 pub mod app;
+pub mod run_tab;
 pub mod theme;
 pub mod trace_tab;
 pub mod view_model;

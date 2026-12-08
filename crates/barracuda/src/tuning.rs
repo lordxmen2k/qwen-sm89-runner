@@ -5,7 +5,7 @@
 //! selection reads only those numbers. Nothing here touches a GPU, so the
 //! whole policy is unit tested with synthetic measurements.
 
-use model::MemoryPlan;
+use model::{MemoryPlan, OsReserve};
 use thiserror::Error;
 
 use crate::hardware::Hardware;
@@ -16,9 +16,6 @@ pub const ATTENTION_POSITION_CAP: usize = 12_288;
 
 /// The context lengths the candidate list is built from.
 const CONTEXT_LADDER: [usize; 6] = [512, 1024, 2048, 4096, 8192, 12_288];
-
-/// The smallest reserve the planner keeps, in bytes.
-const MIN_RESERVE: u64 = 256 * 1024 * 1024;
 
 /// The number of tokens the calibration decodes. Every measurement is taken on
 /// the same work, so the numbers are comparable.
@@ -89,15 +86,44 @@ pub enum TuningError {
     NoCandidate,
 }
 
+/// The memory a backend may use, in bytes.
+///
+/// It is what is free on the device the backend runs on, minus what the system
+/// keeps: the reserve of the mode, or what the user asked for. A device whose
+/// free memory could not be measured has no budget, because a budget is never
+/// a guess. A reserve larger than what is free leaves nothing.
+pub fn budget(hw: &Hardware, backend: BackendChoice, reserve: OsReserve) -> usize {
+    let (free, keep) = match backend {
+        BackendChoice::Cuda => {
+            let gpu = hw.gpus.first();
+            (
+                gpu.and_then(|gpu| gpu.free_vram_bytes),
+                reserve.vram_bytes(gpu.and_then(|gpu| gpu.total_vram_bytes)),
+            )
+        }
+        BackendChoice::CpuRef => (
+            hw.host.free_ram_bytes,
+            reserve.ram_bytes(hw.host.total_ram_bytes),
+        ),
+    };
+    match free {
+        Some(free) => usize::try_from(free.saturating_sub(keep)).unwrap_or(usize::MAX),
+        None => 0,
+    }
+}
+
 /// The ordered candidate list.
 ///
 /// The CUDA backend comes first, at every context length of the ladder, and
 /// the CPU reference backend follows at the same context lengths. A context
 /// above [`ATTENTION_POSITION_CAP`] is never produced. The `fits` of a
-/// candidate is the answer of the planner for that context; the budget is the
-/// free memory of the device the candidate runs on, minus the reserve the
-/// planner keeps.
-pub fn candidates(hw: &Hardware, plan_for: &dyn Fn(usize) -> Option<MemoryPlan>) -> Vec<Candidate> {
+/// candidate is the answer of the planner for that context on the device the
+/// candidate runs on; the budget is what [`budget`] says for that device.
+pub fn candidates(
+    hw: &Hardware,
+    reserve: OsReserve,
+    plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
+) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     let backends: &[BackendChoice] = if hw.gpus.is_empty() {
         &[BackendChoice::CpuRef]
@@ -106,37 +132,24 @@ pub fn candidates(hw: &Hardware, plan_for: &dyn Fn(usize) -> Option<MemoryPlan>)
     };
 
     for backend in backends {
-        let free = match backend {
-            BackendChoice::Cuda => hw.gpus.first().and_then(|gpu| gpu.free_vram_bytes),
-            BackendChoice::CpuRef => hw.host.free_ram_bytes,
-        };
-        let budget = match free {
-            Some(free) => free.saturating_sub(reserve(free)),
-            None => 0,
-        };
+        let budget_bytes = budget(hw, *backend, reserve) as u64;
         for ctx in CONTEXT_LADDER {
             if ctx > ATTENTION_POSITION_CAP {
                 continue;
             }
             let ctx = ctx.min(ATTENTION_POSITION_CAP);
-            let fits = plan_for(ctx).map(|plan| plan.fits).unwrap_or(false);
+            let fits = plan_for(*backend, ctx).map(|plan| plan.fits).unwrap_or(false);
             out.push(Candidate {
                 name: format!("{} ctx {ctx}", backend.as_str()),
                 backend: *backend,
                 ctx,
-                vram_budget_bytes: budget,
+                vram_budget_bytes: budget_bytes,
                 fits,
                 measured_tps: None,
             });
         }
     }
     out
-}
-
-/// The reserve the planner keeps, in bytes: the greater of 256 MiB and a
-/// twentieth of the memory that is free.
-fn reserve(free: u64) -> u64 {
-    (free / 20).max(MIN_RESERVE)
 }
 
 /// Whether the CPU reference candidates must be measured.

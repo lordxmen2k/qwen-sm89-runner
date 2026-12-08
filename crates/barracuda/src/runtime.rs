@@ -15,7 +15,10 @@ use engine::{sample_greedy, sample_top_k_top_p, Engine, EngineError, Rng};
 use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend};
 use model::detect::{detect_path, Detection};
-use model::{overage_note, plan, validate, ArchConfig, LayerMap, MachineMemory, RunMode};
+use model::{
+    overage_note, plan, reserve_note, validate, ArchConfig, LayerMap, MachineMemory, OsReserve,
+    RunMode,
+};
 use quant::GgmlType;
 use qwen_sm89_runner::model_ref::NullSink;
 use thiserror::Error;
@@ -250,7 +253,7 @@ const BUSY: u8 = 1;
 pub struct Runtime {
     registry: TraceRegistry,
     policy: BackendPolicy,
-    mode: RunMode,
+    reserve: Mutex<OsReserve>,
     sessions: Mutex<HashMap<TraceId, Session>>,
 }
 
@@ -282,31 +285,38 @@ impl Runtime {
 
     /// A runtime with a fixed backend policy.
     pub fn with_policy(policy: BackendPolicy) -> Runtime {
-        Runtime {
-            registry: TraceRegistry::new(),
-            policy,
-            mode: RunMode::Balanced,
-            sessions: Mutex::new(HashMap::new()),
-        }
+        Runtime::with_reserve(policy, OsReserve::for_mode(RunMode::Balanced))
     }
 
     /// A runtime that leaves the machine the share a mode asks for.
-    ///
-    /// The mode is what the warning says and what the reserve of a session is
-    /// taken from. It is fixed when the runtime is made, so a session never
-    /// reads a mode that changed under it.
     pub fn with_mode(policy: BackendPolicy, mode: RunMode) -> Runtime {
+        Runtime::with_reserve(policy, OsReserve::for_mode(mode))
+    }
+
+    /// A runtime that leaves the machine what a reserve says.
+    ///
+    /// The reserve is what the warning says, what the trace records and what
+    /// the budget of a session is taken from.
+    pub fn with_reserve(policy: BackendPolicy, reserve: OsReserve) -> Runtime {
         Runtime {
             registry: TraceRegistry::new(),
             policy,
-            mode,
+            reserve: Mutex::new(reserve),
             sessions: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The mode this runtime runs in.
-    pub fn mode(&self) -> RunMode {
-        self.mode
+    /// The reserve this runtime runs in.
+    pub fn reserve(&self) -> OsReserve {
+        *self.reserve_lock()
+    }
+
+    /// The reserve of the sessions that start from now on.
+    ///
+    /// A session takes the reserve that was in force when it started, so it
+    /// never reads a reserve that changed under it.
+    pub fn set_reserve(&self, reserve: OsReserve) {
+        *self.reserve_lock() = reserve;
     }
 
     /// The registry every trace of this runtime lives in.
@@ -328,7 +338,7 @@ impl Runtime {
             state: Arc::clone(&state),
             report: Arc::clone(&report),
             policy: self.policy,
-            mode: self.mode,
+            reserve: self.reserve(),
             spec: spec.to_string(),
         };
         match std::thread::Builder::new()
@@ -487,6 +497,14 @@ impl Runtime {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+
+    /// Lock the reserve, taking the poison with it.
+    fn reserve_lock(&self) -> MutexGuard<'_, OsReserve> {
+        match self.reserve.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
 }
 
 impl Default for Runtime {
@@ -502,7 +520,7 @@ struct Worker {
     state: Arc<AtomicU8>,
     report: Arc<Mutex<SessionReport>>,
     policy: BackendPolicy,
-    mode: RunMode,
+    reserve: OsReserve,
     spec: String,
 }
 
@@ -673,7 +691,14 @@ impl Worker {
         // The plan needs the free memory, so the probe runs before it. The
         // probe is reported after the plan, in the order of the plan.
         let hardware = Hardware::probe();
-        let available = available_memory(&hardware);
+        let reserve = self.reserve;
+        // The device the session is planned against first: the fastest one the
+        // policy allows. Every candidate is planned against its own device.
+        let preferred = [BackendChoice::Cuda, BackendChoice::CpuRef]
+            .into_iter()
+            .find(|backend| self.policy.allows(*backend))
+            .unwrap_or(BackendChoice::CpuRef);
+        let available = tuning::budget(&hardware, preferred, reserve);
         let memory = plan(&model, &cfg, tuning::ATTENTION_POSITION_CAP, available)
             .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         self.handle.emit(EventKind::PlanComputed {
@@ -685,26 +710,38 @@ impl Worker {
             summary: hardware.summary(),
         });
 
+        // Every session says what it left the system, so a run can be
+        // explained afterwards.
+        let machine = MachineMemory {
+            vram_free_bytes: hardware.gpus.first().and_then(|gpu| gpu.free_vram_bytes),
+            vram_total_bytes: hardware.gpus.first().and_then(|gpu| gpu.total_vram_bytes),
+            ram_free_bytes: hardware.host.free_ram_bytes,
+            ram_total_bytes: hardware.host.total_ram_bytes,
+            disk_free_bytes: hardware::disk_space(&path).map(|disk| disk.free_bytes),
+        };
+        self.handle.emit(EventKind::Note {
+            text: reserve_note(reserve, &machine),
+        });
+
         // A model that needs more than the machine has is warned about with
         // the numbers the probe really took, and then attempted: asking for a
         // model is the decision to try it. A number that was not measured is
         // printed as `unknown`, never as a number.
         if !memory.fits {
-            let machine = MachineMemory {
-                vram_free_bytes: hardware.gpus.first().and_then(|gpu| gpu.free_vram_bytes),
-                vram_total_bytes: hardware.gpus.first().and_then(|gpu| gpu.total_vram_bytes),
-                ram_free_bytes: hardware.host.free_ram_bytes,
-                ram_total_bytes: hardware.host.total_ram_bytes,
-                disk_free_bytes: hardware::disk_space(&path).map(|disk| disk.free_bytes),
-            };
             self.handle.emit(EventKind::Note {
-                text: overage_note(memory.total_bytes, &machine, self.mode),
+                text: overage_note(memory.total_bytes, &machine, reserve),
             });
         }
 
         // The candidates, the calibration of each of them and the choice.
-        let mut list = tuning::candidates(&hardware, &|ctx| {
-            plan(&model, &cfg, ctx, available).ok()
+        let mut list = tuning::candidates(&hardware, reserve, &|backend, ctx| {
+            plan(
+                &model,
+                &cfg,
+                ctx,
+                tuning::budget(&hardware, backend, reserve),
+            )
+            .ok()
         });
         list.retain(|candidate| self.policy.allows(candidate.backend));
         self.handle.emit(EventKind::Note {
@@ -1223,17 +1260,6 @@ fn measure(
         return None;
     }
     Some(produced as f64 / seconds)
-}
-
-/// The memory the planner is given.
-///
-/// The card is used when there is one; the host memory is used when there is
-/// not.
-fn available_memory(hardware: &Hardware) -> usize {
-    match hardware.gpus.first().and_then(|gpu| gpu.free_vram_bytes) {
-        Some(vram) => vram as usize,
-        None => hardware.host.free_ram_bytes.unwrap_or(0) as usize,
-    }
 }
 
 /// The quantisation most of the tensors of a model use.

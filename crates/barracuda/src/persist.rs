@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use model::{OsReserve, RunMode};
 use qwen_sm89_runner::json::{self, JsonValue};
 use thiserror::Error;
 use trace::{CallTimings, Event, EventKind, Level, SourceKind, StopReason, TuneCandidate};
@@ -29,10 +30,17 @@ pub struct Settings {
     pub window: Option<WindowGeometry>,
     /// The last calibration, when the product measured one.
     pub calibration: Option<CalibrationRecord>,
+    /// The name of the run mode: `normal`, `balanced` or `performance`.
+    pub run_mode: String,
+    /// What the user asked the system to keep of the card, in bytes.
+    pub os_vram_reserve_bytes: Option<u64>,
+    /// What the user asked the system to keep of the system memory, in bytes.
+    pub os_ram_reserve_bytes: Option<u64>,
 }
 
 impl Default for Settings {
-    /// The dark theme, no model, no window and no calibration.
+    /// The dark theme, no model, no window, no calibration and the balanced
+    /// mode with nothing asked for on top of it.
     fn default() -> Settings {
         Settings {
             theme: "Dark".to_string(),
@@ -40,7 +48,43 @@ impl Default for Settings {
             models_dir: None,
             window: None,
             calibration: None,
+            run_mode: RunMode::Balanced.as_str().to_string(),
+            os_vram_reserve_bytes: None,
+            os_ram_reserve_bytes: None,
         }
+    }
+}
+
+/// The reserve the settings describe.
+///
+/// A mode name that is not a mode cannot come out of a file that loaded, so
+/// the balanced mode is the fallback of a name that is not one.
+pub fn reserve_of(settings: &Settings) -> OsReserve {
+    let mode = RunMode::parse(&settings.run_mode).unwrap_or(RunMode::Balanced);
+    let mut reserve = OsReserve::for_mode(mode);
+    if let Some(bytes) = settings.os_vram_reserve_bytes {
+        reserve = reserve.with_vram_bytes(bytes);
+    }
+    if let Some(bytes) = settings.os_ram_reserve_bytes {
+        reserve = reserve.with_ram_bytes(bytes);
+    }
+    reserve
+}
+
+/// Writes a reserve into the settings.
+///
+/// Only what the user asked for is stored as a number; a reserve that is the
+/// policy of its mode is written as the mode alone, so a machine whose totals
+/// change is not pinned to a number that was computed for another machine.
+pub fn set_reserve(settings: &mut Settings, reserve: OsReserve) {
+    settings.run_mode = reserve.mode().as_str().to_string();
+    settings.os_vram_reserve_bytes = None;
+    settings.os_ram_reserve_bytes = None;
+    if reserve.vram_chosen_by_user() {
+        settings.os_vram_reserve_bytes = Some(reserve.vram_bytes(None));
+    }
+    if reserve.ram_chosen_by_user() {
+        settings.os_ram_reserve_bytes = Some(reserve.ram_bytes(None));
     }
 }
 
@@ -183,6 +227,24 @@ impl Settings {
             ),
             ("window".to_string(), window),
             ("calibration".to_string(), calibration),
+            (
+                "run_mode".to_string(),
+                JsonValue::String(self.run_mode.clone()),
+            ),
+            (
+                "os_vram_reserve_bytes".to_string(),
+                match self.os_vram_reserve_bytes {
+                    Some(bytes) => JsonValue::Number(bytes as f64),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
+                "os_ram_reserve_bytes".to_string(),
+                match self.os_ram_reserve_bytes {
+                    Some(bytes) => JsonValue::Number(bytes as f64),
+                    None => JsonValue::Null,
+                },
+            ),
         ])
     }
 
@@ -274,14 +336,48 @@ impl Settings {
             None => None,
         };
 
+        let run_mode = match optional_string(value, "run_mode")? {
+            Some(name) => {
+                if RunMode::parse(&name).is_none() {
+                    let modes: Vec<&str> = RunMode::ALL.iter().map(|mode| mode.as_str()).collect();
+                    return Err(PersistError::new(format!(
+                        "{}: the run mode {name:?} is not a mode; the modes are {}",
+                        path.display(),
+                        modes.join(", ")
+                    )));
+                }
+                name
+            }
+            None => RunMode::Balanced.as_str().to_string(),
+        };
+        let os_vram_reserve_bytes = optional_bytes(value, "os_vram_reserve_bytes", path)?;
+        let os_ram_reserve_bytes = optional_bytes(value, "os_ram_reserve_bytes", path)?;
+
         Ok(Settings {
             theme,
             last_models,
             models_dir,
             window,
             calibration,
+            run_mode,
+            os_vram_reserve_bytes,
+            os_ram_reserve_bytes,
         })
     }
+}
+
+/// A member that is a whole number of bytes, when it is there.
+fn optional_bytes(value: &JsonValue, key: &str, path: &Path) -> Result<Option<u64>, PersistError> {
+    let Some(number) = optional_number(value, key)? else {
+        return Ok(None);
+    };
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is not a whole number of bytes",
+            path.display()
+        )));
+    }
+    Ok(Some(number as u64))
 }
 
 /// The model the product starts with: the one the settings name, or the

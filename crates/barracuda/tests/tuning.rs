@@ -1,9 +1,12 @@
 use barracuda::hardware::{GpuInfo, Hardware, HostInfo};
 use barracuda::tuning::{
-    attempt_when_nothing_fits, candidates, choose, cpu_skipped_reason, needs_cpu_measurement,
-    BackendChoice, Candidate, TuningError, ATTENTION_POSITION_CAP,
+    attempt_when_nothing_fits, budget, candidates, choose, cpu_skipped_reason,
+    needs_cpu_measurement, BackendChoice, Candidate, TuningError, ATTENTION_POSITION_CAP,
 };
-use model::MemoryPlan;
+use model::{MemoryPlan, OsReserve, RunMode};
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 
 /// A candidate of a backend.
 fn on(backend: BackendChoice, fits: bool, tps: Option<f64>) -> Candidate {
@@ -45,6 +48,11 @@ fn machine() -> Hardware {
             free_ram_bytes: Some(16 << 30),
         },
     )
+}
+
+/// The reserve of the mode the product starts in.
+fn balanced() -> OsReserve {
+    OsReserve::for_mode(RunMode::Balanced)
 }
 
 /// The plan of a context that fits.
@@ -107,7 +115,7 @@ fn the_attention_cap_is_the_context_ceiling() {
 
 #[test]
 fn the_candidate_list_starts_with_the_cuda_backend() {
-    let list = candidates(&machine(), &|_| fitting_plan());
+    let list = candidates(&machine(), balanced(), &|_, _| fitting_plan());
     assert_eq!(list.len(), 12, "six context lengths on each of the two backends");
     assert_eq!(list[0].backend, BackendChoice::Cuda);
     assert_eq!(list[0].ctx, 512);
@@ -123,23 +131,120 @@ fn the_candidate_list_starts_with_the_cuda_backend() {
 #[test]
 fn without_a_gpu_only_the_cpu_candidates_are_produced() {
     let hw = Hardware::from_parts(Vec::new(), HostInfo::default());
-    let list = candidates(&hw, &|_| fitting_plan());
+    let list = candidates(&hw, balanced(), &|_, _| fitting_plan());
     assert_eq!(list.len(), 6);
     assert!(list.iter().all(|c| c.backend == BackendChoice::CpuRef));
 }
 
+/// The budget is what is free minus what the system keeps, and each backend
+/// keeps its own kind of memory: the card for CUDA, the host for the CPU
+/// reference backend.
 #[test]
-fn the_budget_is_the_free_memory_minus_the_reserve() {
-    let list = candidates(&machine(), &|_| fitting_plan());
-    // 8 GiB free, minus the greater of 256 MiB and a twentieth of it.
-    assert_eq!(list[0].vram_budget_bytes, 8_160_437_863);
-    // The CPU reference backend uses the host memory, not the card.
-    assert_eq!(list[6].vram_budget_bytes, 16_320_875_725);
+fn the_budget_is_the_free_memory_minus_what_the_system_keeps() {
+    let list = candidates(&machine(), balanced(), &|_, _| fitting_plan());
+    // The card has 12 GiB in all and 8 GiB free. Balanced keeps 5% of the
+    // total, which is under the floor of 768 MiB, so the floor is kept.
+    assert_eq!(list[0].vram_budget_bytes, 8 * GIB - 768 * MIB);
+    // The host has 32 GiB in all and 16 GiB free. Balanced keeps 15% of the
+    // total, which is above the floor of 3 GiB, so the share is kept.
+    assert_eq!(list[6].vram_budget_bytes, 16 * GIB - 32 * GIB / 100 * 15);
+}
+
+/// A mode that leaves the system less gives the model more.
+#[test]
+fn performance_leaves_the_system_less_than_normal() {
+    let normal = candidates(&machine(), OsReserve::for_mode(RunMode::Normal), &|_, _| {
+        fitting_plan()
+    });
+    let performance = candidates(
+        &machine(),
+        OsReserve::for_mode(RunMode::Performance),
+        &|_, _| fitting_plan(),
+    );
+    assert!(
+        performance[0].vram_budget_bytes > normal[0].vram_budget_bytes,
+        "the card: {} against {}",
+        performance[0].vram_budget_bytes,
+        normal[0].vram_budget_bytes
+    );
+    assert!(
+        performance[6].vram_budget_bytes > normal[6].vram_budget_bytes,
+        "the host: {} against {}",
+        performance[6].vram_budget_bytes,
+        normal[6].vram_budget_bytes
+    );
+}
+
+/// What the user asks for is what is kept.
+#[test]
+fn a_reserve_the_user_asked_for_is_what_is_kept() {
+    let reserve = OsReserve::for_mode(RunMode::Balanced)
+        .with_vram_bytes(4 * GIB)
+        .with_ram_bytes(8 * GIB);
+    let list = candidates(&machine(), reserve, &|_, _| fitting_plan());
+    assert_eq!(list[0].vram_budget_bytes, 4 * GIB);
+    assert_eq!(list[6].vram_budget_bytes, 8 * GIB);
+}
+
+#[test]
+fn a_reserve_bigger_than_the_free_memory_leaves_no_budget() {
+    let reserve = OsReserve::for_mode(RunMode::Balanced)
+        .with_vram_bytes(64 * GIB)
+        .with_ram_bytes(64 * GIB);
+    let list = candidates(&machine(), reserve, &|_, _| fitting_plan());
+    assert_eq!(list[0].vram_budget_bytes, 0);
+    assert_eq!(list[6].vram_budget_bytes, 0);
+}
+
+#[test]
+fn the_budget_of_a_machine_that_was_not_measured_is_nothing() {
+    let hw = Hardware::from_parts(Vec::new(), HostInfo::default());
+    assert_eq!(budget(&hw, BackendChoice::CpuRef, balanced()), 0);
+    assert_eq!(budget(&hw, BackendChoice::Cuda, balanced()), 0);
+}
+
+#[test]
+fn the_budget_is_the_same_number_the_candidates_carry() {
+    let hw = machine();
+    let list = candidates(&hw, balanced(), &|_, _| fitting_plan());
+    assert_eq!(
+        list[0].vram_budget_bytes,
+        budget(&hw, BackendChoice::Cuda, balanced()) as u64
+    );
+    assert_eq!(
+        list[6].vram_budget_bytes,
+        budget(&hw, BackendChoice::CpuRef, balanced()) as u64
+    );
+}
+
+/// A candidate is asked whether it fits against the memory of the device it
+/// would run on, not against the memory of another device.
+#[test]
+fn the_fit_of_a_candidate_is_the_answer_for_its_own_backend() {
+    let list = candidates(&machine(), balanced(), &|backend, _| {
+        if backend == BackendChoice::Cuda {
+            fitting_plan()
+        } else {
+            None
+        }
+    });
+    assert!(
+        list.iter()
+            .filter(|candidate| candidate.backend == BackendChoice::Cuda)
+            .all(|candidate| candidate.fits),
+        "the card candidates were asked about the card"
+    );
+    assert!(
+        list.iter()
+            .filter(|candidate| candidate.backend == BackendChoice::CpuRef)
+            .all(|candidate| !candidate.fits),
+        "the host candidates were asked about the host"
+    );
 }
 
 #[test]
 fn the_fit_of_a_candidate_is_the_answer_of_the_planner() {
-    let list = candidates(&machine(), &|_| None);
+    let list = candidates(&machine(), balanced(), &|_, _| None);
     assert!(
         list.iter().all(|candidate| !candidate.fits),
         "a context the planner cannot plan does not fit"

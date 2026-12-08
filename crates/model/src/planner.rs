@@ -80,6 +80,75 @@ fn reserve_bytes(total: Option<u64>, share: u64, floor: u64) -> usize {
     from_share.max(floor) as usize
 }
 
+/// What the operating system keeps, as the user and the mode between them
+/// decide it.
+///
+/// A mode is a policy: a share of what the machine has, never below the floor
+/// of the mode. What the user asks for is a decision, and it replaces the
+/// policy for the kind of memory it names — including nothing at all, because
+/// the machine belongs to the user. A number the user asked for is kept
+/// whatever the probe could read: it is a decision, not a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OsReserve {
+    mode: RunMode,
+    vram_bytes: Option<u64>,
+    ram_bytes: Option<u64>,
+}
+
+impl OsReserve {
+    /// The reserve of a mode, with nothing asked for on top of it.
+    pub const fn for_mode(mode: RunMode) -> OsReserve {
+        OsReserve {
+            mode,
+            vram_bytes: None,
+            ram_bytes: None,
+        }
+    }
+
+    /// The mode this reserve is the policy of.
+    pub fn mode(self) -> RunMode {
+        self.mode
+    }
+
+    /// Whether the user asked for the card reserve.
+    pub fn vram_chosen_by_user(self) -> bool {
+        self.vram_bytes.is_some()
+    }
+
+    /// Whether the user asked for the system memory reserve.
+    pub fn ram_chosen_by_user(self) -> bool {
+        self.ram_bytes.is_some()
+    }
+
+    /// Asks for the card reserve, in bytes.
+    pub fn with_vram_bytes(mut self, bytes: u64) -> OsReserve {
+        self.vram_bytes = Some(bytes);
+        self
+    }
+
+    /// Asks for the system memory reserve, in bytes.
+    pub fn with_ram_bytes(mut self, bytes: u64) -> OsReserve {
+        self.ram_bytes = Some(bytes);
+        self
+    }
+
+    /// The card memory the system keeps, in bytes.
+    pub fn vram_bytes(self, vram_total_bytes: Option<u64>) -> u64 {
+        match self.vram_bytes {
+            Some(bytes) => bytes,
+            None => self.mode.reserve(vram_total_bytes, None).vram_bytes as u64,
+        }
+    }
+
+    /// The system memory the system keeps, in bytes.
+    pub fn ram_bytes(self, ram_total_bytes: Option<u64>) -> u64 {
+        match self.ram_bytes {
+            Some(bytes) => bytes,
+            None => self.mode.reserve(None, ram_total_bytes).ram_bytes as u64,
+        }
+    }
+}
+
 /// What the operating system keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reserve {
@@ -110,20 +179,44 @@ fn gibibytes(bytes: Option<u64>) -> String {
     }
 }
 
+/// A byte count in mebibytes.
+///
+/// A reserve is a policy and not a measurement, so it always has a number; it
+/// is printed in mebibytes because a reserve is often smaller than a gibibyte
+/// and a gibibyte would round it away.
+fn mebibytes(bytes: u64) -> String {
+    format!("{} MiB", bytes / MIB)
+}
+
+/// What the system keeps, in words.
+///
+/// Every session says this, whether or not the model fits, so a run can be
+/// explained afterwards. A reserve is a policy and not a measurement, so it
+/// always has a number.
+pub fn reserve_note(reserve: OsReserve, machine: &MachineMemory) -> String {
+    format!(
+        "mode {}, and the system keeps {} of the card and {} of system memory",
+        reserve.mode().as_str(),
+        mebibytes(reserve.vram_bytes(machine.vram_total_bytes)),
+        mebibytes(reserve.ram_bytes(machine.ram_total_bytes)),
+    )
+}
+
 /// The warning the product shows when a model needs more than the machine has.
 ///
 /// The user decides whether to run it, so the warning says what is needed, what
 /// the machine has, and that the model may not run properly. A number that was
-/// not measured is printed as `unknown`, never as a number.
-pub fn overage_note(need_bytes: usize, machine: &MachineMemory, mode: RunMode) -> String {
+/// not measured is printed as `unknown`, never as a number. The note also says
+/// what the system was left, so a run can be explained afterwards.
+pub fn overage_note(need_bytes: usize, machine: &MachineMemory, reserve: OsReserve) -> String {
     format!(
         "this model needs {} and the card has {} free, so it may not run properly; \
-         the machine has {} of free system memory and {} of free disk; mode {}",
+         the machine has {} of free system memory and {} of free disk; {}",
         gibibytes(Some(need_bytes as u64)),
         gibibytes(machine.vram_free_bytes),
         gibibytes(machine.ram_free_bytes),
         gibibytes(machine.disk_free_bytes),
-        mode.as_str(),
+        reserve_note(reserve, machine),
     )
 }
 

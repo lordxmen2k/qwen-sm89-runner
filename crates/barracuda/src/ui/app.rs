@@ -20,15 +20,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui;
+use model::OsReserve;
 use trace::{Event, TraceId};
 
 use crate::branding;
 use crate::chat;
 use crate::endpoint_client;
+use crate::hardware::Hardware;
 use crate::persist::{Settings, WindowGeometry};
 use crate::runtime::{CallEvent, CallParams, Runtime, StopReason};
 use crate::server::{self, Server};
 use crate::ui::about;
+use crate::ui::run_tab::{self, RunView};
 use crate::ui::theme::{self, ThemeChoice};
 use crate::ui::trace_tab::{self, Action};
 use crate::ui::view_model::{self, TraceDetail, TraceState, TraceSummary};
@@ -229,6 +232,13 @@ pub struct BarracudaApp {
     client: ClientSession,
     /// The settings of the product.
     settings: Settings,
+    /// What the operating system keeps, as the mode and the sliders say.
+    reserve: OsReserve,
+    /// What the probe measured of the machine, taken when the Run window is
+    /// first opened. Nothing is claimed before a measurement is taken.
+    machine: Option<Hardware>,
+    /// Whether the Run window is open.
+    run_open: bool,
     /// Where the settings are kept.
     settings_path: PathBuf,
     /// Why the settings file could not be read, when it could not be read.
@@ -283,6 +293,11 @@ impl BarracudaApp {
     ) -> BarracudaApp {
         let theme = ThemeChoice::parse(&settings.theme).unwrap_or(ThemeChoice::Dark);
         let model_input = startup_model(&settings);
+        // The runtime runs in what the settings say from the first frame: a
+        // session never reads a reserve that changed under it, and the reserve
+        // of the settings is the one the first load is planned with.
+        let reserve = crate::persist::reserve_of(&settings);
+        runtime.set_reserve(reserve);
         // The window holds no address of its own: it talks to the endpoint of
         // the product, at the address that endpoint really bound. When the
         // endpoint could not start there is no address, and the reason it could
@@ -316,6 +331,9 @@ impl BarracudaApp {
             settings,
             settings_path,
             settings_problem: problem,
+            reserve,
+            machine: None,
+            run_open: false,
             theme,
             selected: 0,
             tabs: Vec::new(),
@@ -559,6 +577,17 @@ impl BarracudaApp {
         }
     }
 
+    /// The reserve of the sessions that start from now on.
+    ///
+    /// The window, the runtime and the settings are told at once, so the three
+    /// can never disagree about what the system keeps. A session that is
+    /// already loading keeps the reserve it started with.
+    fn set_reserve(&mut self, reserve: OsReserve) {
+        self.reserve = reserve;
+        self.runtime.set_reserve(reserve);
+        crate::persist::set_reserve(&mut self.settings, reserve);
+    }
+
     /// The URL of the endpoint of the product, when it is running.
     fn base_url(&self) -> Option<String> {
         self.server.as_ref().map(|server| server.base_url())
@@ -586,6 +615,7 @@ impl BarracudaApp {
         let mut load: Option<String> = None;
         let mut theme = self.theme;
         let mut about_open = self.about_open;
+        let mut run_open = self.run_open;
         let palette = theme::palette(self.theme);
         let (state, state_colour) = self.state_pill();
         let model = self
@@ -628,6 +658,9 @@ impl BarracudaApp {
                     if ui.button("About").clicked() {
                         about_open = true;
                     }
+                    if ui.button("Run").clicked() {
+                        run_open = true;
+                    }
                     egui::ComboBox::from_id_salt("theme")
                         .selected_text(theme.name())
                         .show_ui(ui, |ui| {
@@ -658,6 +691,7 @@ impl BarracudaApp {
 
         self.theme = theme;
         self.about_open = about_open;
+        self.run_open = run_open;
 
         // The load is issued outside the panel, so that the runtime is not
         // touched while the interface is borrowed.
@@ -665,6 +699,55 @@ impl BarracudaApp {
             self.load(&spec);
         }
     }
+
+    /// The Run window: the mode and what the operating system keeps.
+    ///
+    /// The window itself is painted by the run tab, which decides everything
+    /// outside a widget; the application measures the machine, hands the
+    /// window what it measured and applies what the user asked for.
+    fn run_window(&mut self, ctx: &egui::Context) {
+        if !self.run_open {
+            return;
+        }
+        // The machine is measured the first time the window is opened, and
+        // never before: the window shows no number it did not measure.
+        if self.machine.is_none() {
+            self.machine = Some(Hardware::probe());
+        }
+
+        let palette = theme::palette(self.theme);
+        let machine = self.machine.as_ref();
+        let view = RunView {
+            reserve: self.reserve,
+            vram_total_bytes: machine
+                .and_then(|machine| machine.gpus.first())
+                .and_then(|gpu| gpu.total_vram_bytes),
+            ram_total_bytes: machine.and_then(|machine| machine.host.total_ram_bytes),
+        };
+        let mut open = self.run_open;
+        let mut asked: Option<OsReserve> = None;
+
+        egui::Window::new("Run")
+            .open(&mut open)
+            .resizable(true)
+            .show(ctx, |ui| {
+                asked = run_tab::paint(ui, &palette, view);
+            });
+
+        // The reserve is applied outside the window, so the runtime is not
+        // touched while the interface is borrowed.
+        if let Some(reserve) = asked {
+            self.set_reserve(reserve);
+        }
+
+        // The settings are written when the window is closed, so a drag does
+        // not write the file once a frame.
+        if self.run_open && !open {
+            self.save_settings();
+        }
+        self.run_open = open;
+    }
+
 
     /// The side panel: the list of the traces, newest first.
     fn side_panel(&mut self, ctx: &egui::Context) {
@@ -1220,6 +1303,7 @@ impl eframe::App for BarracudaApp {
         self.top_panel(ctx);
         self.side_panel(ctx);
         self.central_panel(ctx);
+        self.run_window(ctx);
         let base_url = self.base_url();
         let mut about_open = self.about_open;
         about::window(ctx, &mut about_open, base_url);
@@ -1264,6 +1348,7 @@ mod tests {
     use crate::persist::Settings;
     use crate::runtime::{CallEvent, Runtime, StopReason};
     use crate::ui::trace_tab;
+    use model::{OsReserve, RunMode};
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
     use std::sync::Arc;
@@ -1550,5 +1635,69 @@ mod tests {
             app.client.chat.conversation.messages().is_empty(),
             "a message that cannot be sent is not added to the conversation"
         );
+    }
+
+    /// A window of its own, with no endpoint and the default settings.
+    fn window() -> (Arc<Runtime>, BarracudaApp) {
+        let runtime = Arc::new(Runtime::new());
+        let app = BarracudaApp::new(
+            Arc::clone(&runtime),
+            None,
+            None,
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        (runtime, app)
+    }
+
+    #[test]
+    fn the_window_takes_the_reserve_of_the_settings() {
+        let settings = Settings {
+            run_mode: "performance".to_string(),
+            os_vram_reserve_bytes: Some(0),
+            ..Settings::default()
+        };
+        let runtime = Arc::new(Runtime::new());
+        let app = BarracudaApp::new(
+            Arc::clone(&runtime),
+            None,
+            None,
+            settings,
+            PathBuf::from("settings.json"),
+            None,
+        );
+
+        let expected = OsReserve::for_mode(RunMode::Performance).with_vram_bytes(0);
+        assert_eq!(app.reserve, expected);
+        assert_eq!(
+            runtime.reserve(),
+            expected,
+            "the runtime runs in what the settings say"
+        );
+    }
+
+    #[test]
+    fn a_reserve_the_window_sets_reaches_the_runtime_and_the_settings() {
+        let (runtime, mut app) = window();
+        let asked = OsReserve::for_mode(RunMode::Normal).with_ram_bytes(6 << 30);
+        app.set_reserve(asked);
+
+        assert_eq!(app.reserve, asked);
+        assert_eq!(runtime.reserve(), asked);
+        assert_eq!(app.settings.run_mode, "normal");
+        assert_eq!(app.settings.os_ram_reserve_bytes, Some(6 << 30));
+        assert_eq!(
+            app.settings.os_vram_reserve_bytes, None,
+            "choosing a mode forgets what was asked for the card"
+        );
+    }
+
+    /// The window holds no measurement of the machine until it takes one, so
+    /// it can never show a number it did not measure.
+    #[test]
+    fn the_window_holds_no_measurement_of_the_machine_until_it_takes_one() {
+        let (_runtime, app) = window();
+        assert!(app.machine.is_none());
     }
 }

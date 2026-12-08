@@ -180,9 +180,34 @@ A model that needs more memory than the machine has is not refused: the trace
 says what the model needs and what the card, the system memory and the disk
 have — `unknown` for anything the probe could not measure — and the load is
 attempted anyway. A load that then fails says that it failed, with the reason
-the device gave. The reserve the operating system keeps comes from the run mode
-(`normal`, `balanced`, `performance`); a machine that only runs AI can take
-more than one that is also doing other work, and no mode takes everything.
+the device gave.
+
+What the operating system keeps is decided in the **Run** window of the
+application. A mode (`normal`, `balanced`, `performance`) is a policy: a share
+of what the machine has, never below the floor of the mode, so a machine that
+only runs AI can take more than one that is also doing other work and no mode
+takes everything. The two sliders are a decision that replaces the policy for
+the kind of memory they name — the card or the system memory — and they may be
+dragged to nothing, because the machine belongs to the user. Choosing a mode
+again forgets what the sliders asked for, and **Use the mode** says the same
+thing in one click.
+
+The reserve is a real budget, not a label: every candidate is planned against
+the memory of the device it would run on, minus what the system keeps, so a
+mode that leaves the system less lets a larger context fit and a reserve that
+leaves nothing makes every candidate fail to fit. Every session records what it
+left the system, and the settings file keeps the mode and the two numbers:
+
+```json
+"run_mode": "performance",
+"os_vram_reserve_bytes": 7864320000,
+"os_ram_reserve_bytes": null
+```
+
+A number is stored only when the user asked for one, so a machine whose totals
+change is never pinned to a value computed for another machine. A session takes
+the reserve that was in force when it started: a model that is already loaded
+keeps what it started with, and the next load uses what the window says.
 
 ---
 
@@ -304,7 +329,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-456 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
+498 passed, 0 failed, 30 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, or the real 35B model. One of them can be run on
 purpose:
 

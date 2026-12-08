@@ -5,7 +5,10 @@
 //! writes, read back into events.
 
 use barracuda::persist::*;
+use model::{OsReserve, RunMode};
 use trace::{Event, EventKind, Level, SourceKind, StopReason, TuneCandidate};
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 #[test]
 fn the_settings_round_trip() {
@@ -132,7 +135,16 @@ fn the_settings_file_holds_one_key_per_line_and_no_secret() {
     let text = std::fs::read_to_string(&path).unwrap();
 
     // One top-level key per line.
-    for key in ["theme", "last_models", "models_dir", "window", "calibration"] {
+    for key in [
+        "theme",
+        "last_models",
+        "models_dir",
+        "window",
+        "calibration",
+        "run_mode",
+        "os_vram_reserve_bytes",
+        "os_ram_reserve_bytes",
+    ] {
         assert!(
             text.lines().any(|line| line.starts_with(&format!("  \"{key}\":"))),
             "{key} is not on a line of its own:\n{text}"
@@ -198,4 +210,109 @@ fn the_settings_file_is_written_atomically() {
         !names.iter().any(|name| name.ends_with(".tmp")),
         "the temporary file must be gone: {names:?}"
     );
+}
+
+// ---------------------------------------------------------------------
+// The run mode and what the system keeps.
+// ---------------------------------------------------------------------
+
+#[test]
+fn the_defaults_are_the_balanced_mode_and_nothing_asked_for() {
+    let s = Settings::default();
+    assert_eq!(s.run_mode, "balanced");
+    assert_eq!(s.os_vram_reserve_bytes, None);
+    assert_eq!(s.os_ram_reserve_bytes, None);
+    assert_eq!(reserve_of(&s), OsReserve::for_mode(RunMode::Balanced));
+}
+
+#[test]
+fn the_run_mode_and_the_reserves_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let s = Settings {
+        run_mode: "performance".into(),
+        os_vram_reserve_bytes: Some(3 * GIB),
+        // Nothing at all is a reserve the user may ask for.
+        os_ram_reserve_bytes: Some(0),
+        ..Settings::default()
+    };
+    s.save(&path).unwrap();
+
+    let back = Settings::load(&path).unwrap();
+    assert_eq!(back, s);
+    assert_eq!(
+        reserve_of(&back),
+        OsReserve::for_mode(RunMode::Performance)
+            .with_vram_bytes(3 * GIB)
+            .with_ram_bytes(0)
+    );
+}
+
+#[test]
+fn the_settings_and_the_reserve_convert_both_ways() {
+    let reserve = OsReserve::for_mode(RunMode::Normal)
+        .with_vram_bytes(7)
+        .with_ram_bytes(9);
+    let mut s = Settings::default();
+    set_reserve(&mut s, reserve);
+    assert_eq!(s.run_mode, "normal");
+    assert_eq!(s.os_vram_reserve_bytes, Some(7));
+    assert_eq!(s.os_ram_reserve_bytes, Some(9));
+    assert_eq!(reserve_of(&s), reserve);
+
+    // Choosing a mode again forgets what was asked for.
+    set_reserve(&mut s, OsReserve::for_mode(RunMode::Normal));
+    assert_eq!(s.os_vram_reserve_bytes, None);
+    assert_eq!(s.os_ram_reserve_bytes, None);
+    assert_eq!(reserve_of(&s), OsReserve::for_mode(RunMode::Normal));
+}
+
+/// A name that is not a mode is a mistake in the file, and a file that is
+/// silently discarded is a file that is silently overwritten.
+#[test]
+fn a_mode_that_is_not_a_mode_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, "{\n  \"run_mode\": \"turbo\"\n}\n").unwrap();
+
+    let message = Settings::load(&path).unwrap_err().to_string();
+    assert!(message.contains("turbo"), "the message names what was read: {message}");
+    for mode in RunMode::ALL {
+        assert!(
+            message.contains(mode.as_str()),
+            "the message names the mode {mode:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_reserve_that_is_not_a_whole_number_of_bytes_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for text in [
+        "{\n  \"os_vram_reserve_bytes\": -1\n}\n",
+        "{\n  \"os_ram_reserve_bytes\": 1.5\n}\n",
+        "{\n  \"os_vram_reserve_bytes\": \"a lot\"\n}\n",
+    ] {
+        std::fs::write(&path, text).unwrap();
+        assert!(
+            Settings::load(&path).is_err(),
+            "a reserve that is not a whole number of bytes is reported: {text}"
+        );
+    }
+}
+
+/// A file written by an earlier build has none of the new keys, and it still
+/// loads: the product does not ask the user to write a settings file again.
+#[test]
+fn a_settings_file_of_an_earlier_build_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, "{\n  \"theme\": \"Light\"\n}\n").unwrap();
+
+    let s = Settings::load(&path).unwrap();
+    assert_eq!(s.theme, "Light");
+    assert_eq!(s.run_mode, "balanced");
+    assert_eq!(s.os_vram_reserve_bytes, None);
+    assert_eq!(s.os_ram_reserve_bytes, None);
 }

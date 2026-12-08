@@ -177,7 +177,12 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     }
 
     let model = persist::startup_model(&settings);
-    let runtime = Arc::new(runtime::Runtime::new());
+    // The endpoint takes no flag: it runs in the mode the settings name, and
+    // with what the user asked the system to keep.
+    let runtime = Arc::new(runtime::Runtime::with_reserve(
+        runtime::BackendPolicy::Measured,
+        persist::reserve_of(&settings),
+    ));
     runtime.load(&model);
 
     let endpoint = server::Endpoint::from_env()
