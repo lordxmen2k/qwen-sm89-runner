@@ -32,7 +32,8 @@ use crate::hardware::Hardware;
 use crate::persist::{Settings, WindowGeometry};
 use crate::resources::{ResourceSample, ResourceWatcher};
 use crate::runtime::{
-    CallDefaults, CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason,
+    CallDefaults, CallEvent, CallParams, Closed, LoadOptions, Runtime, RuntimeError, SessionReport,
+    StopReason,
 };
 use crate::server::{self, Server};
 use crate::tuning::BackendChoice;
@@ -190,6 +191,12 @@ fn format_number(value: f32) -> String {
 
 /// The width of the sidebar.
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
+
+/// The room the button that deletes a session takes in its row.
+///
+/// The label of a row is given what is left of the row, so a long name wraps
+/// beside the button instead of pushing it out of the panel.
+const DELETE_WIDTH: f32 = 72.0;
 
 /// The width of the field of a value of the section of a load.
 const LOAD_FIELD_WIDTH: f32 = 84.0;
@@ -993,6 +1000,53 @@ impl BarracudaApp {
             .position(|tab| tab.kind == TabKind::Trace(id))
     }
 
+    /// Deletes a session: its worker stops, what it held is released and its
+    /// row and its tab go away.
+    ///
+    /// A session that is answering a call is refused by the runtime, and the
+    /// window says so instead of removing a row the runtime still holds.
+    fn delete_session(&mut self, id: TraceId) {
+        let outcome = self.runtime.close(id);
+        self.after_delete(id, outcome);
+    }
+
+    /// What the window does with what closing a session said.
+    fn after_delete(&mut self, id: TraceId, outcome: Result<Closed, RuntimeError>) {
+        match outcome {
+            Ok(closed) => {
+                self.drop_tab(id);
+                self.notice = Some(match closed {
+                    Closed::Stopped => "the session was deleted".to_string(),
+                    Closed::Detached => "the session was deleted; its load was still running and \
+                                         ends on its own"
+                        .to_string(),
+                });
+            }
+            Err(RuntimeError::Busy) => {
+                self.notice = Some(
+                    "this session is answering a call; it can be deleted when the call ends"
+                        .to_string(),
+                );
+            }
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+    }
+
+    /// Removes the tab of a trace, and keeps the selection on a tab that is
+    /// still there.
+    fn drop_tab(&mut self, id: TraceId) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        self.tabs.remove(index);
+        if self.selected > index {
+            self.selected -= 1;
+        }
+        if self.selected >= self.tabs.len() {
+            self.selected = self.tabs.len().saturating_sub(1);
+        }
+    }
+
     /// Reads the events the traces have and the application has not seen.
     ///
     /// The registry holds the events; the application keeps its own copy of
@@ -1000,8 +1054,29 @@ impl BarracudaApp {
     fn poll(&mut self) -> bool {
         let now = SystemTime::now();
         let mut changed = false;
-        for handle in self.runtime.registry().handles() {
-            self.ensure_tab(handle.id());
+        let live: Vec<TraceId> = self
+            .runtime
+            .registry()
+            .handles()
+            .iter()
+            .map(|handle| handle.id())
+            .collect();
+        for id in &live {
+            self.ensure_tab(*id);
+        }
+        // A tab whose trace is gone is a row the window must not show: the
+        // registry is what the rows are made of.
+        let selected_kind = self.tabs.get(self.selected).map(|tab| tab.kind);
+        let before = self.tabs.len();
+        self.tabs.retain(|tab| match tab.kind {
+            TabKind::Trace(id) => live.contains(&id),
+            _ => true,
+        });
+        if self.tabs.len() != before {
+            changed = true;
+            self.selected = selected_kind
+                .and_then(|kind| self.tabs.iter().position(|tab| tab.kind == kind))
+                .unwrap_or_else(|| self.tabs.len().saturating_sub(1));
         }
 
         for tab in self.tabs.iter_mut() {
@@ -1369,16 +1444,23 @@ impl BarracudaApp {
     /// The side panel: the list of the traces, newest first, and the section
     /// of the values the next load is made with.
     fn side_panel(&mut self, ctx: &egui::Context) {
-        let rows: Vec<(usize, String)> = self
+        let rows: Vec<(usize, String, Option<TraceId>)> = self
             .tabs
             .iter()
             .enumerate()
             .rev()
-            .map(|(index, tab)| (index, side_row(tab)))
+            .map(|(index, tab)| {
+                let id = match tab.kind {
+                    TabKind::Trace(id) => Some(id),
+                    _ => None,
+                };
+                (index, side_row(tab), id)
+            })
             .collect();
         let selected = self.selected;
         let palette = theme::palette(self.theme);
         let mut reload: Option<String> = None;
+        let mut delete: Option<TraceId> = None;
 
         egui::SidePanel::left("side")
             .exact_width(SIDEBAR_WIDTH)
@@ -1388,17 +1470,45 @@ impl BarracudaApp {
                 egui::ScrollArea::vertical()
                     .id_salt("side-traces")
                     .show(ui, |ui| {
-                        for (index, text) in &rows {
-                            if ui
-                                .selectable_label(*index == selected, text.as_str())
-                                .clicked()
-                            {
-                                self.selected = *index;
-                            }
+                        for (index, text, id) in &rows {
+                            ui.horizontal(|ui| {
+                                // The label is given a width of its own, so
+                                // it wraps beside the button instead of
+                                // taking the whole row and pushing the button
+                                // out of the panel.
+                                let reserved = if id.is_some() { DELETE_WIDTH } else { 0.0 };
+                                let width = (ui.available_width() - reserved).max(60.0);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(width);
+                                    if ui
+                                        .selectable_label(*index == selected, text.as_str())
+                                        .clicked()
+                                    {
+                                        self.selected = *index;
+                                    }
+                                });
+                                // Only a session can be deleted: the two
+                                // rows that are not traces belong to the
+                                // window itself.
+                                if let Some(id) = id {
+                                    if ui
+                                        .small_button("Delete")
+                                        .on_hover_text(
+                                            "Stop this session and remove it from the list",
+                                        )
+                                        .clicked()
+                                    {
+                                        delete = Some(*id);
+                                    }
+                                }
+                            });
                         }
                     });
                 reload = self.load_settings_section(ui, palette);
             });
+        if let Some(id) = delete {
+            self.delete_session(id);
+        }
         if let Some(spec) = reload {
             self.load(&spec);
         }
@@ -2613,9 +2723,12 @@ mod tests {
     /// the prompt it counted and the tokens it has produced so far.
     #[test]
     fn a_call_of_the_window_counts_the_tokens_it_reports() {
-        let (_runtime, mut app) = window();
-        app.ensure_tab(trace::TraceId(1));
-        let index = app.index_of(trace::TraceId(1)).expect("the tab is there");
+        let (runtime, mut app) = window();
+        // The tab of a session the registry really holds: a tab whose trace
+        // is not in the registry does not survive a frame.
+        let id = runtime.registry().start_trace("a session").id();
+        app.poll();
+        let index = app.index_of(id).expect("the tab is there");
         let (sender, receiver) = channel();
         sender
             .send(CallEvent::Started { prompt_tokens: 7 })
@@ -3210,5 +3323,80 @@ mod tests {
     fn a_call_of_the_window_uses_the_budget_of_its_session() {
         assert_eq!(window_params(Some(3)).max_tokens, Some(3));
         assert_eq!(window_params(None).max_tokens, Some(512));
+    }
+
+    /// Deleting a session takes its row and its tab away, and what the
+    /// window shows is a tab that is still there.
+    #[test]
+    fn deleting_a_session_removes_its_tab() {
+        let (runtime, mut app) = window();
+        let handle = runtime.registry().start_trace("a session");
+        let id = handle.id();
+        app.poll();
+        let index = app.index_of(id).expect("the trace has a tab");
+        app.selected = index;
+        assert!(app.tabs.len() > 2, "the session has a tab of its own");
+
+        app.delete_session(id);
+
+        assert!(app.index_of(id).is_none(), "the tab of the session is gone");
+        assert!(
+            app.selected < app.tabs.len(),
+            "the window shows a tab that is still there"
+        );
+        assert!(
+            runtime.registry().handle(id).is_none(),
+            "the trace is gone, so no row comes back"
+        );
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("the session was deleted"),
+            "the window says what it did"
+        );
+    }
+
+    /// A session that is answering is never deleted under the call: the row
+    /// stays and the window says why.
+    #[test]
+    fn a_session_that_is_answering_is_not_deleted() {
+        let (runtime, mut app) = window();
+        let handle = runtime.registry().start_trace("a session");
+        let id = handle.id();
+        app.poll();
+
+        // The runtime refuses a session that is running a call; the window
+        // must then keep the tab and say why, never remove a row the runtime
+        // still holds.
+        let before = app.tabs.len();
+        app.notice = None;
+        app.after_delete(id, Err(crate::runtime::RuntimeError::Busy));
+
+        assert_eq!(app.tabs.len(), before, "the tab stays");
+        assert!(app.index_of(id).is_some());
+        assert!(runtime.registry().handle(id).is_some());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("this session is answering a call; it can be deleted when the call ends")
+        );
+    }
+
+    /// A tab whose trace is gone is not kept: a row that the registry no
+    /// longer holds is a row the window must not show.
+    #[test]
+    fn a_tab_whose_trace_is_gone_does_not_stay() {
+        let (runtime, mut app) = window();
+        let handle = runtime.registry().start_trace("a session");
+        let id = handle.id();
+        app.poll();
+        assert!(app.index_of(id).is_some());
+        assert!(runtime.registry().remove(id), "the trace goes away");
+
+        app.poll();
+
+        assert!(
+            app.index_of(id).is_none(),
+            "the window dropped the tab of a trace that is gone"
+        );
+        assert!(app.selected < app.tabs.len());
     }
 }

@@ -239,6 +239,28 @@ pub enum RuntimeError {
     Invalid(String),
 }
 
+/// What closing a session did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// The worker was at rest and was stopped: what the session held is
+    /// released now.
+    Stopped,
+    /// The session was still loading. Its trace is gone and the load ends on
+    /// its own, because a load cannot be interrupted; nothing waited for it.
+    Detached,
+}
+
+/// Whether closing a session may wait for its worker to end.
+///
+/// A worker that is inside its load is never waited for: the load has no way
+/// to be interrupted, and a window that waited for one would freeze for as
+/// long as the load takes. A worker that reached the end of its load — ready
+/// or refused — is at rest in its command loop, or has already ended, so
+/// stopping it takes no time at all.
+fn waits_for_the_worker(report: &SessionReport) -> bool {
+    report.ready || report.failure.is_some()
+}
+
 /// Which backend the runtime may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendPolicy {
@@ -617,6 +639,54 @@ impl Runtime {
             ));
         }
         Ok(())
+    }
+
+    /// Ends a session: its worker stops, what the session held is released
+    /// and its trace leaves the registry, so nothing adds its row back.
+    ///
+    /// A session that is running a call is refused, and nothing about it
+    /// changes: a call is never stopped under the user. A session that is
+    /// still loading is removed at once and its load is left to end on its
+    /// own, because a load cannot be interrupted and a caller must never wait
+    /// for one.
+    ///
+    /// A trace that has no session — the worker of which could not be started
+    /// — is removed all the same: it is a row in the window like any other.
+    pub fn close(&self, id: TraceId) -> Result<Closed, RuntimeError> {
+        let mut sessions = self.lock();
+        let Some(session) = sessions.get(&id) else {
+            // Nothing to stop. The trace may still be there, and a trace with
+            // no session is a row that can be deleted.
+            drop(sessions);
+            return if self.registry.remove(id) {
+                Ok(Closed::Stopped)
+            } else {
+                Err(RuntimeError::NoSuchTrace)
+            };
+        };
+        if session.state.load(Ordering::SeqCst) == BUSY {
+            return Err(RuntimeError::Busy);
+        }
+        let waits = waits_for_the_worker(&self.report_of(session));
+        let Some(session) = sessions.remove(&id) else {
+            return Err(RuntimeError::NoSuchTrace);
+        };
+        drop(sessions);
+
+        session.state.store(IDLE, Ordering::SeqCst);
+        // The command is queued behind whatever the worker still does, so a
+        // worker that is inside its load takes it when the load is over.
+        let _ = session.sender.send(Command::Shutdown);
+        // The trace goes before the worker is waited for: nothing may read a
+        // session that is being closed.
+        self.registry.remove(id);
+        if !waits {
+            return Ok(Closed::Detached);
+        }
+        if let Some(thread) = session.thread {
+            let _ = thread.join();
+        }
+        Ok(Closed::Stopped)
     }
 
     /// The report of one session, when the session is known.
@@ -1718,11 +1788,12 @@ fn draw_seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        budget_from_number, budget_to_number, describe, CallDefaults, CallParams, LoadOptions,
-        ResolvedParams, StopReason, DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_K,
-        DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
+        budget_from_number, budget_to_number, describe, waits_for_the_worker, CallDefaults,
+        CallParams, LoadOptions, ResolvedParams, SessionReport, StopReason, DEFAULT_MAX_TOKENS,
+        DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
     };
     use crate::tuning::ATTENTION_POSITION_CAP;
+    use trace::TraceId;
 
     #[test]
     fn the_number_of_a_budget_is_the_one_llama_cpp_writes() {
@@ -1944,5 +2015,26 @@ mod tests {
         }
         .refusal()
         .expect("the values at the edges of what is allowed are allowed");
+    }
+
+    #[test]
+    fn only_a_worker_that_is_inside_its_load_is_left_to_end_on_its_own() {
+        let mut report = SessionReport::new(TraceId(1), "a-model");
+        // A session that was never loaded: the worker is still inside a load
+        // that cannot be interrupted, so closing it must not wait for it.
+        assert!(!waits_for_the_worker(&report));
+
+        report.ready = true;
+        assert!(
+            waits_for_the_worker(&report),
+            "a worker that is ready is at rest and can be stopped at once"
+        );
+
+        let mut failed = SessionReport::new(TraceId(2), "another-model");
+        failed.failure = Some("the load was refused".to_string());
+        assert!(
+            waits_for_the_worker(&failed),
+            "a worker whose load was refused has already ended"
+        );
     }
 }
