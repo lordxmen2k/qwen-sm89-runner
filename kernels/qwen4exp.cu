@@ -1,0 +1,417 @@
+// The operations a qwen4exp block needs and no other architecture asked for:
+// the hyper-connection mixer, the gated delta net and the lightning indexer
+// of a sparse attention.
+//
+// Every kernel here has a CPU twin in crates/kernels/src/cpu_ref.rs, and that
+// twin is the oracle. Where the two could disagree on rounding, the device
+// side follows the host: the CPU reference computes `1.0 / sqrt(x)` with a
+// correctly rounded sqrt and a correctly rounded division, so the kernels use
+// `1.0f / sqrtf(x)` rather than `rsqrtf(x)`, which is only accurate to about
+// two ulp. The remaining differences are the order of the reductions, which
+// move a result by a few ulp at most.
+//
+// A buffer that one launch reads and writes is taken as a plain `float*` and
+// not as a `const float* __restrict__`: the read-only data cache that the
+// `const` form enables is not coherent with the writes of the same launch.
+//
+// A buffer that two threads of one launch both touch is owned by one of them:
+// the depthwise convolution gives a channel to a thread and the delta rule
+// gives a row of a head to a thread, so no two threads write the same element
+// and no barrier is needed.
+
+#include <math_constants.h>
+
+// ------------------------------------------------------------ rmsnorm_grouped
+
+// One block per group, the same tree reduction over shared memory that the
+// plain rmsnorm kernel does, but over the elements of one group instead of
+// over the whole buffer. blockDim must be a power of two; the launcher fixes
+// it at 256.
+extern "C" __global__ void rmsnorm_grouped(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    unsigned int groups,
+    unsigned int group_len,
+    float eps)
+{
+    extern __shared__ float sdata[];
+    const unsigned int g = blockIdx.x;
+    if (g >= groups) {
+        return;
+    }
+    const size_t off = (size_t)g * group_len;
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < group_len; i += blockDim.x) {
+        const float v = x[off + i];
+        ss += v * v;
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)group_len + eps);
+    for (unsigned int i = tid; i < group_len; i += blockDim.x) {
+        out[off + i] = x[off + i] * inv * w[off + i];
+    }
+}
+
+// -------------------------------------------------------------- elementwise
+
+// The gate of a hyper-connection mixer and of a gated delta net is a sigmoid
+// and not a silu: this is the one numerical difference between this gated
+// delta net and the one before it.
+extern "C" __global__ void sigmoid_mul(
+    const float* __restrict__ x,
+    const float* __restrict__ y,
+    float* __restrict__ out,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    out[i] = x[i] / (1.0f + expf(-y[i]));
+}
+
+extern "C" __global__ void silu(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    const float v = x[i];
+    out[i] = v / (1.0f + expf(-v));
+}
+
+extern "C" __global__ void sigmoid(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    out[i] = 1.0f / (1.0f + expf(-x[i]));
+}
+
+// ------------------------------------------------------------- hyper-connection
+
+// The collapse of the parallel residual streams of a hyper-connection: the
+// mean of the streams, element by element. The scale is a multiplication by
+// the reciprocal of the stream count, as the host does it, so the two agree
+// on the rounding of the division.
+extern "C" __global__ void stream_mean(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int streams,
+    unsigned int stream_len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= stream_len) {
+        return;
+    }
+    float acc = 0.0f;
+    for (unsigned int s = 0; s < streams; ++s) {
+        acc += x[(size_t)s * stream_len + i];
+    }
+    out[i] = acc * (1.0f / (float)streams);
+}
+
+// The scatter of a block output back into the parallel residual streams, each
+// stream scaled by its own weight. `residual` is read and written by the same
+// thread, so it is a plain pointer and not a read-only one.
+extern "C" __global__ void stream_axpy(
+    float* __restrict__ residual,
+    const float* __restrict__ block,
+    const float* __restrict__ w,
+    unsigned int streams,
+    unsigned int stream_len)
+{
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= streams * stream_len) {
+        return;
+    }
+    const unsigned int s = idx / stream_len;
+    const unsigned int i = idx % stream_len;
+    residual[(size_t)s * stream_len + i] += block[i] * w[s];
+}
+
+// ------------------------------------------------------------------ copy_range
+
+// A copy of a range of one buffer into a range of another. The two buffers
+// are never the same one: the caller copies the source range into a scratch
+// buffer first and the scratch into the destination afterwards, which is how
+// the host reference keeps the semantics of a range that overlaps itself.
+// A copy that read and wrote one buffer at once would race with itself, so
+// the kernel below always copies between two different buffers.
+extern "C" __global__ void copy_range(
+    const float* __restrict__ src,
+    unsigned int src_start,
+    float* __restrict__ dst,
+    unsigned int dst_start,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    dst[dst_start + i] = src[src_start + i];
+}
+
+// ------------------------------------------------------------------- conv1d
+
+// The depthwise causal convolution of a gated delta net. One thread per
+// channel: a thread reads the taps of its own channel, writes its own
+// output and advances its own part of the rolling state, so no two threads
+// touch the same element. Tap 0 belongs to the oldest sample of the window
+// and tap `taps - 1` to the current one.
+extern "C" __global__ void conv1d_depthwise(
+    float* __restrict__ state,
+    const float* __restrict__ x,
+    const float* __restrict__ kernel,
+    unsigned int channels,
+    unsigned int taps,
+    float* __restrict__ out)
+{
+    const unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    const unsigned int history = taps - 1;
+
+    float acc = 0.0f;
+    for (unsigned int t = 0; t < history; ++t) {
+        acc += state[(size_t)t * channels + c] * kernel[(size_t)t * channels + c];
+    }
+    acc += x[c] * kernel[(size_t)history * channels + c];
+    out[c] = acc;
+
+    // The window advances: the oldest sample leaves and the current one
+    // becomes the newest of the history.
+    for (unsigned int t = 0; t + 1 < history; ++t) {
+        state[(size_t)t * channels + c] = state[(size_t)(t + 1) * channels + c];
+    }
+    if (history > 0) {
+        state[(size_t)(history - 1) * channels + c] = x[c];
+    }
+}
+
+// ------------------------------------------------------------- gated delta net
+
+// One step of the gated delta rule, one block per value head.
+//
+// The state of a head is a head_dim x head_dim matrix held transposed: the
+// element `e` of the row for output `d` sits at
+// h * head_dim * head_dim + d * head_dim + e. The rows of a head are
+// independent of each other -- the prediction of a row reads that row and
+// the correction writes that row -- so a thread may own a whole row and no
+// barrier is needed.
+//
+// The key head of a value head is its own index modulo the key heads, so
+// with 16 key heads and 32 value heads the heads 0 and 16 share key head 0.
+// The output carries the scale of the reference op; the state does not.
+extern "C" __global__ void gdn_delta_rule(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    unsigned int k_heads,
+    unsigned int v_heads,
+    unsigned int head_dim,
+    float* __restrict__ out)
+{
+    const unsigned int h = blockIdx.x;
+    if (h >= v_heads) {
+        return;
+    }
+    const unsigned int kh = h % k_heads;
+    const size_t base = (size_t)h * head_dim * head_dim;
+    const float g = gate[h];
+    const float b = beta[h];
+    const float* krow = k + (size_t)kh * head_dim;
+    const float* qrow = q + (size_t)kh * head_dim;
+    const float scale = 1.0f / sqrtf((float)head_dim);
+
+    for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float* row = state + base + (size_t)d * head_dim;
+
+        // 1. the decay of the whole row.
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            row[e] *= g;
+        }
+        // 2. the prediction the state makes.
+        float prediction = 0.0f;
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            prediction += row[e] * krow[e];
+        }
+        // 3. and 4. the error, scaled by beta, and the correction along the key.
+        const float delta = b * (v[(size_t)h * head_dim + d] - prediction);
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            row[e] += delta * krow[e];
+        }
+        // 5. the output, read with the query.
+        float acc = 0.0f;
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            acc += row[e] * qrow[e];
+        }
+        out[(size_t)h * head_dim + d] = acc * scale;
+    }
+}
+
+// ----------------------------------------------------------------- rope_imrope
+
+// The rotary embedding of a head with interleaved multi-modal positions, for
+// a text token: the position of the sequence on the first three axes and zero
+// on the fourth, so the pairs of the fourth axis are left alone. The pair of
+// a rotated element is the one half the rotary width away, as in the NeoX
+// convention.
+//
+// The four section widths are unsigned here. The host refuses a negative
+// section and a section that does not fit in an unsigned int before it
+// launches, so the kernel never sees one.
+extern "C" __global__ void rope_imrope(
+    float* __restrict__ x,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rope_dim,
+    unsigned int pos,
+    float base,
+    float freq_scale,
+    float mscale,
+    unsigned int sect0,
+    unsigned int sect1,
+    unsigned int sect2,
+    unsigned int sect3,
+    unsigned int sect_dims)
+{
+    const unsigned int half = rope_dim / 2;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) {
+        return;
+    }
+    const unsigned int h = idx / half;
+    const unsigned int i = idx % half;
+
+    // The sector of the pair and the axis the reference picks for it.
+    const unsigned int sector = i % sect_dims;
+    unsigned int axis;
+    if (sector % 3u == 1u && (unsigned long long)sector < 3ULL * (unsigned long long)sect1) {
+        axis = 1u;
+    } else if (sector % 3u == 2u && (unsigned long long)sector < 3ULL * (unsigned long long)sect2) {
+        axis = 2u;
+    } else if (sector % 3u == 0u && (unsigned long long)sector < 3ULL * (unsigned long long)sect0) {
+        axis = 0u;
+    } else {
+        axis = 3u;
+    }
+
+    // A text token carries the position of the sequence on the first three
+    // axes and zero on the fourth.
+    const float position = (axis == 3u) ? 0.0f : (float)pos;
+    const float theta_scale = powf(base, -2.0f / (float)rope_dim);
+    const float angle = position * powf(theta_scale, (float)i) * freq_scale;
+    const float s = sinf(angle) * mscale;
+    const float c = cosf(angle) * mscale;
+
+    float* xh = x + (size_t)h * head_dim;
+    const float a = xh[i];
+    const float b = xh[i + half];
+    xh[i] = a * c - b * s;
+    xh[i + half] = a * s + b * c;
+}
+
+// ------------------------------------------------------------ lightning indexer
+
+// The score the lightning indexer of a sparse attention gives a pool: the sum
+// of the rectified dot product of every head, unweighted, scaled by the
+// reciprocal of the square root of the head width.
+//
+// One block per pool. A thread owns a head and reduces the dot product of
+// that head over the head width in order, as the host does; the heads are
+// then summed in shared memory. The mask is one byte per pool: a pool that
+// is not visible scores minus infinity, so no selection can pick it. The
+// unmasked kernel passes a null mask and never reads it.
+__device__ __forceinline__ void indexer_pool(
+    const float* __restrict__ q,
+    const float* __restrict__ pooled,
+    const unsigned char* visible,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int pools,
+    float* sdata,
+    float* __restrict__ out)
+{
+    const unsigned int p = blockIdx.x;
+    if (p >= pools) {
+        return;
+    }
+    if (visible != (const unsigned char*)0 && visible[p] == 0u) {
+        // Every thread of the block takes this branch, so no thread waits at a
+        // barrier the others do not reach.
+        if (threadIdx.x == 0u) {
+            out[p] = -CUDART_INF_F;
+        }
+        return;
+    }
+
+    const float* pool = pooled + (size_t)p * head_dim;
+    float acc = 0.0f;
+    for (unsigned int h = threadIdx.x; h < heads; h += blockDim.x) {
+        const float* qh = q + (size_t)h * head_dim;
+        float dot = 0.0f;
+        for (unsigned int d = 0; d < head_dim; ++d) {
+            dot += qh[d] * pool[d];
+        }
+        acc += fmaxf(dot, 0.0f);
+    }
+    sdata[threadIdx.x] = acc;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        out[p] = sdata[0] * (1.0f / sqrtf((float)head_dim));
+    }
+}
+
+extern "C" __global__ void indexer_score(
+    const float* __restrict__ q,
+    const float* __restrict__ pooled,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int pools,
+    float* __restrict__ out)
+{
+    extern __shared__ float sdata[];
+    indexer_pool(q, pooled, (const unsigned char*)0, heads, head_dim, pools, sdata, out);
+}
+
+extern "C" __global__ void indexer_score_masked(
+    const float* __restrict__ q,
+    const float* __restrict__ pooled,
+    const unsigned char* __restrict__ visible,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int pools,
+    float* __restrict__ out)
+{
+    extern __shared__ float sdata[];
+    indexer_pool(q, pooled, visible, heads, head_dim, pools, sdata, out);
+}

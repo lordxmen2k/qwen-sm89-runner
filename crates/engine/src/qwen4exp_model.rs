@@ -1,0 +1,1769 @@
+//! The forward pass of a qwen4exp model.
+//!
+//! A qwen4exp block is not the block of a classic transformer. Its residual is
+//! `hc` parallel streams that a hyper-connection mixer collapses before each
+//! block and scatters back after it, in place of the layer norms a classic block
+//! carries. Its token mixer is a gated delta net on most layers and a sparse
+//! attention on the rest, whose cells an indexer picks from pooled keys, and one
+//! layer may carry an n-gram embedding read out of a table of its own.
+//!
+//! What runs where is decided by what the operations are. Every projection, the
+//! mixture of experts, the hyper-connection mixer, the delta net and the
+//! convolution run on the device through [`kernels::Backend`], so the same code
+//! runs on the CPU reference and on the card. The sparse attention reads only
+//! the cells the indexer kept, so its keys and its values stay on the host and
+//! the attention itself is a loop over those cells; the n-gram embedding hashes
+//! its rows on the host, because a hash of 64-bit integers is not a kernel, and
+//! its table is never moved onto the device at all -- it is larger than the
+//! memory of the machine.
+//!
+//! Every tensor is read by the name the file gives it, through the map the
+//! model crate validated, so a name that is wrong is a refusal at load rather
+//! than a silent read of something else.
+
+use gguf::GgufModel;
+use kernels::{Backend, RopeParams};
+use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4ExpMap, Qwen4ExpPle};
+
+use crate::error::EngineError;
+use crate::expert_cache::ExpertCache;
+use crate::moe_forward::{moe_forward, MoeScratch, MoeShape};
+use crate::qwen4exp::{hc_combine, HcMixScratch};
+use crate::residency::Residency;
+use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
+
+/// The buffers one forward pass reads and writes, allocated once for a model.
+struct Scratch<B: Backend> {
+    /// The wide residual: every parallel stream, one after the other.
+    residual: B::Buf,
+    /// The collapsed stream a block reads.
+    mixed: B::Buf,
+    /// The output of the block that ran.
+    block: B::Buf,
+    /// The scatter weights of the hyper-connection combine.
+    inject: B::Buf,
+
+    /// The query, the key, the value and the gate of a linear layer, as one
+    /// projection leaves them.
+    qkvz: B::Buf,
+    /// The beta and the alpha of a linear layer.
+    ba: B::Buf,
+    /// What the convolution of a linear layer reads.
+    conv_in: B::Buf,
+    /// What the convolution of a linear layer writes, before the silu.
+    conv_out: B::Buf,
+    /// The same, after the silu.
+    conv_silu: B::Buf,
+    /// The convolved query of a linear layer, before and after its norm.
+    q_lin: B::Buf,
+    q_scaled: B::Buf,
+    /// The convolved key, before and after its norm.
+    k_lin: B::Buf,
+    k_scaled: B::Buf,
+    /// The convolved value.
+    v_lin: B::Buf,
+    /// The gate of the gated norm of a linear layer.
+    z: B::Buf,
+    /// The output of the delta rule.
+    gdn_out: B::Buf,
+    /// The same, after the gated norm.
+    normed: B::Buf,
+    /// The gate and the beta of the delta rule, one value per value head.
+    gate_lin: B::Buf,
+    beta: B::Buf,
+
+    /// The query and the gate of every head of an attention layer, as one
+    /// projection leaves them.
+    q_full: B::Buf,
+    /// The query of every head.
+    q: B::Buf,
+    /// The gate of every head.
+    gate: B::Buf,
+    /// The key and the value of every head that shares one.
+    k: B::Buf,
+    v: B::Buf,
+    /// The output of the attention, before its gate.
+    attn_out: B::Buf,
+
+    /// The raw indexer key of a token, and the pooled key of a block of cells.
+    idx_k: B::Buf,
+    idx_normed: B::Buf,
+    /// The indexer query of every indexer head.
+    idx_q: B::Buf,
+    /// One score per pool of the indexer.
+    idx_score: B::Buf,
+
+    /// The rows the n-gram embedding gathers, one after the other.
+    ple_emb: B::Buf,
+    /// The key of the n-gram embedding, before and after its norm.
+    ple_key: B::Buf,
+    ple_key_normed: B::Buf,
+    /// The value of the n-gram embedding.
+    ple_value: B::Buf,
+    /// The normed hidden state the n-gram embedding reads.
+    ple_query: B::Buf,
+    /// The gate of the n-gram embedding, one value per stream.
+    ple_gate: B::Buf,
+    /// The gated value of the n-gram embedding, and its norm.
+    ple_gated: B::Buf,
+    ple_normed: B::Buf,
+    /// The output of the convolution of the n-gram embedding.
+    ple_conv: B::Buf,
+
+    /// One logit per token of the vocabulary.
+    logits: B::Buf,
+}
+
+/// The engine of a qwen4exp model.
+pub struct Qwen4ExpEngine<B: Backend> {
+    backend: B,
+    model: GgufModel,
+    index: WeightIndex,
+    cfg: Qwen4ExpConfig,
+    map: Qwen4ExpMap,
+    residency: Residency<B>,
+    experts: ExpertCache<B>,
+    ctx: usize,
+
+    /// The convolution history of every linear layer.
+    conv_state: Vec<Option<B::Buf>>,
+    /// The convolution kernel of every linear layer, decoded once.
+    conv_kernel: Vec<Option<B::Buf>>,
+    /// The state of every linear layer, one matrix per value head.
+    ssm_state: Vec<Option<B::Buf>>,
+    /// The keys and the values of every attention layer, one row per cell.
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+    /// The raw indexer key of every attention layer, one row per cell.
+    raw_keys: Vec<Vec<f32>>,
+    /// The pooled indexer keys of every attention layer.
+    pooled: Vec<Option<B::Buf>>,
+    /// How many pools every attention layer holds.
+    pools: Vec<usize>,
+    /// The convolution history of the n-gram embedding, oldest sample first.
+    ple_history: Vec<f32>,
+    /// The tokens of the sequence, which the n-gram window reads.
+    tokens: Vec<u32>,
+
+    scratch: Scratch<B>,
+    /// A buffer of ones, the weight of the norm that turns a vector into a
+    /// unit one.
+    ones: B::Buf,
+    hc: HcMixScratch<B>,
+    moe: MoeScratch<B>,
+}
+
+/// The tensors of one layer that a forward pass moves onto the device one at a
+/// time.
+///
+/// The expert tensors are not here: a layer moves only the experts a token
+/// routes to, so the whole tensor never has to fit.
+fn layer_streamed_tensors(layer: &Qwen4ExpLayer) -> Vec<String> {
+    let mut names = vec![
+        layer.hc_attn_norm.clone(),
+        layer.hc_attn_up.clone(),
+        layer.hc_attn_down_inject.clone(),
+        layer.hc_ffn_norm.clone(),
+        layer.hc_ffn_up.clone(),
+        layer.hc_ffn_down_inject.clone(),
+    ];
+    match &layer.attention {
+        Qwen4ExpAttention::Linear {
+            qkv_gate,
+            beta_alpha,
+            out,
+            norm,
+            a,
+            dt,
+            ..
+        } => {
+            // The convolution kernel is decoded once into a buffer of its own,
+            // so it is not streamed with the rest.
+            for name in [qkv_gate, beta_alpha, out, norm, a, dt] {
+                names.push(name.clone());
+            }
+        }
+        Qwen4ExpAttention::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            output,
+            index_q,
+            index_k,
+            index_q_norm,
+            index_k_norm,
+        } => {
+            for name in [
+                q,
+                k,
+                v,
+                q_norm,
+                k_norm,
+                output,
+                index_q,
+                index_k,
+                index_q_norm,
+                index_k_norm,
+            ] {
+                names.push(name.clone());
+            }
+        }
+    }
+    names.push(layer.moe.router.clone());
+    for name in [
+        &layer.moe.shared_gate_input,
+        &layer.moe.shared_gate,
+        &layer.moe.shared_up,
+        &layer.moe.shared_down,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        names.push(name.clone());
+    }
+    if let Some(ple) = &layer.ple {
+        for name in [
+            &ple.key,
+            &ple.value,
+            &ple.norm_key,
+            &ple.norm_query,
+            &ple.norm_conv,
+        ] {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// The tensors a forward pass moves onto the device one at a time.
+///
+/// The table of the n-gram embedding is not here: it is read row by row out of
+/// the file and never reaches the device. The expert tensors are not here
+/// either: only the experts a token routes to are moved.
+fn streamed_tensors(map: &Qwen4ExpMap) -> Vec<String> {
+    let mut names = vec![
+        map.token_embd.clone(),
+        map.output.clone(),
+        map.head_norm.clone(),
+        map.head_down.clone(),
+        map.head_up.clone(),
+    ];
+    for layer in &map.layers {
+        names.extend(layer_streamed_tensors(layer));
+    }
+    names
+}
+
+/// What a device may hold of a model.
+enum Budget {
+    /// Everything the model needs.
+    Unbounded,
+    /// This many bytes of weights and experts together, split by the engine.
+    Total(usize),
+    /// What the weights that stream may take, and what the experts may take.
+    Split {
+        weights: Option<usize>,
+        experts: Option<usize>,
+    },
+}
+
+/// Splits the budget of a device between the weights that stream and the
+/// experts that stay.
+///
+/// The weights that are not experts are used by every token, so a device that
+/// can hold all of them holds them: they are uploaded once and never again. A
+/// device that cannot holds what one token needs at a time -- the embedding, the
+/// output head and the layer being computed -- and the rest of the budget is
+/// left to the experts.
+///
+/// The experts are never left less than the experts one token routes to: a
+/// forward pass takes a slot for every routed expert before it computes any of
+/// them, so a slab that holds fewer would have one expert's weights overwritten
+/// by the next and answer with the wrong numbers. A budget too small for that
+/// is refused at load.
+fn split_budget(
+    total: usize,
+    map: &Qwen4ExpMap,
+    index: &WeightIndex,
+    slot_bytes: usize,
+    used: usize,
+) -> Result<(usize, Option<usize>), EngineError> {
+    let mut fixed = 0usize;
+    for name in [
+        &map.token_embd,
+        &map.output,
+        &map.head_norm,
+        &map.head_down,
+        &map.head_up,
+    ] {
+        // A model that ties its output to its embedding holds one tensor, not
+        // two.
+        if name == &map.output && name == &map.token_embd {
+            continue;
+        }
+        fixed = fixed.saturating_add(index.get(name)?.bytes);
+    }
+
+    let mut heaviest = 0usize;
+    let mut all = fixed;
+    for layer in &map.layers {
+        let mut bytes = 0usize;
+        for name in layer_streamed_tensors(layer) {
+            bytes = bytes.saturating_add(index.get(&name)?.bytes);
+        }
+        heaviest = heaviest.max(bytes);
+        all = all.saturating_add(bytes);
+    }
+
+    let working = if all <= total {
+        all
+    } else {
+        fixed.saturating_add(heaviest.saturating_mul(2))
+    };
+    let experts_needed = slot_bytes.saturating_mul(used);
+    let weights = total.min(working).min(total.saturating_sub(experts_needed));
+    Ok((weights, Some(total - weights)))
+}
+
+impl<B: Backend> Qwen4ExpEngine<B> {
+    /// An engine that keeps every weight it touches on the device.
+    ///
+    /// The engine opens the model again for itself, so the weights it reads do
+    /// not depend on the caller keeping its own mapping alive.
+    pub fn new(
+        backend: B,
+        model: &GgufModel,
+        cfg: &Qwen4ExpConfig,
+        map: &Qwen4ExpMap,
+        ctx: usize,
+    ) -> Result<Qwen4ExpEngine<B>, EngineError> {
+        Qwen4ExpEngine::build(backend, model, cfg, map, ctx, Budget::Unbounded)
+    }
+
+    /// An engine that is given the budget of the whole device, which it splits
+    /// between the weights every token uses and the experts a token routes to.
+    ///
+    /// A model that fits keeps every weight on the device. A model that does
+    /// not runs anyway, slowly: the weights of a layer are moved onto the device
+    /// while the layer is computed and given back when the next layer needs the
+    /// room. The answers are the same either way.
+    pub fn with_weight_budget(
+        backend: B,
+        model: &GgufModel,
+        cfg: &Qwen4ExpConfig,
+        map: &Qwen4ExpMap,
+        ctx: usize,
+        weight_budget_bytes: usize,
+    ) -> Result<Qwen4ExpEngine<B>, EngineError> {
+        Qwen4ExpEngine::build(
+            backend,
+            model,
+            cfg,
+            map,
+            ctx,
+            Budget::Total(weight_budget_bytes),
+        )
+    }
+
+    /// An engine with a budget for the weights that stream and a budget for the
+    /// experts, stated apart.
+    ///
+    /// `None` is no budget: the device keeps everything it is given of that
+    /// kind. A model larger than the budget runs, slowly: the weights of a layer
+    /// are moved onto the device while the layer is computed and given back when
+    /// the next layer needs the room. The answers are the same either way.
+    pub fn with_budgets(
+        backend: B,
+        model: &GgufModel,
+        cfg: &Qwen4ExpConfig,
+        map: &Qwen4ExpMap,
+        ctx: usize,
+        weights: Option<usize>,
+        experts: Option<usize>,
+    ) -> Result<Qwen4ExpEngine<B>, EngineError> {
+        Qwen4ExpEngine::build(
+            backend,
+            model,
+            cfg,
+            map,
+            ctx,
+            Budget::Split { weights, experts },
+        )
+    }
+
+    fn build(
+        backend: B,
+        model: &GgufModel,
+        cfg: &Qwen4ExpConfig,
+        map: &Qwen4ExpMap,
+        ctx: usize,
+        budget: Budget,
+    ) -> Result<Qwen4ExpEngine<B>, EngineError> {
+        let model = model.reopen().map_err(|source| EngineError::Open {
+            path: "the model".to_owned(),
+            source,
+        })?;
+        let index = WeightIndex::build(&model)?;
+
+        // How large one expert of a layer is, and how large all of them are
+        // together. A slot is read by one kernel per projection and each kernel
+        // reads whole blocks of its own type, so it starts on a boundary every
+        // type of the layout agrees on.
+        let mut slot_bytes = 0usize;
+        let mut all_expert_bytes = 0usize;
+        for layer in &map.layers {
+            let moe = &layer.moe;
+            let gate_meta = index.get(&moe.gate_experts)?;
+            let up_meta = index.get(&moe.up_experts)?;
+            let down_meta = index.get(&moe.down_experts)?;
+            let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
+            let slot = align_up(
+                layout.total,
+                lcm(
+                    lcm(gate_meta.ty.type_size(), up_meta.ty.type_size()),
+                    down_meta.ty.type_size(),
+                ),
+            );
+            slot_bytes = slot_bytes.max(slot);
+            all_expert_bytes =
+                all_expert_bytes.saturating_add(slot.saturating_mul(cfg.expert_count));
+        }
+
+        let (weight_budget, expert_budget) = match budget {
+            Budget::Unbounded => (None, None),
+            Budget::Total(total) => {
+                let (weights, experts) =
+                    split_budget(total, map, &index, slot_bytes, cfg.expert_used_count)?;
+                (Some(weights), experts)
+            }
+            Budget::Split { weights, experts } => (weights, experts),
+        };
+
+        // A budget that cannot hold the largest weight a forward pass streams
+        // can never work, and the user is told at load rather than at the first
+        // token.
+        if let Some(budget) = weight_budget {
+            for name in streamed_tensors(map) {
+                let meta = index.get(&name)?;
+                if meta.bytes > budget {
+                    return Err(EngineError::WeightTooLarge {
+                        name,
+                        bytes: meta.bytes,
+                        budget,
+                    });
+                }
+            }
+        }
+
+        // One expert of every layer has to fit whatever the device may hold of
+        // experts: no eviction can make room for an expert that is larger than
+        // the whole budget.
+        if let Some(budget) = expert_budget {
+            for (i, layer) in map.layers.iter().enumerate() {
+                let moe = &layer.moe;
+                let gate_meta = index.get(&moe.gate_experts)?;
+                let up_meta = index.get(&moe.up_experts)?;
+                let down_meta = index.get(&moe.down_experts)?;
+                let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
+                let slot = align_up(
+                    layout.total,
+                    lcm(
+                        lcm(gate_meta.ty.type_size(), up_meta.ty.type_size()),
+                        down_meta.ty.type_size(),
+                    ),
+                );
+                if slot > budget {
+                    return Err(EngineError::WeightTooLarge {
+                        name: format!("one expert of layer {i}"),
+                        bytes: slot,
+                        budget,
+                    });
+                }
+            }
+
+            // The experts one token routes to all have to be on the device at
+            // once: a forward pass takes a slot for each of them before it
+            // computes any of them, and a slab that holds fewer would have the
+            // weights of one overwritten by the next. So a budget that holds
+            // fewer slots than a token routes to is refused here, by name,
+            // instead of answering with the wrong numbers.
+            let needed = slot_bytes.saturating_mul(cfg.expert_used_count);
+            if needed > budget {
+                return Err(EngineError::WeightTooLarge {
+                    name: format!("the {} experts one token routes to", cfg.expert_used_count),
+                    bytes: needed,
+                    budget,
+                });
+            }
+        }
+
+        let h = cfg.embedding_length;
+        let hc = cfg.hc_count;
+        let hc_dim = cfg.hc_dim();
+        let key_dim = cfg.key_dim();
+        let value_dim = cfg.value_dim();
+        let conv_dim = cfg.conv_dim();
+        let state = cfg.ssm_state;
+        let v_heads = cfg.ssm_dt_rank;
+        let head_dim = cfg.key_length;
+        let heads = cfg.head_count;
+        let kv_heads = cfg.head_count_kv;
+        let idx_dim = cfg.indexer_dim;
+        let idx_heads = cfg.indexer_heads;
+        let kpool = cfg.indexer_kpool.max(1);
+        let max_pools = ctx / kpool + 1;
+        let ple_dim = cfg.ple_head_dim;
+        let ple_heads = cfg.ple_heads;
+        let trunk = cfg.trunk_layers;
+
+        let mut conv_state = Vec::with_capacity(trunk);
+        let mut conv_kernel = Vec::with_capacity(trunk);
+        let mut ssm_state = Vec::with_capacity(trunk);
+        let mut keys = Vec::with_capacity(trunk);
+        let mut values = Vec::with_capacity(trunk);
+        let mut raw_keys = Vec::with_capacity(trunk);
+        let mut pooled = Vec::with_capacity(trunk);
+        let mut pools = Vec::with_capacity(trunk);
+        for layer in 0..trunk {
+            if cfg.is_recurrent(layer) {
+                let history = cfg.ssm_conv_kernel.saturating_sub(1);
+                conv_state.push(Some(backend.alloc(history * conv_dim * 4)?));
+                conv_kernel.push(None);
+                ssm_state.push(Some(backend.alloc(v_heads * state * state * 4)?));
+            } else {
+                conv_state.push(None);
+                conv_kernel.push(None);
+                ssm_state.push(None);
+            }
+            if cfg.is_recurrent(layer) {
+                keys.push(Vec::new());
+                values.push(Vec::new());
+                raw_keys.push(Vec::new());
+                pooled.push(None);
+            } else {
+                keys.push(vec![0.0; ctx * kv_heads * head_dim]);
+                values.push(vec![0.0; ctx * kv_heads * head_dim]);
+                raw_keys.push(vec![0.0; ctx * idx_dim]);
+                pooled.push(Some(backend.alloc(max_pools * idx_dim * 4)?));
+            }
+            pools.push(0);
+        }
+
+        let ple_history = cfg.ple_conv_kernel.saturating_sub(1) * cfg.ple_ngram * hc_dim;
+
+        let scratch = Scratch {
+            residual: backend.alloc(hc_dim * 4)?,
+            mixed: backend.alloc(h * 4)?,
+            block: backend.alloc(h * 4)?,
+            inject: backend.alloc(hc * 4)?,
+            qkvz: backend.alloc((conv_dim + value_dim) * 4)?,
+            ba: backend.alloc(2 * v_heads * 4)?,
+            conv_in: backend.alloc(conv_dim * 4)?,
+            conv_out: backend.alloc(conv_dim * 4)?,
+            conv_silu: backend.alloc(conv_dim * 4)?,
+            q_lin: backend.alloc(key_dim * 4)?,
+            q_scaled: backend.alloc(key_dim * 4)?,
+            k_lin: backend.alloc(key_dim * 4)?,
+            k_scaled: backend.alloc(key_dim * 4)?,
+            v_lin: backend.alloc(value_dim * 4)?,
+            z: backend.alloc(value_dim * 4)?,
+            gdn_out: backend.alloc(value_dim * 4)?,
+            normed: backend.alloc(value_dim * 4)?,
+            gate_lin: backend.alloc(v_heads * 4)?,
+            beta: backend.alloc(v_heads * 4)?,
+            q_full: backend.alloc(2 * head_dim * heads * 4)?,
+            q: backend.alloc(head_dim * heads * 4)?,
+            gate: backend.alloc(head_dim * heads * 4)?,
+            k: backend.alloc(head_dim * kv_heads * 4)?,
+            v: backend.alloc(head_dim * kv_heads * 4)?,
+            attn_out: backend.alloc(head_dim * heads * 4)?,
+            idx_k: backend.alloc(idx_dim * 4)?,
+            idx_normed: backend.alloc(idx_dim * 4)?,
+            idx_q: backend.alloc(idx_dim * idx_heads * 4)?,
+            idx_score: backend.alloc(max_pools * 4)?,
+            ple_emb: backend.alloc(ple_dim.max(1) * ple_heads.max(1) * 4)?,
+            ple_key: backend.alloc(hc_dim * 4)?,
+            ple_key_normed: backend.alloc(hc_dim * 4)?,
+            ple_value: backend.alloc(h * 4)?,
+            ple_query: backend.alloc(hc_dim * 4)?,
+            ple_gate: backend.alloc(hc.max(1) * 4)?,
+            ple_gated: backend.alloc(hc_dim * 4)?,
+            ple_normed: backend.alloc(hc_dim * 4)?,
+            ple_conv: backend.alloc(hc_dim * 4)?,
+            logits: backend.alloc(cfg.vocab_size * 4)?,
+        };
+
+        let mut ones = backend.alloc(state * 4)?;
+        backend.upload(&mut ones, &f32_bytes(&vec![1.0f32; state]))?;
+
+        let hc_scratch = HcMixScratch::new(&backend, hc, h, cfg.hc_low_rank)?;
+        let moe_shape = MoeShape {
+            experts: cfg.expert_count,
+            used: cfg.expert_used_count,
+            width: cfg.expert_ffn_length,
+            hidden: h,
+            shared_width: cfg.shared_expert_ffn_length,
+        };
+        let moe_scratch = MoeScratch::new(&backend, &moe_shape)?;
+
+        Ok(Qwen4ExpEngine {
+            backend,
+            model,
+            index,
+            cfg: cfg.clone(),
+            map: map.clone(),
+            residency: Residency::new(weight_budget),
+            experts: ExpertCache::new(expert_budget, slot_bytes, all_expert_bytes),
+            ctx,
+            conv_state,
+            conv_kernel,
+            ssm_state,
+            keys,
+            values,
+            raw_keys,
+            pooled,
+            pools,
+            ple_history: vec![0.0; ple_history],
+            tokens: Vec::new(),
+            scratch,
+            ones,
+            hc: hc_scratch,
+            moe: moe_scratch,
+        })
+    }
+
+    /// Forgets the sequence: the states of the linear layers, the pooled keys
+    /// of the indexer, the window of the n-gram embedding and the tokens.
+    pub fn reset(&mut self) {
+        let cfg = self.cfg.clone();
+        for layer in 0..cfg.trunk_layers {
+            if let Some(state) = self.conv_state[layer].as_mut() {
+                let history = cfg.ssm_conv_kernel.saturating_sub(1);
+                let zeros = vec![0u8; history * cfg.conv_dim() * 4];
+                if self.backend.upload(state, &zeros).is_err() {
+                    // A buffer that cannot be cleared is not a state that can
+                    // be trusted, and the next forward pass refuses to run on
+                    // it rather than reading what it held.
+                    self.conv_state[layer] = None;
+                }
+            }
+            if let Some(state) = self.ssm_state[layer].as_mut() {
+                let zeros = vec![0u8; cfg.ssm_dt_rank * cfg.ssm_state * cfg.ssm_state * 4];
+                if self.backend.upload(state, &zeros).is_err() {
+                    self.ssm_state[layer] = None;
+                }
+            }
+            self.pools[layer] = 0;
+            self.keys[layer].fill(0.0);
+            self.values[layer].fill(0.0);
+            self.raw_keys[layer].fill(0.0);
+        }
+        self.ple_history.fill(0.0);
+        self.tokens.clear();
+    }
+
+    /// The backend this engine runs on.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// The bytes of weights the device holds right now.
+    pub fn resident_bytes(&self) -> usize {
+        self.residency.used()
+    }
+
+    /// How many tensors the device holds right now.
+    pub fn resident_tensors(&self) -> usize {
+        self.residency.len()
+    }
+
+    /// The budget of weight bytes this engine was given, when it has one.
+    pub fn weight_budget(&self) -> Option<usize> {
+        self.residency.budget()
+    }
+
+    /// How many experts the device holds right now.
+    pub fn resident_experts(&self) -> usize {
+        self.experts.len()
+    }
+
+    /// The bytes of experts the device holds right now.
+    pub fn resident_expert_bytes(&self) -> usize {
+        self.experts.used()
+    }
+
+    /// The budget of expert bytes this engine was given, when it has one.
+    pub fn expert_budget(&self) -> Option<usize> {
+        self.experts.budget()
+    }
+
+    /// What the device measured since it last forgot its counters, or `None`
+    /// when the device does not measure.
+    pub fn stats(&self) -> Option<kernels::BackendStats> {
+        self.backend.stats()
+    }
+
+    /// Forgets the counters of the device, so a measurement starts from zero.
+    pub fn reset_stats(&self) {
+        self.backend.reset_stats();
+    }
+
+    /// The bytes of a device buffer as floats.
+    fn download(&self, buf: &B::Buf, len: usize) -> Result<Vec<f32>, EngineError> {
+        let mut raw = vec![0u8; len * 4];
+        self.backend.download(buf, &mut raw)?;
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// A small tensor of the file, decoded to floats.
+    fn read_f32(&self, name: &str, count: usize) -> Result<Vec<f32>, EngineError> {
+        let meta = self.index.get(name)?;
+        let host = host_bytes(&self.model, &self.index, name)?;
+        let mut values = vec![0.0f32; count];
+        quant::dequantize(meta.ty, host, &mut values)?;
+        Ok(values)
+    }
+
+    /// One token through the whole model: the logits of the token after it.
+    pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngineError> {
+        if pos >= self.ctx {
+            return Err(EngineError::ContextExceeded { pos, ctx: self.ctx });
+        }
+        let cfg = self.cfg.clone();
+        let h = cfg.embedding_length;
+        let hc = cfg.hc_count;
+        if token as usize >= cfg.vocab_size {
+            return Err(EngineError::UnsupportedShape(format!(
+                "the token {token} is outside the vocabulary of {} tokens",
+                cfg.vocab_size
+            )));
+        }
+        self.tokens.push(token);
+
+        // The embedding of the token is one row of the table.
+        {
+            let name = self.map.token_embd.clone();
+            let meta = self.index.get(&name)?;
+            let host = host_bytes(&self.model, &self.index, &name)?;
+            let buf = self.residency.take(&self.backend, &name, host)?;
+            self.backend.gather_row(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                token as usize,
+                &mut self.scratch.mixed,
+            )?;
+        }
+
+        // The wide residual starts as `hc` identical copies of the embedding.
+        for stream in 0..hc {
+            self.backend.copy_range(
+                &self.scratch.mixed,
+                0,
+                &mut self.scratch.residual,
+                stream * h,
+                h,
+            )?;
+        }
+
+        for i in 0..cfg.trunk_layers {
+            let layer = self.map.layers[i].clone();
+
+            if let Some(ple) = &layer.ple {
+                self.ple(i, ple)?;
+            }
+
+            self.mix(
+                &layer.hc_attn_norm,
+                &layer.hc_attn_down_inject,
+                &layer.hc_attn_up,
+                true,
+            )?;
+            self.backend
+                .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
+            self.backend
+                .copy_range(&self.hc.inject, 0, &mut self.scratch.inject, 0, hc)?;
+            match &layer.attention {
+                Qwen4ExpAttention::Linear { .. } => self.linear(i, &layer)?,
+                Qwen4ExpAttention::Full { .. } => self.attention(i, &layer, pos)?,
+            }
+            {
+                let backend = &self.backend;
+                let scratch = &mut self.hc;
+                hc_combine(
+                    backend,
+                    &mut self.scratch.residual,
+                    &self.scratch.block,
+                    &self.scratch.inject,
+                    scratch,
+                    hc,
+                    h,
+                )?;
+            }
+
+            self.mix(
+                &layer.hc_ffn_norm,
+                &layer.hc_ffn_down_inject,
+                &layer.hc_ffn_up,
+                true,
+            )?;
+            self.backend
+                .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
+            self.backend
+                .copy_range(&self.hc.inject, 0, &mut self.scratch.inject, 0, hc)?;
+            {
+                let shape = MoeShape {
+                    experts: cfg.expert_count,
+                    used: cfg.expert_used_count,
+                    width: cfg.expert_ffn_length,
+                    hidden: h,
+                    shared_width: cfg.shared_expert_ffn_length,
+                };
+                let backend = &self.backend;
+                let model = &self.model;
+                let index = &self.index;
+                let residency = &mut self.residency;
+                let experts = &mut self.experts;
+                let moe = &mut self.moe;
+                moe_forward(
+                    backend,
+                    model,
+                    index,
+                    residency,
+                    experts,
+                    i,
+                    &layer.moe,
+                    &shape,
+                    cfg.expert_weights_scale,
+                    &self.scratch.mixed,
+                    &mut self.scratch.block,
+                    moe,
+                )?;
+            }
+            {
+                let backend = &self.backend;
+                let scratch = &mut self.hc;
+                hc_combine(
+                    backend,
+                    &mut self.scratch.residual,
+                    &self.scratch.block,
+                    &self.scratch.inject,
+                    scratch,
+                    hc,
+                    h,
+                )?;
+            }
+        }
+
+        // The final mixer is the output norm of this architecture: there is no
+        // separate one, and the head mixer carries no injection rows.
+        let head_norm = self.map.head_norm.clone();
+        let head_down = self.map.head_down.clone();
+        let head_up = self.map.head_up.clone();
+        self.mix(&head_norm, &head_down, &head_up, false)?;
+        self.backend
+            .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
+
+        let output_name = self.map.output.clone();
+        {
+            let meta = self.index.get(&output_name)?;
+            let host = host_bytes(&self.model, &self.index, &output_name)?;
+            let buf = self.residency.take(&self.backend, &output_name, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.logits,
+            )?;
+        }
+        self.backend.sync()?;
+        let logits = self.download(&self.scratch.logits, cfg.vocab_size)?;
+        Ok(logits)
+    }
+
+    /// The hyper-connection mixer, one tensor at a time.
+    ///
+    /// The order is the reference's: every stream is normalised on its own and
+    /// scaled with its own weights; one projection produces the low-rank rows
+    /// and, when the layer has them, the injection rows, and both are scaled by
+    /// `1 / hc`; the low-rank rows go through a silu and nothing else does; the
+    /// gate is the up projection of those rows; the gate is a sigmoid and it
+    /// multiplies the normalised residual; the streams are collapsed by their
+    /// mean.
+    ///
+    /// The result is left in `hc.mixed`, and the injection rows in `hc.inject`
+    /// when there are any.
+    fn mix(&mut self, norm: &str, down: &str, up: &str, inject: bool) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        let low_rank = self.cfg.hc_low_rank;
+        let hc_dim = hc * h;
+        let eps = self.cfg.rms_norm_eps;
+        let rows = if inject { low_rank + hc } else { low_rank };
+
+        {
+            let host = host_bytes(&self.model, &self.index, norm)?;
+            let buf = self.residency.take(&self.backend, norm, host)?;
+            self.backend.rmsnorm_grouped(
+                &self.scratch.residual,
+                buf,
+                hc,
+                h,
+                eps,
+                &mut self.hc.normed,
+            )?;
+        }
+        {
+            let meta: TensorMeta = self.index.get(down)?;
+            let host = host_bytes(&self.model, &self.index, down)?;
+            let buf = self.residency.take(&self.backend, down, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                rows,
+                hc_dim,
+                &self.hc.normed,
+                &mut self.hc.merged,
+            )?;
+            self.backend.scale(
+                1.0 / hc as f32,
+                &self.hc.merged,
+                rows,
+                &mut self.hc.merged_scaled,
+            )?;
+            self.backend
+                .copy_range(&self.hc.merged_scaled, 0, &mut self.hc.low, 0, low_rank)?;
+            if inject {
+                self.backend.copy_range(
+                    &self.hc.merged_scaled,
+                    low_rank,
+                    &mut self.hc.inject,
+                    0,
+                    hc,
+                )?;
+            }
+            self.backend
+                .silu(&self.hc.low, low_rank, &mut self.hc.low_activated)?;
+        }
+        {
+            let meta = self.index.get(up)?;
+            let host = host_bytes(&self.model, &self.index, up)?;
+            let buf = self.residency.take(&self.backend, up, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                hc_dim,
+                low_rank,
+                &self.hc.low_activated,
+                &mut self.hc.gate,
+            )?;
+        }
+        self.backend
+            .sigmoid_mul(&self.hc.normed, &self.hc.gate, hc_dim, &mut self.hc.gated)?;
+        self.backend
+            .stream_mean(&self.hc.gated, hc, h, &mut self.hc.mixed)?;
+        Ok(())
+    }
+
+    /// A gated delta net layer.
+    fn linear(&mut self, index_of_layer: usize, layer: &Qwen4ExpLayer) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Linear {
+            qkv_gate,
+            beta_alpha,
+            conv,
+            out,
+            norm,
+            a,
+            dt,
+        } = &layer.attention
+        else {
+            return Err(EngineError::UnsupportedShape(format!(
+                "layer {index_of_layer} is not a linear layer"
+            )));
+        };
+        let state = self.cfg.ssm_state;
+        let k_heads = self.cfg.ssm_group_count;
+        let v_heads = self.cfg.ssm_dt_rank;
+        let key_dim = self.cfg.key_dim();
+        let value_dim = self.cfg.value_dim();
+        let conv_dim = self.cfg.conv_dim();
+        let taps = self.cfg.ssm_conv_kernel;
+        let eps = self.cfg.rms_norm_eps;
+
+        {
+            let meta = self.index.get(qkv_gate)?;
+            let host = host_bytes(&self.model, &self.index, qkv_gate)?;
+            let buf = self.residency.take(&self.backend, qkv_gate, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.qkvz,
+            )?;
+        }
+        {
+            let meta = self.index.get(beta_alpha)?;
+            let host = host_bytes(&self.model, &self.index, beta_alpha)?;
+            let buf = self.residency.take(&self.backend, beta_alpha, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.ba,
+            )?;
+        }
+
+        // The gate of the recurrence and the beta of the correction, from the
+        // projection the file carries. `ssm_a` already holds `-exp(A_log)`, so
+        // the product is the logarithm of the decay and the recurrence is given
+        // the decay itself.
+        let ba = self.download(&self.scratch.ba, 2 * v_heads)?;
+        let dt_values = self.read_f32(dt, v_heads)?;
+        let a_values = self.read_f32(a, v_heads)?;
+        let mut gate = Vec::with_capacity(v_heads);
+        let mut beta = Vec::with_capacity(v_heads);
+        for i in 0..v_heads {
+            let alpha = ba[v_heads + i] + dt_values[i];
+            let softplus = if alpha > 20.0 {
+                alpha
+            } else {
+                alpha.exp().ln_1p()
+            };
+            gate.push((softplus * a_values[i]).exp());
+            beta.push(1.0 / (1.0 + (-ba[i]).exp()));
+        }
+        self.backend
+            .upload(&mut self.scratch.gate_lin, &f32_bytes(&gate))?;
+        self.backend
+            .upload(&mut self.scratch.beta, &f32_bytes(&beta))?;
+
+        // The convolution reads the history and the new sample, and tap zero
+        // belongs to the oldest sample of the window.
+        self.backend.copy_range(
+            &self.scratch.qkvz,
+            0,
+            &mut self.scratch.conv_in,
+            0,
+            conv_dim,
+        )?;
+        if self.conv_kernel[index_of_layer].is_none() {
+            let meta = self.index.get(conv)?;
+            let host = host_bytes(&self.model, &self.index, conv)?;
+            // The file stores the kernel channel by channel, the taps of one
+            // channel one after the other. The convolution reads it tap by tap,
+            // so the two orders are exchanged once, here.
+            let mut file_order = vec![0.0f32; taps * conv_dim];
+            quant::dequantize(meta.ty, host, &mut file_order)?;
+            let mut values = vec![0.0f32; taps * conv_dim];
+            for c in 0..conv_dim {
+                for t in 0..taps {
+                    values[t * conv_dim + c] = file_order[c * taps + t];
+                }
+            }
+            let mut buf = self.backend.alloc(taps * conv_dim * 4)?;
+            self.backend.upload(&mut buf, &f32_bytes(&values))?;
+            self.conv_kernel[index_of_layer] = Some(buf);
+        }
+        {
+            let kernel = self.conv_kernel[index_of_layer].as_ref().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the convolution of layer {index_of_layer}"))
+            })?;
+            let history = self.conv_state[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!(
+                    "the convolution state of layer {index_of_layer}"
+                ))
+            })?;
+            self.backend.conv1d_depthwise(
+                history,
+                &self.scratch.conv_in,
+                kernel,
+                conv_dim,
+                taps,
+                &mut self.scratch.conv_out,
+            )?;
+        }
+        self.backend.silu(
+            &self.scratch.conv_out,
+            conv_dim,
+            &mut self.scratch.conv_silu,
+        )?;
+        self.backend.copy_range(
+            &self.scratch.conv_silu,
+            0,
+            &mut self.scratch.q_lin,
+            0,
+            key_dim,
+        )?;
+        self.backend.copy_range(
+            &self.scratch.conv_silu,
+            key_dim,
+            &mut self.scratch.k_lin,
+            0,
+            key_dim,
+        )?;
+        self.backend.copy_range(
+            &self.scratch.conv_silu,
+            2 * key_dim,
+            &mut self.scratch.v_lin,
+            0,
+            value_dim,
+        )?;
+
+        // The query and the key reach the recurrence as unit vectors: the norm
+        // of the reference is an RMS norm over one head with the epsilon divided
+        // by the width, scaled by the reciprocal of the square root of the
+        // width, which is a division by the square root of the sum of the
+        // squares plus the epsilon.
+        self.backend.rmsnorm_heads(
+            &mut self.scratch.q_lin,
+            &self.ones,
+            k_heads,
+            state,
+            eps / state as f32,
+        )?;
+        self.backend.rmsnorm_heads(
+            &mut self.scratch.k_lin,
+            &self.ones,
+            k_heads,
+            state,
+            eps / state as f32,
+        )?;
+        let unit = 1.0 / (state as f32).sqrt();
+        self.backend.scale(
+            unit,
+            &self.scratch.q_lin,
+            key_dim,
+            &mut self.scratch.q_scaled,
+        )?;
+        self.backend.scale(
+            unit,
+            &self.scratch.k_lin,
+            key_dim,
+            &mut self.scratch.k_scaled,
+        )?;
+
+        {
+            let state_buf = self.ssm_state[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the state of layer {index_of_layer}"))
+            })?;
+            self.backend.gdn_delta_rule(
+                &self.scratch.q_scaled,
+                &self.scratch.k_scaled,
+                &self.scratch.v_lin,
+                &self.scratch.gate_lin,
+                &self.scratch.beta,
+                state_buf,
+                k_heads,
+                v_heads,
+                state,
+                &mut self.scratch.gdn_out,
+            )?;
+        }
+
+        // The gated norm: a norm over one head, times the sigmoid of the gate.
+        {
+            let host = host_bytes(&self.model, &self.index, norm)?;
+            let buf = self.residency.take(&self.backend, norm, host)?;
+            self.backend
+                .rmsnorm_heads(&mut self.scratch.gdn_out, buf, v_heads, state, eps)?;
+        }
+        self.backend.copy_range(
+            &self.scratch.qkvz,
+            conv_dim,
+            &mut self.scratch.z,
+            0,
+            value_dim,
+        )?;
+        self.backend.sigmoid_mul(
+            &self.scratch.gdn_out,
+            &self.scratch.z,
+            value_dim,
+            &mut self.scratch.normed,
+        )?;
+
+        {
+            let meta = self.index.get(out)?;
+            let host = host_bytes(&self.model, &self.index, out)?;
+            let buf = self.residency.take(&self.backend, out, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.normed,
+                &mut self.scratch.block,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A sparse attention layer: the indexer picks the cells the token reads.
+    fn attention(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+        pos: usize,
+    ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            output,
+            index_q,
+            index_k,
+            index_q_norm,
+            index_k_norm,
+        } = &layer.attention
+        else {
+            return Err(EngineError::UnsupportedShape(format!(
+                "layer {index_of_layer} is not an attention layer"
+            )));
+        };
+        let head_dim = self.cfg.key_length;
+        let heads = self.cfg.head_count;
+        let kv_heads = self.cfg.head_count_kv;
+        let idx_dim = self.cfg.indexer_dim;
+        let idx_heads = self.cfg.indexer_heads;
+        let kpool = self.cfg.indexer_kpool;
+        let eps = self.cfg.rms_norm_eps;
+        let rope_dim = self.cfg.rope_dimension_count;
+        let sections = self.cfg.rope_sections;
+        let base = self.cfg.rope_theta;
+
+        // The indexer reads the same block input as the projections do, and its
+        // raw key is stored without a norm and without a rotation: pooling
+        // comes before both.
+        {
+            let meta = self.index.get(index_k)?;
+            let host = host_bytes(&self.model, &self.index, index_k)?;
+            let buf = self.residency.take(&self.backend, index_k, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.idx_k,
+            )?;
+        }
+        let raw = self.download(&self.scratch.idx_k, idx_dim)?;
+        self.raw_keys[index_of_layer][pos * idx_dim..(pos + 1) * idx_dim].copy_from_slice(&raw);
+
+        // A pool exists once it holds all of its cells, and it is pooled when
+        // its last cell arrives.
+        if kpool > 1 && (pos + 1) % kpool == 0 {
+            let pool = (pos + 1) / kpool - 1;
+            let mut mean = vec![0.0f32; idx_dim];
+            for cell in pool * kpool..(pool + 1) * kpool {
+                for d in 0..idx_dim {
+                    mean[d] += self.raw_keys[index_of_layer][cell * idx_dim + d];
+                }
+            }
+            for value in mean.iter_mut() {
+                *value /= kpool as f32;
+            }
+            self.backend
+                .upload(&mut self.scratch.idx_k, &f32_bytes(&mean))?;
+            {
+                let host = host_bytes(&self.model, &self.index, index_k_norm)?;
+                let buf = self.residency.take(&self.backend, index_k_norm, host)?;
+                self.backend.rmsnorm(
+                    &self.scratch.idx_k,
+                    buf,
+                    idx_dim,
+                    eps,
+                    &mut self.scratch.idx_normed,
+                )?;
+            }
+            let params = RopeParams {
+                heads: 1,
+                head_dim: idx_dim,
+                rope_dim: rope_dim.min(idx_dim),
+                pos: pool * kpool,
+                base,
+                freq_scale: 1.0,
+                mscale: 1.0,
+            };
+            self.backend
+                .rope_imrope(&mut self.scratch.idx_normed, params, sections)?;
+            {
+                let pooled = self.pooled[index_of_layer].as_mut().ok_or_else(|| {
+                    EngineError::MissingTensor(format!("the pooled keys of layer {index_of_layer}"))
+                })?;
+                self.backend.copy_range(
+                    &self.scratch.idx_normed,
+                    0,
+                    pooled,
+                    pool * idx_dim,
+                    idx_dim,
+                )?;
+            }
+            self.pools[index_of_layer] += 1;
+        }
+
+        {
+            let meta = self.index.get(index_q)?;
+            let host = host_bytes(&self.model, &self.index, index_q)?;
+            let buf = self.residency.take(&self.backend, index_q, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.idx_q,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, index_q_norm)?;
+            let buf = self.residency.take(&self.backend, index_q_norm, host)?;
+            self.backend
+                .rmsnorm_heads(&mut self.scratch.idx_q, buf, idx_heads, idx_dim, eps)?;
+        }
+        let params = RopeParams {
+            heads: idx_heads,
+            head_dim: idx_dim,
+            rope_dim: rope_dim.min(idx_dim),
+            pos,
+            base,
+            freq_scale: 1.0,
+            mscale: 1.0,
+        };
+        self.backend
+            .rope_imrope(&mut self.scratch.idx_q, params, sections)?;
+
+        // The cells this token reads: the cells of the best pools, and the
+        // incomplete tail, which is always visible.
+        let n_pool = self.pools[index_of_layer];
+        let mut cells: Vec<usize> = Vec::new();
+        if n_pool > 0 && kpool > 1 {
+            {
+                let pooled = self.pooled[index_of_layer].as_ref().ok_or_else(|| {
+                    EngineError::MissingTensor(format!("the pooled keys of layer {index_of_layer}"))
+                })?;
+                self.backend.indexer_score(
+                    &self.scratch.idx_q,
+                    pooled,
+                    idx_heads,
+                    idx_dim,
+                    n_pool,
+                    &mut self.scratch.idx_score,
+                )?;
+            }
+            let scores = self.download(&self.scratch.idx_score, self.ctx / kpool.max(1) + 1)?;
+            let n_top = n_pool.min(self.cfg.indexer_top_k / kpool);
+            let mut order: Vec<usize> = (0..n_pool).collect();
+            order.sort_by(|left, right| {
+                scores[*right]
+                    .total_cmp(&scores[*left])
+                    .then(left.cmp(right))
+            });
+            order.truncate(n_top);
+            for pool in order {
+                for cell in pool * kpool..(pool + 1) * kpool {
+                    cells.push(cell);
+                }
+            }
+            for cell in n_pool * kpool..=pos {
+                cells.push(cell);
+            }
+        } else {
+            for cell in 0..=pos {
+                cells.push(cell);
+            }
+        }
+
+        // The query projection holds the query and the gate of a head one after
+        // the other.
+        {
+            let meta = self.index.get(q)?;
+            let host = host_bytes(&self.model, &self.index, q)?;
+            let buf = self.residency.take(&self.backend, q, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.q_full,
+            )?;
+        }
+        for head in 0..heads {
+            self.backend.copy_range(
+                &self.scratch.q_full,
+                head * 2 * head_dim,
+                &mut self.scratch.q,
+                head * head_dim,
+                head_dim,
+            )?;
+            self.backend.copy_range(
+                &self.scratch.q_full,
+                head * 2 * head_dim + head_dim,
+                &mut self.scratch.gate,
+                head * head_dim,
+                head_dim,
+            )?;
+        }
+        {
+            let meta = self.index.get(k)?;
+            let host = host_bytes(&self.model, &self.index, k)?;
+            let buf = self.residency.take(&self.backend, k, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.k,
+            )?;
+        }
+        {
+            let meta = self.index.get(v)?;
+            let host = host_bytes(&self.model, &self.index, v)?;
+            let buf = self.residency.take(&self.backend, v, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.v,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, q_norm)?;
+            let buf = self.residency.take(&self.backend, q_norm, host)?;
+            self.backend
+                .rmsnorm_heads(&mut self.scratch.q, buf, heads, head_dim, eps)?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, k_norm)?;
+            let buf = self.residency.take(&self.backend, k_norm, host)?;
+            self.backend
+                .rmsnorm_heads(&mut self.scratch.k, buf, kv_heads, head_dim, eps)?;
+        }
+        let q_params = RopeParams {
+            heads,
+            head_dim,
+            rope_dim,
+            pos,
+            base,
+            freq_scale: 1.0,
+            mscale: 1.0,
+        };
+        let k_params = RopeParams {
+            heads: kv_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            base,
+            freq_scale: 1.0,
+            mscale: 1.0,
+        };
+        self.backend
+            .rope_imrope(&mut self.scratch.q, q_params, sections)?;
+        self.backend
+            .rope_imrope(&mut self.scratch.k, k_params, sections)?;
+
+        // The attention itself reads only the cells the indexer kept, so it is
+        // a loop over them on the host.
+        let q_host = self.download(&self.scratch.q, heads * head_dim)?;
+        let k_host = self.download(&self.scratch.k, kv_heads * head_dim)?;
+        let v_host = self.download(&self.scratch.v, kv_heads * head_dim)?;
+        let kv_dim = kv_heads * head_dim;
+        self.keys[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_host);
+        self.values[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_host);
+
+        let group = (heads / kv_heads.max(1)).max(1);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut out = vec![0.0f32; heads * head_dim];
+        for head in 0..heads {
+            let kv_head = head / group;
+            let mut scores = Vec::with_capacity(cells.len());
+            for cell in &cells {
+                let at = cell * kv_dim + kv_head * head_dim;
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_host[head * head_dim + d] * self.keys[index_of_layer][at + d];
+                }
+                scores.push(dot * scale);
+            }
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for (weight, cell) in exps.iter().zip(cells.iter()) {
+                    acc += weight / sum
+                        * self.values[index_of_layer][cell * kv_dim + kv_head * head_dim + d];
+                }
+                out[head * head_dim + d] = acc;
+            }
+        }
+        self.backend
+            .upload(&mut self.scratch.attn_out, &f32_bytes(&out))?;
+
+        // The gate of the attention is a sigmoid, and it multiplies the output
+        // before the output projection.
+        self.backend.sigmoid_mul(
+            &self.scratch.attn_out,
+            &self.scratch.gate,
+            heads * head_dim,
+            &mut self.scratch.q_full,
+        )?;
+        {
+            let meta = self.index.get(output)?;
+            let host = host_bytes(&self.model, &self.index, output)?;
+            let buf = self.residency.take(&self.backend, output, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.q_full,
+                &mut self.scratch.block,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The n-gram embedding of the layer that carries one.
+    fn ple(&mut self, index_of_layer: usize, ple: &Qwen4ExpPle) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        let hc_dim = hc * h;
+        let ngram = self.cfg.ple_ngram;
+        let per_gram = self.cfg.ple_heads_per_ngram;
+        let heads = self.cfg.ple_heads;
+        let dim = self.cfg.ple_head_dim;
+        let eos = self.cfg.ple_eos;
+        let eps = self.cfg.rms_norm_eps;
+
+        // The window of the n-gram. An end-of-sequence token in the window
+        // resets everything at or before it, and a predecessor that is not
+        // there reads as one; the token's own end-of-sequence does not cut its
+        // own context.
+        let pos = self.tokens.len() - 1;
+        let mut window = vec![eos as u64; ngram];
+        window[0] = self.tokens[pos] as u64;
+        let mut cut = false;
+        for s in 1..ngram {
+            let previous = if cut || s > pos {
+                None
+            } else {
+                Some(self.tokens[pos - s])
+            };
+            cut = cut || previous.is_none() || previous == Some(eos);
+            window[s] = match previous {
+                Some(token) if !cut => token as u64,
+                _ => eos as u64,
+            };
+        }
+
+        let mut rows = vec![0u64; heads];
+        for n in 2..=ngram {
+            let mut mixed = window[0].wrapping_mul(self.cfg.ple_multipliers[0]);
+            for j in 1..n {
+                mixed ^= window[j].wrapping_mul(self.cfg.ple_multipliers[j]);
+            }
+            let base = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let head = base + g;
+                rows[head] =
+                    mixed % self.cfg.ple_head_vocab_sizes[head] + self.cfg.ple_head_offsets[head];
+            }
+        }
+
+        // The rows are read out of the file: the table is larger than the
+        // memory of the machine, so it never reaches the device.
+        let table =
+            self.map.per_layer_token_embd.clone().ok_or_else(|| {
+                EngineError::MissingTensor("per_layer_token_embd.weight".to_owned())
+            })?;
+        let meta = self.index.get(&table)?;
+        let row_bytes = quant::byte_len(meta.ty.id(), dim as u64)?;
+        let mut emb = vec![0.0f32; dim * heads];
+        {
+            let host = host_bytes(&self.model, &self.index, &table)?;
+            for (i, row) in rows.iter().enumerate() {
+                let at = (*row as usize).saturating_mul(row_bytes);
+                let bytes = host.get(at..at + row_bytes).ok_or_else(|| {
+                    EngineError::UnsupportedShape(format!(
+                        "the n-gram table has no row {row} of {dim} values"
+                    ))
+                })?;
+                quant::dequantize(meta.ty, bytes, &mut emb[i * dim..(i + 1) * dim])?;
+            }
+        }
+        self.backend
+            .upload(&mut self.scratch.ple_emb, &f32_bytes(&emb))?;
+
+        {
+            let meta = self.index.get(&ple.key)?;
+            let host = host_bytes(&self.model, &self.index, &ple.key)?;
+            let buf = self.residency.take(&self.backend, &ple.key, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.ple_emb,
+                &mut self.scratch.ple_key,
+            )?;
+        }
+        {
+            let meta = self.index.get(&ple.value)?;
+            let host = host_bytes(&self.model, &self.index, &ple.value)?;
+            let buf = self.residency.take(&self.backend, &ple.value, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.ple_emb,
+                &mut self.scratch.ple_value,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, &ple.norm_key)?;
+            let buf = self.residency.take(&self.backend, &ple.norm_key, host)?;
+            self.backend.rmsnorm_grouped(
+                &self.scratch.ple_key,
+                buf,
+                hc,
+                h,
+                eps,
+                &mut self.scratch.ple_key_normed,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, &ple.norm_query)?;
+            let buf = self.residency.take(&self.backend, &ple.norm_query, host)?;
+            self.backend.rmsnorm_grouped(
+                &self.scratch.residual,
+                buf,
+                hc,
+                h,
+                eps,
+                &mut self.scratch.ple_query,
+            )?;
+        }
+
+        // One dot product per stream, then a signed square root before the
+        // sigmoid.
+        let key = self.download(&self.scratch.ple_key_normed, hc_dim)?;
+        let query = self.download(&self.scratch.ple_query, hc_dim)?;
+        let mut gate = Vec::with_capacity(hc);
+        for s in 0..hc {
+            let mut dot = 0.0f32;
+            for i in 0..h {
+                dot += key[s * h + i] * query[s * h + i];
+            }
+            let scaled = dot / (h as f32).sqrt();
+            let magnitude = scaled.abs().max(1e-6).sqrt();
+            let signed = if scaled > 0.0 {
+                magnitude
+            } else if scaled < 0.0 {
+                -magnitude
+            } else {
+                0.0
+            };
+            gate.push(1.0 / (1.0 + (-signed).exp()));
+        }
+        self.backend
+            .upload(&mut self.scratch.ple_gate, &f32_bytes(&gate))?;
+
+        // The value is broadcast over the streams and scaled by the gate of
+        // each: a zeroed buffer plus a scatter is that product, and the whole
+        // buffer is zeroed because the scatter adds to what it finds.
+        self.backend.scale(
+            0.0,
+            &self.scratch.residual,
+            hc_dim,
+            &mut self.scratch.ple_gated,
+        )?;
+        self.backend.stream_axpy(
+            &mut self.scratch.ple_gated,
+            &self.scratch.ple_value,
+            &self.scratch.ple_gate,
+            hc,
+            h,
+        )?;
+        {
+            let host = host_bytes(&self.model, &self.index, &ple.norm_conv)?;
+            let buf = self.residency.take(&self.backend, &ple.norm_conv, host)?;
+            self.backend.rmsnorm_grouped(
+                &self.scratch.ple_gated,
+                buf,
+                hc,
+                h,
+                eps,
+                &mut self.scratch.ple_normed,
+            )?;
+        }
+
+        // A causal depthwise convolution, dilated by the size of the n-gram, so
+        // its history holds the last `(taps - 1) * dilation` samples.
+        let normalized = self.download(&self.scratch.ple_normed, hc_dim)?;
+        let taps = self.cfg.ple_conv_kernel;
+        let dilation = ngram;
+        let history = (taps - 1) * dilation;
+        let kernel = self.read_f32(&ple.conv, taps * hc_dim)?;
+        let mut convolved = vec![0.0f32; hc_dim];
+        for c in 0..hc_dim {
+            let mut acc = 0.0f32;
+            for k in 0..taps {
+                let back = (taps - 1 - k) * dilation;
+                let sample = if back == 0 {
+                    normalized[c]
+                } else {
+                    self.ple_history[(history - back) * hc_dim + c]
+                };
+                acc += kernel[c * taps + k] * sample;
+            }
+            convolved[c] = acc / (1.0 + (-acc).exp());
+        }
+        let mut next = vec![0.0f32; history * hc_dim];
+        for t in 1..history {
+            next[(t - 1) * hc_dim..t * hc_dim]
+                .copy_from_slice(&self.ple_history[t * hc_dim..(t + 1) * hc_dim]);
+        }
+        if history > 0 {
+            next[(history - 1) * hc_dim..].copy_from_slice(&normalized);
+        }
+        self.ple_history = next;
+        self.backend
+            .upload(&mut self.scratch.ple_conv, &f32_bytes(&convolved))?;
+
+        // The hidden state gains the gated value and the output of the
+        // convolution.
+        self.backend.add(
+            &self.scratch.residual,
+            &self.scratch.ple_gated,
+            hc_dim,
+            &mut self.scratch.ple_key_normed,
+        )?;
+        self.backend.add(
+            &self.scratch.ple_key_normed,
+            &self.scratch.ple_conv,
+            hc_dim,
+            &mut self.scratch.residual,
+        )?;
+        let _ = index_of_layer;
+        Ok(())
+    }
+}

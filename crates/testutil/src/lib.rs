@@ -621,8 +621,53 @@ pub fn qwen4exp_fixture_seeded(seed: u32) -> Vec<u8> {
 /// The same model, after `edit` has had its way with the metadata and the
 /// tensor list: a test that needs a model this build must refuse builds one by
 /// taking a tensor away or by giving one the wrong shape.
+///
+/// The weights are drawn from a range of `±QWEN4EXP_AMPLITUDE`.
 pub fn qwen4exp_fixture(
     seed: u32,
+    edit: impl FnOnce(&mut Vec<(String, Value)>, &mut Vec<TensorSpec>),
+) -> Vec<u8> {
+    qwen4exp_fixture_scaled(seed, QWEN4EXP_AMPLITUDE, edit)
+}
+
+/// How far from zero the weights of the qwen4exp fixture reach.
+pub const QWEN4EXP_AMPLITUDE: f32 = 0.05;
+
+/// The same model with weights drawn from a wider or a narrower range.
+///
+/// A forward pass is a chain of products, so a fixture whose weights are all
+/// tiny leaves the deep blocks of the architecture contributing almost nothing
+/// to the answer: a test of the whole model then passes whatever those blocks
+/// compute. A test that has to see a mistake in one of them -- the state of a
+/// gated delta net, the pooled keys of an indexer -- asks for a wider range.
+pub fn qwen4exp_fixture_scaled(
+    seed: u32,
+    amplitude: f32,
+    edit: impl FnOnce(&mut Vec<(String, Value)>, &mut Vec<TensorSpec>),
+) -> Vec<u8> {
+    qwen4exp_fixture_inner(seed, amplitude, QWEN4EXP_VOCAB, false, edit)
+}
+
+/// The same model with a byte-level tokenizer, and one token per byte.
+///
+/// The vocabulary is the size of the tokenizer's, so a text encoded by the
+/// tokenizer is a sequence of token ids the embedding matrix has a row for.
+/// This is the fixture a session loads: a load needs a tokenizer.
+pub fn qwen4exp_fixture_with_tokenizer(seed: u32) -> Vec<u8> {
+    qwen4exp_fixture_inner(
+        seed,
+        QWEN4EXP_AMPLITUDE,
+        BYTE_VOCABULARY as u64,
+        true,
+        |_kv, _tensors| {},
+    )
+}
+
+fn qwen4exp_fixture_inner(
+    seed: u32,
+    amplitude: f32,
+    vocab: u64,
+    with_tokenizer: bool,
     edit: impl FnOnce(&mut Vec<(String, Value)>, &mut Vec<TensorSpec>),
 ) -> Vec<u8> {
     let hidden = QWEN4EXP_HIDDEN;
@@ -646,7 +691,6 @@ pub fn qwen4exp_fixture(
     let ffn = 16u64;
     let trunk = QWEN4EXP_TRUNK_LAYERS;
     let blocks = trunk + 1;
-    let vocab = QWEN4EXP_VOCAB;
     // The layer kinds of the real model: three linear layers, then a full
     // attention layer, and the prediction head is an attention layer too.
     let recurrent = [true, true, true, false, false];
@@ -759,13 +803,29 @@ pub fn qwen4exp_fixture(
         (key("ssm.time_step_rank"), Value::U32(v_heads as u32)),
     ];
 
+    if with_tokenizer {
+        kv.push((
+            "tokenizer.ggml.model".to_owned(),
+            Value::String("gpt2".into()),
+        ));
+        kv.push((
+            "tokenizer.ggml.tokens".to_owned(),
+            Value::Array(byte_vocabulary()),
+        ));
+        kv.push((
+            "tokenizer.ggml.token_type".to_owned(),
+            Value::Array(vec![Value::I32(1); BYTE_VOCABULARY]),
+        ));
+        kv.push(("tokenizer.ggml.merges".to_owned(), Value::Array(Vec::new())));
+    }
+
     let mut state_seed = (seed as u64) | 1;
     let mut next_value = move || -> f32 {
         state_seed = state_seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let unit = ((state_seed >> 33) as f32) / ((1u64 << 31) as f32);
-        (unit - 0.5) * 0.1
+        (unit - 0.5) * 2.0 * amplitude
     };
 
     let mut specs: Vec<TensorSpec> = Vec::new();

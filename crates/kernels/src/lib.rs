@@ -460,13 +460,15 @@ pub trait Backend {
     /// The state of every value head is a `head_dim × head_dim` matrix held
     /// transposed: element `e` of the row for output `d` sits at
     /// `h * head_dim * head_dim + d * head_dim + e`.  For each value head,
-    /// with the key head of its group:
+    /// with the key head at its own index modulo the key heads -- value head
+    /// `h` reads key head `h % k_heads`, so with 16 key heads and 32 value
+    /// heads the heads 0 and 16 share key head 0:
     ///
     /// 1. the whole state is multiplied by `gate[h]`;
     /// 2. `p[d] = Σ_e S[d][e] * k[e]` is the prediction the state makes;
     /// 3. `delta[d] = beta[h] * (v[d] - p[d])` is the error, scaled by beta;
     /// 4. `S[d][e] += delta[d] * k[e]` corrects the state along the key;
-    /// 5. `out[d] = Σ_e S[d][e] * q[e]`.
+    /// 5. `out[d] = (1 / sqrt(head_dim)) * Σ_e S[d][e] * q[e]`.
     ///
     /// `q` and `k` hold `k_heads * head_dim` floats, `v` and `out` hold
     /// `v_heads * head_dim`, and `gate` and `beta` hold `v_heads`.

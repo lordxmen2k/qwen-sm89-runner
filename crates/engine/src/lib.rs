@@ -1,7 +1,9 @@
 pub mod error;
 pub mod expert_cache;
 pub mod moe;
+pub mod moe_forward;
 pub mod qwen4exp;
+pub mod qwen4exp_model;
 pub mod residency;
 pub mod sample;
 
@@ -230,10 +232,17 @@ fn lcm(a: usize, b: usize) -> usize {
 /// device that cannot holds what one token needs at a time -- the embedding, the
 /// output head and two layers, the one being computed and the one being moved
 /// in -- and the rest of the budget is left to the experts.
+///
+/// The experts are never left less than the experts one token routes to: a
+/// forward pass takes a slot for every routed expert before it computes any of
+/// them, so a slab that holds fewer would have one expert's weights overwritten
+/// by the next and answer with the wrong numbers.
 fn split_budget(
     total: usize,
     map: &LayerMap,
     index: &WeightIndex,
+    slot_bytes: usize,
+    used: usize,
 ) -> Result<(usize, Option<usize>), EngineError> {
     if map.layers.iter().all(|layer| layer.moe.is_none()) {
         return Ok((total, None));
@@ -267,7 +276,8 @@ fn split_budget(
     } else {
         fixed.saturating_add(heaviest.saturating_mul(2))
     };
-    let weights = total.min(working);
+    let experts_needed = slot_bytes.saturating_mul(used);
+    let weights = total.min(working).min(total.saturating_sub(experts_needed));
     Ok((weights, Some(total - weights)))
 }
 
@@ -473,10 +483,44 @@ impl<B: Backend> Engine<B> {
         })?;
         let index = WeightIndex::build(&model)?;
 
+        // How large one expert of a layer is, and how large all of them are
+        // together. The largest expert is also the size of a slot of the slab
+        // the experts live in, and every expert of the model is what a cache
+        // without a budget has to hold.
+        let mut slot_bytes = 0usize;
+        let mut all_expert_bytes = 0usize;
+        for layer in &map.layers {
+            let Some(moe) = &layer.moe else {
+                continue;
+            };
+            let gate_meta = index.get(&moe.gate_experts)?;
+            let up_meta = index.get(&moe.up_experts)?;
+            let down_meta = index.get(&moe.down_experts)?;
+            let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
+            // A slot holds one expert of this layer and starts on a boundary
+            // every projection of it can be read from.
+            let slot = align_up(
+                layout.total,
+                lcm(
+                    lcm(gate_meta.ty.type_size(), up_meta.ty.type_size()),
+                    down_meta.ty.type_size(),
+                ),
+            );
+            slot_bytes = slot_bytes.max(slot);
+            all_expert_bytes =
+                all_expert_bytes.saturating_add(slot.saturating_mul(cfg.expert_count.unwrap_or(0)));
+        }
+
         let (weight_budget, expert_budget) = match budget {
             Budget::Unbounded => (None, None),
             Budget::Total(total) => {
-                let (weights, experts) = split_budget(total, map, &index)?;
+                let (weights, experts) = split_budget(
+                    total,
+                    map,
+                    &index,
+                    slot_bytes,
+                    cfg.expert_used_count.unwrap_or(0),
+                )?;
                 (Some(weights), experts)
             }
             Budget::Split { weights, experts } => (weights, experts),
@@ -504,34 +548,28 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        // One expert of every mixture-of-experts layer has to fit whatever the
-        // device may hold of experts: no eviction can make room for an expert
-        // that is larger than the whole budget. The largest expert is also the
-        // size of a slot of the slab the experts live in, and every expert of
-        // the model is what a cache without a budget has to hold.
-        let mut slot_bytes = 0usize;
-        let mut all_expert_bytes = 0usize;
-        for (i, layer) in map.layers.iter().enumerate() {
-            let Some(moe) = &layer.moe else {
-                continue;
-            };
-            let gate_meta = index.get(&moe.gate_experts)?;
-            let up_meta = index.get(&moe.up_experts)?;
-            let down_meta = index.get(&moe.down_experts)?;
-            let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
-            // A slot holds one expert of this layer and starts on a boundary
-            // every projection of it can be read from.
-            let slot = align_up(
-                layout.total,
-                lcm(
-                    lcm(gate_meta.ty.type_size(), up_meta.ty.type_size()),
-                    down_meta.ty.type_size(),
-                ),
-            );
-            slot_bytes = slot_bytes.max(slot);
-            all_expert_bytes =
-                all_expert_bytes.saturating_add(slot.saturating_mul(cfg.expert_count.unwrap_or(0)));
-            if let Some(budget) = expert_budget {
+        // The experts one token routes to all have to be on the device at once:
+        // a forward pass takes a slot for each of them before it computes any of
+        // them, and a slab that holds fewer would have the weights of one
+        // overwritten by the next. So a budget that holds fewer slots than a
+        // token routes to is refused here, by name, instead of answering with
+        // the wrong numbers.
+        if let Some(budget) = expert_budget {
+            for (i, layer) in map.layers.iter().enumerate() {
+                let Some(moe) = &layer.moe else {
+                    continue;
+                };
+                let gate_meta = index.get(&moe.gate_experts)?;
+                let up_meta = index.get(&moe.up_experts)?;
+                let down_meta = index.get(&moe.down_experts)?;
+                let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
+                let slot = align_up(
+                    layout.total,
+                    lcm(
+                        lcm(gate_meta.ty.type_size(), up_meta.ty.type_size()),
+                        down_meta.ty.type_size(),
+                    ),
+                );
                 if slot > budget {
                     return Err(EngineError::WeightTooLarge {
                         name: format!("one expert of layer {i}"),
@@ -539,6 +577,16 @@ impl<B: Backend> Engine<B> {
                         budget,
                     });
                 }
+            }
+
+            let used = cfg.expert_used_count.unwrap_or(0);
+            let needed = slot_bytes.saturating_mul(used);
+            if needed > budget {
+                return Err(EngineError::WeightTooLarge {
+                    name: format!("the {used} experts one token routes to"),
+                    bytes: needed,
+                    budget,
+                });
             }
         }
 

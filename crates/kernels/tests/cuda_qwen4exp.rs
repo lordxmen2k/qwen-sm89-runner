@@ -1,0 +1,779 @@
+//! The qwen4exp operations on the CUDA backend.
+//!
+//! Every test here runs the same inputs through the device and through the
+//! CPU reference, and compares the two, so a test that passes says the
+//! device does what the host does. The CPU reference is the oracle: it is the
+//! implementation the trait documents.
+//!
+//! The tests need an NVIDIA GPU and the NVIDIA driver, so they are ignored
+//! by default and run with `cargo test -p kernels -- --ignored`.
+
+use kernels::{Backend, CpuBuf, CpuRefBackend, CudaBackend, KernelError, RopeParams};
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn read_f32(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn random_f32(n: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..n)
+        .map(|_| {
+            let u = (xorshift(&mut state) >> 40) as f32 / ((1u64 << 24) as f32);
+            u - 0.5
+        })
+        .collect()
+}
+
+fn cpu_f32(b: &CpuRefBackend, v: &[f32]) -> CpuBuf {
+    let mut buf = b.alloc(v.len() * 4).unwrap();
+    b.upload(&mut buf, &f32_bytes(v)).unwrap();
+    buf
+}
+
+fn cpu_read(b: &CpuRefBackend, buf: &CpuBuf) -> Vec<f32> {
+    let mut out = vec![0u8; buf.len()];
+    b.download(buf, &mut out).unwrap();
+    read_f32(&out)
+}
+
+fn cuda_read(g: &CudaBackend, buf: &kernels::CudaBuf) -> Vec<f32> {
+    g.sync_stream().unwrap();
+    let mut out = vec![0u8; buf.len()];
+    g.download_bytes(buf, &mut out).unwrap();
+    read_f32(&out)
+}
+
+fn assert_close(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        let tol = 1e-3 * w.abs().max(1.0);
+        assert!((g - w).abs() <= tol, "{label}[{i}]: got {g}, want {w}, tol {tol}");
+    }
+}
+
+/// A refusal is a refusal: the device must not read past the end of an
+/// allocation, and it must refuse the shapes the host reference refuses.
+fn refuses(label: &str, result: Result<(), KernelError>) {
+    match result {
+        Err(KernelError::BadSize { .. }) | Err(KernelError::Backend(_)) => {}
+        other => panic!("{label}: expected a refusal, got {other:?}"),
+    }
+}
+
+/// A hyper-connection normalises every stream on its own, so a stream that
+/// is large and a stream that is small come out of it with the same root
+/// mean square.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn rmsnorm_grouped_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+
+    // Two groups of three: the first is ten times the second.
+    let x = vec![10.0f32, 20.0, 30.0, 1.0, 2.0, 3.0];
+    let w = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mut want = c.alloc(x.len() * 4).unwrap();
+    c.rmsnorm_grouped(&cpu_f32(&c, &x), &cpu_f32(&c, &w), 2, 3, 0.0, &mut want)
+        .unwrap();
+    let mut got = g.alloc_bytes(x.len() * 4).unwrap();
+    g.rmsnorm_grouped(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        2,
+        3,
+        0.0,
+        &mut got,
+    )
+    .unwrap();
+    assert_close("rmsnorm_grouped small", &cuda_read(&g, &got), &cpu_read(&c, &want));
+
+    // A group wider than one block of threads, so the reduction inside a
+    // group runs over more elements than the block has threads.
+    let (groups, group_len) = (3usize, 300usize);
+    let x = random_f32(groups * group_len, 1101);
+    let w = random_f32(groups * group_len, 1102);
+    let mut want = c.alloc(groups * group_len * 4).unwrap();
+    c.rmsnorm_grouped(
+        &cpu_f32(&c, &x),
+        &cpu_f32(&c, &w),
+        groups,
+        group_len,
+        1e-6,
+        &mut want,
+    )
+    .unwrap();
+    let mut got = g.alloc_bytes(groups * group_len * 4).unwrap();
+    g.rmsnorm_grouped(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        groups,
+        group_len,
+        1e-6,
+        &mut got,
+    )
+    .unwrap();
+    assert_close(
+        "rmsnorm_grouped wide",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+}
+
+/// The gate of a hyper-connection mixer and of a gated delta net is the
+/// sigmoid of a projection, not the silu of one.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn sigmoid_mul_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let len = 777usize;
+    let x = random_f32(len, 1201);
+    let y = random_f32(len, 1202);
+
+    let mut want = c.alloc(len * 4).unwrap();
+    c.sigmoid_mul(&cpu_f32(&c, &x), &cpu_f32(&c, &y), len, &mut want)
+        .unwrap();
+    let mut got = g.alloc_bytes(len * 4).unwrap();
+    g.sigmoid_mul(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&y)).unwrap(),
+        len,
+        &mut got,
+    )
+    .unwrap();
+    assert_close("sigmoid_mul", &cuda_read(&g, &got), &cpu_read(&c, &want));
+}
+
+/// The low-rank projection of a hyper-connection mixer goes through a plain
+/// silu.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn silu_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let len = 777usize;
+    let x = random_f32(len, 1301);
+
+    let mut want = c.alloc(len * 4).unwrap();
+    c.silu(&cpu_f32(&c, &x), len, &mut want).unwrap();
+    let mut got = g.alloc_bytes(len * 4).unwrap();
+    g.silu(&g.upload_bytes(&f32_bytes(&x)).unwrap(), len, &mut got)
+        .unwrap();
+    assert_close("silu", &cuda_read(&g, &got), &cpu_read(&c, &want));
+}
+
+/// The injection weights of a hyper-connection are turned into scatter
+/// weights centred on one.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn sigmoid_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let len = 777usize;
+    let x = random_f32(len, 1401);
+
+    let mut want = c.alloc(len * 4).unwrap();
+    c.sigmoid(&cpu_f32(&c, &x), len, &mut want).unwrap();
+    let mut got = g.alloc_bytes(len * 4).unwrap();
+    g.sigmoid(&g.upload_bytes(&f32_bytes(&x)).unwrap(), len, &mut got)
+        .unwrap();
+    assert_close("sigmoid", &cuda_read(&g, &got), &cpu_read(&c, &want));
+}
+
+/// The mixed stream of a hyper-connection is the mean of the gated streams.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn stream_mean_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (streams, stream_len) = (3usize, 256usize);
+    let x = random_f32(streams * stream_len, 1501);
+
+    let mut want = c.alloc(stream_len * 4).unwrap();
+    c.stream_mean(&cpu_f32(&c, &x), streams, stream_len, &mut want)
+        .unwrap();
+    let mut got = g.alloc_bytes(stream_len * 4).unwrap();
+    g.stream_mean(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        streams,
+        stream_len,
+        &mut got,
+    )
+    .unwrap();
+    assert_close("stream_mean", &cuda_read(&g, &got), &cpu_read(&c, &want));
+}
+
+/// The combine of a hyper-connection adds the block output to every stream,
+/// each scaled by its own weight.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn stream_axpy_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (streams, stream_len) = (3usize, 200usize);
+    let residual = random_f32(streams * stream_len, 1601);
+    let block = random_f32(stream_len, 1602);
+    let w = random_f32(streams, 1603);
+
+    let mut want = cpu_f32(&c, &residual);
+    c.stream_axpy(
+        &mut want,
+        &cpu_f32(&c, &block),
+        &cpu_f32(&c, &w),
+        streams,
+        stream_len,
+    )
+    .unwrap();
+    let mut got = g.upload_bytes(&f32_bytes(&residual)).unwrap();
+    g.stream_axpy(
+        &mut got,
+        &g.upload_bytes(&f32_bytes(&block)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        streams,
+        stream_len,
+    )
+    .unwrap();
+    assert_close("stream_axpy", &cuda_read(&g, &got), &cpu_read(&c, &want));
+}
+
+/// A range copy moves exactly the elements it names, in both directions: the
+/// device copies the source range into a scratch buffer and the scratch into
+/// the destination, which is how the host reference keeps the semantics of a
+/// range that overlaps itself.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn copy_range_moves_exactly_the_elements_it_names() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let src = vec![1.0f32, 2.0, 3.0, 4.0, 5.0];
+
+    // A destination below the source.
+    let mut want = cpu_f32(&c, &[0.0; 5]);
+    c.copy_range(&cpu_f32(&c, &src), 1, &mut want, 3, 2).unwrap();
+    let mut got = g.upload_bytes(&f32_bytes(&[0.0; 5])).unwrap();
+    g.copy_range(
+        &g.upload_bytes(&f32_bytes(&src)).unwrap(),
+        1,
+        &mut got,
+        3,
+        2,
+    )
+    .unwrap();
+    assert_close("copy_range down", &cuda_read(&g, &got), &cpu_read(&c, &want));
+
+    // A destination above the source: the direction the host reads the other
+    // way round.
+    let mut want = cpu_f32(&c, &[0.0; 5]);
+    c.copy_range(&cpu_f32(&c, &src), 3, &mut want, 0, 2).unwrap();
+    let mut got = g.upload_bytes(&f32_bytes(&[0.0; 5])).unwrap();
+    g.copy_range(
+        &g.upload_bytes(&f32_bytes(&src)).unwrap(),
+        3,
+        &mut got,
+        0,
+        2,
+    )
+    .unwrap();
+    assert_close("copy_range up", &cuda_read(&g, &got), &cpu_read(&c, &want));
+
+    // A range that runs past the end of either buffer is refused.
+    let src_buf = g.upload_bytes(&f32_bytes(&src)).unwrap();
+    let mut dst = g.alloc_bytes(5 * 4).unwrap();
+    assert!(
+        g.copy_range(&src_buf, 4, &mut dst, 0, 2).is_err(),
+        "a range past the end of the source is refused"
+    );
+    assert!(
+        g.copy_range(&src_buf, 0, &mut dst, 4, 2).is_err(),
+        "a range past the end of the destination is refused"
+    );
+}
+
+/// The depthwise convolution of a gated delta net pairs the oldest sample of
+/// the window with the first tap and advances the rolling state.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn conv1d_depthwise_pairs_the_oldest_sample_with_the_first_tap() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (channels, taps) = (5usize, 4usize);
+    let history = taps - 1;
+    let state = random_f32(channels * history, 1701);
+    let x = random_f32(channels, 1702);
+    let kernel = random_f32(taps * channels, 1703);
+
+    let mut want_state = cpu_f32(&c, &state);
+    let mut want_out = c.alloc(channels * 4).unwrap();
+    c.conv1d_depthwise(
+        &mut want_state,
+        &cpu_f32(&c, &x),
+        &cpu_f32(&c, &kernel),
+        channels,
+        taps,
+        &mut want_out,
+    )
+    .unwrap();
+
+    let mut got_state = g.upload_bytes(&f32_bytes(&state)).unwrap();
+    let mut got_out = g.alloc_bytes(channels * 4).unwrap();
+    g.conv1d_depthwise(
+        &mut got_state,
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&kernel)).unwrap(),
+        channels,
+        taps,
+        &mut got_out,
+    )
+    .unwrap();
+
+    assert_close("conv1d_depthwise out", &cuda_read(&g, &got_out), &cpu_read(&c, &want_out));
+    assert_close(
+        "conv1d_depthwise state",
+        &cuda_read(&g, &got_state),
+        &cpu_read(&c, &want_state),
+    );
+}
+
+/// One step of the gated delta rule: the decay, the prediction, the error,
+/// the correction along the key and the scaled output.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gdn_delta_rule_matches_the_cpu_reference() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (k_heads, v_heads, head_dim) = (2usize, 4usize, 8usize);
+    let q = random_f32(k_heads * head_dim, 1801);
+    let k = random_f32(k_heads * head_dim, 1802);
+    let v = random_f32(v_heads * head_dim, 1803);
+    let gate = random_f32(v_heads, 1804);
+    let beta = random_f32(v_heads, 1805);
+    let state = random_f32(v_heads * head_dim * head_dim, 1806);
+
+    let mut want_state = cpu_f32(&c, &state);
+    let mut want_out = c.alloc(v_heads * head_dim * 4).unwrap();
+    c.gdn_delta_rule(
+        &cpu_f32(&c, &q),
+        &cpu_f32(&c, &k),
+        &cpu_f32(&c, &v),
+        &cpu_f32(&c, &gate),
+        &cpu_f32(&c, &beta),
+        &mut want_state,
+        k_heads,
+        v_heads,
+        head_dim,
+        &mut want_out,
+    )
+    .unwrap();
+
+    let mut got_state = g.upload_bytes(&f32_bytes(&state)).unwrap();
+    let mut got_out = g.alloc_bytes(v_heads * head_dim * 4).unwrap();
+    g.gdn_delta_rule(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&k)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&v)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&gate)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&beta)).unwrap(),
+        &mut got_state,
+        k_heads,
+        v_heads,
+        head_dim,
+        &mut got_out,
+    )
+    .unwrap();
+
+    assert_close("gdn_delta_rule out", &cuda_read(&g, &got_out), &cpu_read(&c, &want_out));
+    assert_close(
+        "gdn_delta_rule state",
+        &cuda_read(&g, &got_state),
+        &cpu_read(&c, &want_state),
+    );
+}
+
+/// A value head reads the key head at its own index modulo the key heads, so
+/// the value heads 0 and 2 of four read key head 0 and the heads 1 and 3 read
+/// key head 1.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_value_head_reads_the_key_head_at_its_index_modulo_the_key_heads() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let head_dim = 2usize;
+    let q = vec![1.0f32, 0.0, 0.0, 2.0];
+    let k = vec![1.0f32, 0.0, 0.0, 1.0];
+    let v = vec![1.0f32, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+    let gate = vec![1.0f32; 4];
+    let beta = vec![1.0f32; 4];
+
+    let mut want_state = cpu_f32(&c, &[0.0; 16]);
+    let mut want_out = c.alloc(8 * 4).unwrap();
+    c.gdn_delta_rule(
+        &cpu_f32(&c, &q),
+        &cpu_f32(&c, &k),
+        &cpu_f32(&c, &v),
+        &cpu_f32(&c, &gate),
+        &cpu_f32(&c, &beta),
+        &mut want_state,
+        2,
+        4,
+        head_dim,
+        &mut want_out,
+    )
+    .unwrap();
+
+    let mut got_state = g.upload_bytes(&f32_bytes(&[0.0f32; 16])).unwrap();
+    let mut got_out = g.alloc_bytes(8 * 4).unwrap();
+    g.gdn_delta_rule(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&k)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&v)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&gate)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&beta)).unwrap(),
+        &mut got_state,
+        2,
+        4,
+        head_dim,
+        &mut got_out,
+    )
+    .unwrap();
+
+    assert_close("gdn key head out", &cuda_read(&g, &got_out), &cpu_read(&c, &want_out));
+    assert_close(
+        "gdn key head state",
+        &cuda_read(&g, &got_state),
+        &cpu_read(&c, &want_state),
+    );
+}
+
+/// IMROPE for a text token takes the position of the sequence on the first
+/// three axes and zero on the fourth, so the pairs of the fourth section are
+/// left alone and the others are rotated exactly as NeoX rotates them.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn rope_imrope_leaves_the_fourth_section_alone() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let x = vec![1.0f32, 0.0, 0.0, 1.0, 5.0, 6.0, 7.0, 8.0];
+    let p = RopeParams {
+        heads: 1,
+        head_dim: 8,
+        rope_dim: 4,
+        pos: 1,
+        base: 10_000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+
+    let mut want = cpu_f32(&c, &x);
+    c.rope_imrope(&mut want, p, [1, 1, 0, 0]).unwrap();
+    let mut got = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    g.rope_imrope(&mut got, p, [1, 1, 0, 0]).unwrap();
+    assert_close("rope_imrope", &cuda_read(&g, &got), &cpu_read(&c, &want));
+
+    // A section layout that puts one pair on the first axis and one on the
+    // fourth.
+    let p = RopeParams {
+        heads: 1,
+        head_dim: 4,
+        rope_dim: 4,
+        pos: 7,
+        base: 10_000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+    let x = vec![1.0f32, 0.0, 0.0, 1.0];
+    let mut want = cpu_f32(&c, &x);
+    c.rope_imrope(&mut want, p, [1, 0, 0, 1]).unwrap();
+    let mut got = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    g.rope_imrope(&mut got, p, [1, 0, 0, 1]).unwrap();
+    assert_close("rope_imrope fourth section", &cuda_read(&g, &got), &cpu_read(&c, &want));
+
+    // A negative section is refused, as it is on the host.
+    let mut got = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    assert!(
+        g.rope_imrope(&mut got, p, [-1, 0, 0, 1]).is_err(),
+        "a negative section is refused"
+    );
+}
+
+/// The lightning indexer of a sparse attention sums the rectified dot product
+/// of every head, unweighted, and scales the sum by the reciprocal of the
+/// square root of the head width.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn indexer_score_is_the_rectified_sum_over_the_heads() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (heads, head_dim, pools) = (4usize, 16usize, 33usize);
+    let q = random_f32(heads * head_dim, 1901);
+    let pooled = random_f32(pools * head_dim, 1902);
+
+    let mut want = c.alloc(pools * 4).unwrap();
+    c.indexer_score(&cpu_f32(&c, &q), &cpu_f32(&c, &pooled), heads, head_dim, pools, &mut want)
+        .unwrap();
+    let mut got = g.alloc_bytes(pools * 4).unwrap();
+    g.indexer_score(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&pooled)).unwrap(),
+        heads,
+        head_dim,
+        pools,
+        &mut got,
+    )
+    .unwrap();
+    assert_close("indexer_score", &cuda_read(&g, &got), &cpu_read(&c, &want));
+}
+
+/// A pooled key that is not there yet is invisible, and an invisible score is
+/// minus infinity so that no selection can pick it.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn an_invisible_pool_scores_minus_infinity() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (heads, head_dim, pools) = (2usize, 8usize, 5usize);
+    let q = random_f32(heads * head_dim, 2001);
+    let pooled = random_f32(pools * head_dim, 2002);
+    let visible: Vec<bool> = (0..pools).map(|p| p % 2 == 0).collect();
+
+    let mut want = c.alloc(pools * 4).unwrap();
+    c.indexer_score_masked(
+        &cpu_f32(&c, &q),
+        &cpu_f32(&c, &pooled),
+        &visible,
+        heads,
+        head_dim,
+        pools,
+        &mut want,
+    )
+    .unwrap();
+    let mut got = g.alloc_bytes(pools * 4).unwrap();
+    g.indexer_score_masked(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&pooled)).unwrap(),
+        &visible,
+        heads,
+        head_dim,
+        pools,
+        &mut got,
+    )
+    .unwrap();
+
+    let got = cuda_read(&g, &got);
+    let want = cpu_read(&c, &want);
+    assert_eq!(got.len(), want.len(), "indexer_score_masked: length mismatch");
+    for (p, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        if visible[p] {
+            let tol = 1e-3 * w.abs().max(1.0);
+            assert!(
+                (g - w).abs() <= tol,
+                "indexer_score_masked[{p}]: got {g}, want {w}, tol {tol}"
+            );
+        } else {
+            assert!(
+                *g == f32::NEG_INFINITY,
+                "indexer_score_masked[{p}]: an invisible pool is minus infinity, got {g}"
+            );
+        }
+    }
+}
+
+/// The device refuses exactly what the host reference refuses: a buffer that
+/// is too small, a head count of zero, a value head count that does not
+/// divide into the key heads, a kernel with no taps, a mask that is too
+/// short and a section that is negative.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn the_qwen4exp_ops_refuse_what_the_reference_refuses() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let len = 64usize;
+
+    let dev_short = g.upload_bytes(&f32_bytes(&random_f32(len - 1, 2101))).unwrap();
+    let dev_full = g.upload_bytes(&f32_bytes(&random_f32(len, 2102))).unwrap();
+    let dev_tiny = g.alloc_bytes(2).unwrap();
+    let mut dev_out = g.alloc_bytes(len * 4).unwrap();
+    let mut dev_out2 = g.alloc_bytes(len * 4).unwrap();
+    let mut dev_short_out = g.alloc_bytes((len - 1) * 4).unwrap();
+
+    let mut cpu_short = c.alloc((len - 1) * 4).unwrap();
+    c.upload(&mut cpu_short, &f32_bytes(&random_f32(len - 1, 2101)))
+        .unwrap();
+    let mut cpu_full = c.alloc(len * 4).unwrap();
+    c.upload(&mut cpu_full, &f32_bytes(&random_f32(len, 2102)))
+        .unwrap();
+    let mut cpu_out = c.alloc(len * 4).unwrap();
+
+    // rmsnorm_grouped: a group that does not fit in x, in the weight or in
+    // the output.
+    assert!(
+        c.rmsnorm_grouped(&cpu_short, &cpu_full, 1, len, 1e-6, &mut cpu_out)
+            .is_err(),
+        "the reference refuses a short x"
+    );
+    refuses(
+        "rmsnorm_grouped x",
+        g.rmsnorm_grouped(&dev_short, &dev_full, 1, len, 1e-6, &mut dev_out),
+    );
+    refuses(
+        "rmsnorm_grouped weight",
+        g.rmsnorm_grouped(&dev_full, &dev_short, 1, len, 1e-6, &mut dev_out),
+    );
+    refuses(
+        "rmsnorm_grouped out",
+        g.rmsnorm_grouped(&dev_full, &dev_full, 1, len, 1e-6, &mut dev_short_out),
+    );
+
+    // sigmoid_mul, silu and sigmoid.
+    refuses(
+        "sigmoid_mul x",
+        g.sigmoid_mul(&dev_short, &dev_full, len, &mut dev_out),
+    );
+    refuses(
+        "sigmoid_mul out",
+        g.sigmoid_mul(&dev_full, &dev_full, len, &mut dev_short_out),
+    );
+    refuses("silu x", g.silu(&dev_short, len, &mut dev_out));
+    refuses("silu out", g.silu(&dev_full, len, &mut dev_short_out));
+    refuses("sigmoid x", g.sigmoid(&dev_short, len, &mut dev_out));
+    refuses("sigmoid out", g.sigmoid(&dev_full, len, &mut dev_short_out));
+
+    // stream_mean and stream_axpy.
+    refuses(
+        "stream_mean x",
+        g.stream_mean(&dev_short, 1, len, &mut dev_out),
+    );
+    refuses(
+        "stream_mean out",
+        g.stream_mean(&dev_full, 1, len, &mut dev_short_out),
+    );
+    refuses(
+        "stream_axpy residual",
+        g.stream_axpy(&mut dev_short_out, &dev_full, &dev_full, 1, len),
+    );
+    refuses(
+        "stream_axpy block",
+        g.stream_axpy(&mut dev_out, &dev_short, &dev_full, 1, len),
+    );
+    refuses(
+        "stream_axpy w",
+        g.stream_axpy(&mut dev_out, &dev_full, &dev_tiny, 1, len),
+    );
+
+    // conv1d_depthwise: a kernel with no taps convolves nothing, and a
+    // state that does not hold the window is refused.
+    refuses(
+        "conv1d_depthwise taps",
+        g.conv1d_depthwise(&mut dev_out2, &dev_full, &dev_full, 2, 0, &mut dev_out),
+    );
+    refuses(
+        "conv1d_depthwise state",
+        g.conv1d_depthwise(&mut dev_short_out, &dev_full, &dev_full, 32, 4, &mut dev_out),
+    );
+
+    // gdn_delta_rule: a head count of zero is not a layer, value heads that
+    // do not divide into key heads are refused, and a state that does not
+    // hold the matrices of every head is refused.
+    refuses(
+        "gdn_delta_rule heads",
+        g.gdn_delta_rule(
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &mut dev_out2,
+            0,
+            1,
+            1,
+            &mut dev_out,
+        ),
+    );
+    refuses(
+        "gdn_delta_rule divide",
+        g.gdn_delta_rule(
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &mut dev_out2,
+            2,
+            3,
+            1,
+            &mut dev_out,
+        ),
+    );
+    refuses(
+        "gdn_delta_rule state",
+        g.gdn_delta_rule(
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &dev_full,
+            &mut dev_out2,
+            1,
+            2,
+            8,
+            &mut dev_out,
+        ),
+    );
+
+    // rope_imrope: a negative section is refused, as it is on the host.
+    let p = RopeParams {
+        heads: 1,
+        head_dim: 4,
+        rope_dim: 4,
+        pos: 7,
+        base: 10_000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+    let mut cpu_rope = cpu_f32(&c, &[1.0, 0.0, 0.0, 1.0]);
+    assert!(
+        c.rope_imrope(&mut cpu_rope, p, [-1, 0, 0, 1]).is_err(),
+        "the reference refuses a negative section"
+    );
+    refuses(
+        "rope_imrope section",
+        g.rope_imrope(&mut dev_out, p, [-1, 0, 0, 1]),
+    );
+
+    // indexer_score: a head width of zero scores nothing, and a query that
+    // does not hold the heads is refused.
+    refuses(
+        "indexer_score head width",
+        g.indexer_score(&dev_full, &dev_full, 1, 0, 1, &mut dev_out),
+    );
+    refuses(
+        "indexer_score q",
+        g.indexer_score(&dev_short, &dev_full, 1, len, 1, &mut dev_out),
+    );
+    refuses(
+        "indexer_score_masked mask",
+        g.indexer_score_masked(
+            &dev_full,
+            &dev_full,
+            &[true],
+            1,
+            4,
+            4,
+            &mut dev_out,
+        ),
+    );
+}

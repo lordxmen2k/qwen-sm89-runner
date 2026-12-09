@@ -926,7 +926,15 @@ fn detects_the_real_35b_mixture_of_experts_model() {
     assert_eq!(detection.facts.head_count_kv, Some(2));
     assert_eq!(detection.facts.vocab_size, Some(248_320));
     assert!(detection.contradictions.is_empty());
-    assert!(!detection.can_run());
+    // This build runs the architecture.  Until the qwen4exp forward pass was
+    // written the model was refused, and that refusal is what this test used
+    // to check; a refusal now is a regression.
+    assert!(
+        detection.can_run(),
+        "the model is refused: {:?}",
+        detection.refusal_reason()
+    );
+    assert_eq!(detection.refusal_reason(), None);
 
     match &detection.kind {
         ModelKind::Hybrid {
@@ -936,7 +944,13 @@ fn detects_the_real_35b_mixture_of_experts_model() {
             experts,
         } => {
             assert_eq!(other_block_kind, "ssm");
-            assert_eq!(*attention_blocks, Some(11));
+            // The file holds 41 blocks: the 40 layers of the trunk and the
+            // prediction head.  The head carries `recurrent_layers[40] =
+            // false`, which is not the flag of a layer a forward pass reads,
+            // so the counts are over the 40 layers of the trunk: attention at
+            // 3, 7, ... 39 and a gated delta net in the other 30.  The 30
+            // blocks that carry `ssm_` tensors are exactly those.
+            assert_eq!(*attention_blocks, Some(10));
             assert_eq!(*other_blocks, Some(30));
             let experts = experts.expect("the experts");
             assert_eq!(experts.expert_count, Some(256));

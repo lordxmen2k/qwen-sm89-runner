@@ -105,6 +105,83 @@ fn a_load_and_a_call_produce_one_trace_with_the_documented_events() {
 }
 
 #[test]
+fn a_qwen4exp_model_loads_and_answers_a_call() {
+    // The architecture this build refused until its forward pass existed: the
+    // detector knows every tensor of it, and the load has to reach an engine
+    // and produce tokens.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen4exp.gguf");
+    std::fs::write(&path, testutil::qwen4exp_fixture_with_tokenizer(11)).unwrap();
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load(&path.to_string_lossy());
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. }))
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "the qwen4exp fixture must load: {events:?}"
+    );
+
+    let arch = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::OpenFinished { arch, .. } => Some(arch.clone()),
+            _ => None,
+        })
+        .expect("the trace names the architecture");
+    assert_eq!(arch, "qwen4exp");
+    assert!(
+        events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. })),
+        "an engine is ready: {events:?}"
+    );
+    // The plan says what the engine keeps outside the device, because this
+    // architecture keeps its cache there.
+    assert!(
+        note(&events, "system memory").is_some(),
+        "the trace says where the cache lives: {events:?}"
+    );
+
+    rt.call(
+        handle.id(),
+        "hello",
+        CallParams {
+            ctx: Some(64),
+            max_tokens: Some(4),
+            ..CallParams::default()
+        },
+    )
+    .unwrap();
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+            || e.iter()
+                .any(|x| matches!(x.kind, EventKind::CallFailed { .. }))
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::CallFailed { .. })),
+        "the call must finish: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::Token { .. })),
+        "the call produced tokens: {events:?}"
+    );
+
+    rt.shutdown();
+}
+
+#[test]
 fn a_call_for_a_trace_that_does_not_exist_is_refused() {
     let rt = Runtime::new();
     let err = rt

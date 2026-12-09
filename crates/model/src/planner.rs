@@ -3,6 +3,7 @@ use quant::byte_len;
 
 use crate::config::ArchConfig;
 use crate::error::ModelError;
+use crate::qwen4exp::{Qwen4ExpConfig, Qwen4ExpMap};
 
 const CONTEXT_ALLOWANCE: usize = 512 * 1024 * 1024;
 const MIN_RESERVE: usize = 256 * 1024 * 1024;
@@ -274,5 +275,232 @@ pub fn plan(
         total_bytes,
         fits,
         max_ctx_that_fits,
+    })
+}
+
+/// The memory a qwen4exp model needs, with the cache of its engine apart.
+///
+/// The engine of this architecture does not keep its cache where a classic
+/// engine keeps one. A sparse attention reads only the cells its indexer kept,
+/// so the keys and the values stay in system memory and only the pooled
+/// indexer keys are buffers of the device. The table of the n-gram embedding is
+/// never moved at all: it is read row by row out of the mapped file, because it
+/// is larger than the memory of the machine.
+///
+/// So this says three things: what the device has to hold, what the engine
+/// keeps in system memory beside it, and how large the table is that is read
+/// from the file.
+#[derive(Debug, Clone)]
+pub struct Qwen4ExpPlan {
+    /// What the device buffers hold: the weights that can live there, the
+    /// pooled indexer keys and the activations.
+    pub device: MemoryPlan,
+    /// The bytes the engine keeps in system memory beside the device.
+    pub host_bytes: usize,
+    /// The bytes of the n-gram table, which is read from the file and is never
+    /// held whole in memory.
+    pub table_bytes: usize,
+    /// The memory the device plan was measured against.
+    pub available_bytes: usize,
+    /// What one more token costs, as the plan computes it at this context.
+    pub per_token_bytes: usize,
+}
+
+impl Qwen4ExpPlan {
+    /// The plan of a backend whose buffers are system memory.
+    ///
+    /// The CPU reference backend keeps its buffers in system memory, so the
+    /// cache of the engine sits in the memory this plan is measured against
+    /// and has to be counted with everything else. A card holds neither.
+    pub fn shared_memory(&self) -> MemoryPlan {
+        let mut plan = self.device.clone();
+        plan.kv_bytes = plan.kv_bytes.saturating_add(self.host_bytes);
+        plan.total_bytes = plan.total_bytes.saturating_add(self.host_bytes);
+        plan.fits = plan.total_bytes <= self.available_bytes;
+        let fixed = plan.total_bytes.saturating_sub(plan.kv_bytes);
+        plan.max_ctx_that_fits = if fixed > self.available_bytes {
+            None
+        } else {
+            Some((self.available_bytes - fixed) / self.per_token_bytes.max(1))
+        };
+        plan
+    }
+}
+
+/// The block a tensor belongs to, when its name says one.
+fn block_of(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let end = rest.find('.')?;
+    rest[..end].parse().ok()
+}
+
+/// The bytes of device buffers a forward pass allocates beside the weights and
+/// the cache.
+///
+/// This mirrors what `Qwen4ExpEngine::build` allocates, and a test in the
+/// engine crate holds the two together: the plan of a model is never below
+/// what its engine really takes. An estimate that is too low is a plan that
+/// promises room the machine has not got.
+fn qwen4exp_activation_bytes(cfg: &Qwen4ExpConfig) -> usize {
+    let h = cfg.embedding_length;
+    let hc = cfg.hc_count;
+    let hc_dim = cfg.hc_dim();
+    let low_rank = cfg.hc_low_rank;
+    let key_dim = cfg.key_dim();
+    let value_dim = cfg.value_dim();
+    let conv_dim = cfg.conv_dim();
+    let state = cfg.ssm_state;
+    let v_heads = cfg.ssm_dt_rank;
+    let head_dim = cfg.key_length;
+    let heads = cfg.head_count;
+    let kv_heads = cfg.head_count_kv;
+    let idx_dim = cfg.indexer_dim;
+    let idx_heads = cfg.indexer_heads;
+    let taps = cfg.ssm_conv_kernel;
+    let ple_dim = cfg.ple_head_dim.max(1);
+    let ple_heads = cfg.ple_heads.max(1);
+    let used = cfg.expert_used_count.max(1);
+    let width = cfg.expert_ffn_length.max(1);
+    let shared = cfg.shared_expert_ffn_length.max(1);
+
+    // The buffers one forward pass reads and writes.
+    let scratch = hc_dim
+        + 2 * h
+        + hc
+        + (conv_dim + value_dim)
+        + 4 * v_heads
+        + 3 * conv_dim
+        + 4 * key_dim
+        + 4 * value_dim
+        + 2 * head_dim * heads
+        + 2 * head_dim * heads
+        + 2 * head_dim * kv_heads
+        + head_dim * heads
+        + 2 * idx_dim
+        + idx_dim * idx_heads
+        + ple_dim * ple_heads
+        + 6 * hc_dim
+        + h
+        + hc
+        + cfg.vocab_size
+        + state;
+
+    // The buffers of the hyper-connection mixer.
+    let mixer = 3 * hc_dim + 2 * (low_rank + hc) + 2 * low_rank + 3 * hc + h;
+
+    // The buffers of the mixture of experts.
+    let experts = cfg.expert_count.max(1) + 3 * shared + 2 * h + 1 + 3 * used * width + used * h + used;
+
+    // The state every linear layer keeps: the history of its convolution, the
+    // kernel of that convolution once it is decoded, and one matrix per value
+    // head.
+    let mut states = 0usize;
+    for layer in 0..cfg.trunk_layers {
+        if cfg.is_recurrent(layer) {
+            let per_layer = (taps.saturating_sub(1) + taps) * conv_dim + v_heads * state * state;
+            states = states.saturating_add(per_layer);
+        }
+    }
+
+    (scratch + mixer + experts + states) * 4
+}
+
+/// The bytes of device buffers that grow with the context: the pooled keys of
+/// every attention layer and the scores the indexer writes over them.
+fn qwen4exp_cache_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
+    let kpool = cfg.indexer_kpool.max(1);
+    let max_pools = ctx / kpool + 1;
+    let mut attention_layers = 0usize;
+    for layer in 0..cfg.trunk_layers {
+        if !cfg.is_recurrent(layer) {
+            attention_layers += 1;
+        }
+    }
+    (attention_layers * max_pools * cfg.indexer_dim + max_pools) * 4
+}
+
+/// The bytes the engine keeps in system memory beside the device: the keys, the
+/// values and the raw indexer keys of every attention layer, the window of the
+/// n-gram embedding and the tokens that window reads.
+fn qwen4exp_host_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
+    let head_dim = cfg.key_length;
+    let per_cell = 2 * cfg.head_count_kv * head_dim + cfg.indexer_dim;
+    let mut attention_layers = 0usize;
+    for layer in 0..cfg.trunk_layers {
+        if !cfg.is_recurrent(layer) {
+            attention_layers += 1;
+        }
+    }
+    let cache = attention_layers * ctx * per_cell;
+    let window = if cfg.ple_layer.is_some() {
+        cfg.ple_conv_kernel.saturating_sub(1) * cfg.ple_ngram * cfg.hc_dim()
+    } else {
+        0
+    };
+    // The tokens are 32-bit, not floats.
+    (cache + window) * 4 + ctx * 4
+}
+
+/// The memory a qwen4exp model needs at `ctx` on a device with `available`
+/// bytes free.
+///
+/// The weights counted here are the ones a forward pass can move onto a
+/// device: the table of the n-gram embedding is not one of them, and neither
+/// are the blocks of a prediction head the forward pass does not read.
+pub fn plan_qwen4exp(
+    model: &GgufModel,
+    cfg: &Qwen4ExpConfig,
+    map: &Qwen4ExpMap,
+    ctx: usize,
+    available: usize,
+) -> Result<Qwen4ExpPlan, ModelError> {
+    let mut weights_bytes = 0usize;
+    let mut table_bytes = 0usize;
+    for tensor in model.tensors()? {
+        let name = tensor.info.name.as_str();
+        let bytes = byte_len(tensor.info.ggml_type, tensor.info.element_count()).unwrap_or(0);
+        if map.per_layer_token_embd.as_deref() == Some(name) {
+            table_bytes = bytes;
+        } else if block_of(name).is_some_and(|block| block >= cfg.trunk_layers) {
+            // A block of the prediction head is never read, so it never takes
+            // room on a device.
+        } else {
+            weights_bytes = weights_bytes.saturating_add(bytes);
+        }
+    }
+
+    let kv_bytes = qwen4exp_cache_bytes(cfg, ctx);
+    let activation_bytes = qwen4exp_activation_bytes(cfg);
+    let host_bytes = qwen4exp_host_bytes(cfg, ctx);
+
+    let reserve_bytes = MIN_RESERVE.max(available / 20);
+    let fixed = weights_bytes + activation_bytes + CONTEXT_ALLOWANCE + reserve_bytes;
+    let total_bytes = fixed + kv_bytes;
+    let fits = total_bytes <= available;
+    // One more token costs what the cache costs per token at this context: the
+    // pooled keys of an indexer grow with the context, so this is the rate
+    // here and not a constant of the architecture.
+    let per_token_bytes = kv_bytes.div_ceil(ctx.max(1));
+    let max_ctx_that_fits = if fixed > available {
+        None
+    } else {
+        Some((available - fixed) / per_token_bytes.max(1))
+    };
+
+    Ok(Qwen4ExpPlan {
+        device: MemoryPlan {
+            weights_bytes,
+            kv_bytes,
+            activation_bytes,
+            context_allowance_bytes: CONTEXT_ALLOWANCE,
+            reserve_bytes,
+            total_bytes,
+            fits,
+            max_ctx_that_fits,
+        },
+        host_bytes,
+        table_bytes,
+        available_bytes: available,
+        per_token_bytes,
     })
 }

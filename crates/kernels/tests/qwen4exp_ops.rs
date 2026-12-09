@@ -227,36 +227,59 @@ fn one_step_of_the_delta_rule_matches_the_definition() {
     // S[d][e] += delta[d] * k[e]
     //   S[0] = [0.5 + 0, 1.0 + 1.0] = [0.5, 2.0]
     //   S[1] = [1.5 + 0, 2.0 + 2.0] = [1.5, 4.0]
-    // output[d] = sum_e S[d][e] * q[e]
-    //   o[0] = 0.5*1 + 2.0*0 = 0.5 ; o[1] = 1.5
-    close(&read_f32(&b, &out), &[0.5, 1.5]);
+    // output[d] = sum_e S[d][e] * q[e] * 1/sqrt(head_dim)
+    //   o[0] = (0.5*1 + 2.0*0) / sqrt(2) = 0.5 / sqrt(2)
+    //   o[1] = (1.5*1 + 4.0*0) / sqrt(2) = 1.5 / sqrt(2)
+    // The scale is the one the reference op applies to its output; the state
+    // is not scaled.
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    close(&read_f32(&b, &out), &[0.5 * scale, 1.5 * scale]);
     close(&read_f32(&b, &state), &[0.5, 2.0, 1.5, 4.0]);
 }
 
-/// A value head reads the key head of its group, so two value heads sharing
-/// one key head see the same key.
+/// A value head reads the key head at its own index modulo the key heads, as
+/// the reference op does: with two key heads and four value heads, value heads
+/// 0 and 2 read key head 0 and value heads 1 and 3 read key head 1.  Reading
+/// the key head of a *group* instead -- heads 0 and 1 from key head 0 -- is the
+/// mistake this pins.
 #[test]
-fn the_value_heads_of_a_group_share_their_key_head() {
+fn a_value_head_reads_the_key_head_at_its_index_modulo_the_key_heads() {
     let b = CpuRefBackend::new();
     let head_dim = 2usize;
-    // One key head, two value heads.
-    let q = f32_buf(&b, &[1.0, 0.0]);
-    let k = f32_buf(&b, &[1.0, 0.0]);
-    let v = f32_buf(&b, &[1.0, 1.0, 5.0, 5.0]);
-    let gate = f32_buf(&b, &[1.0, 1.0]);
-    let beta = f32_buf(&b, &[1.0, 1.0]);
-    let mut state = f32_buf(&b, &[0.0; 8]);
-    let mut out = b.alloc(4 * 4).unwrap();
+    // Two key heads: key head 0 is (1, 0) and key head 1 is (0, 1).  The query
+    // of head 0 is (1, 0) and of head 1 is (0, 2), so the dot of a key with its
+    // own query is 1 for head 0 and 2 for head 1.
+    let q = f32_buf(&b, &[1.0, 0.0, 0.0, 2.0]);
+    let k = f32_buf(&b, &[1.0, 0.0, 0.0, 1.0]);
+    // Four value heads, each of width two.
+    let v = f32_buf(&b, &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
+    let gate = f32_buf(&b, &[1.0, 1.0, 1.0, 1.0]);
+    let beta = f32_buf(&b, &[1.0, 1.0, 1.0, 1.0]);
+    let mut state = f32_buf(&b, &[0.0; 16]);
+    let mut out = b.alloc(8 * 4).unwrap();
 
     b.gdn_delta_rule(
-        &q, &k, &v, &gate, &beta, &mut state, 1, 2, head_dim, &mut out,
+        &q, &k, &v, &gate, &beta, &mut state, 2, 4, head_dim, &mut out,
     )
     .unwrap();
 
     // Every head starts at zero, so the prediction is zero and the delta is
-    // the value itself; the key is (1, 0), so each state row becomes
-    // (v[d], 0) and the output is v[d] * q[0] = v[d].
-    close(&read_f32(&b, &out), &[1.0, 1.0, 5.0, 5.0]);
+    // the value itself; the output is v[d] * (k . q) of its own key head,
+    // scaled by 1/sqrt(head_dim).
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    close(
+        &read_f32(&b, &out),
+        &[
+            1.0 * scale,
+            1.0 * scale, // head 0 reads key head 0: dot 1
+            4.0 * scale,
+            4.0 * scale, // head 1 reads key head 1: dot 2
+            3.0 * scale,
+            3.0 * scale, // head 2 reads key head 0: dot 1
+            8.0 * scale,
+            8.0 * scale, // head 3 reads key head 1: dot 2
+        ],
+    );
 }
 
 /// IMROPE for a text token takes the position of the sequence on the first

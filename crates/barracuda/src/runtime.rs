@@ -13,11 +13,13 @@ use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
 use engine::{sample_greedy, sample_top_k_top_p, Engine, EngineError, Rng};
+use engine::qwen4exp_model::Qwen4ExpEngine;
 use gguf::GgufModel;
 use kernels::{Backend, CpuRefBackend, CudaBackend};
 use model::detect::{detect_model, detect_path, Detection};
 use model::{
-    overage_note, plan, reserve_note, validate, ArchConfig, LayerMap, MachineMemory, OsReserve,
+    overage_note, plan, plan_qwen4exp, reserve_note, validate, validate_qwen4exp, ArchConfig,
+    LayerMap, MachineMemory, MemoryPlan, ModelError, OsReserve, Qwen4ExpConfig, Qwen4ExpMap,
     RunMode,
 };
 use quant::GgmlType;
@@ -1220,20 +1222,32 @@ impl Worker {
             });
             return Err(LoadFailure::Reported(reason));
         }
-        let cfg = ArchConfig::from_detected(model.metadata(), &model, &detection)
-            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
-        let map = validate(&model, &cfg).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        // A qwen4exp model is not described by the configuration of a classic
+        // transformer, so it is read through its own; every other architecture
+        // this build runs is read through the classic one.
+        let arch = if detection.architecture.as_deref() == Some(model::qwen4exp::ARCH) {
+            let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model)
+                .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+            let map = validate_qwen4exp(&model, &cfg)
+                .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+            Arch::Qwen4Exp { cfg, map }
+        } else {
+            let cfg = ArchConfig::from_detected(model.metadata(), &model, &detection)
+                .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+            let map = validate(&model, &cfg).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+            Arch::Classic { cfg, map }
+        };
         let tok = Tokenizer::from_metadata(model.metadata())
             .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         let quantisation = dominant_quantisation(&model);
         self.handle.emit(EventKind::OpenFinished {
-            arch: cfg.arch.clone(),
-            layers: cfg.block_count as u32,
+            arch: arch.name().to_string(),
+            layers: arch.blocks(),
             quantisation: quantisation.clone(),
             bytes,
         });
         self.record(|report| {
-            report.architecture = Some(cfg.arch.clone());
+            report.architecture = Some(arch.name().to_string());
             report.quantisation = Some(quantisation.clone());
         });
 
@@ -1248,13 +1262,25 @@ impl Worker {
             .find(|backend| self.policy.allows(*backend))
             .unwrap_or(BackendChoice::CpuRef);
         let available = tuning::budget(&hardware, preferred, reserve);
-        let memory = plan(&model, &cfg, tuning::ATTENTION_POSITION_CAP, available)
+        let memory = arch
+            .plan(
+                &model,
+                tuning::ATTENTION_POSITION_CAP,
+                available,
+                preferred,
+            )
             .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         self.handle.emit(EventKind::PlanComputed {
             total_bytes: memory.total_bytes as u64,
             fits: memory.fits,
             max_ctx: memory.max_ctx_that_fits,
         });
+        // A model that keeps part of itself outside the device says so, so a
+        // reader of the trace can tell a small device footprint from a small
+        // memory footprint.
+        if let Some(text) = arch.memory_note(&model, tuning::ATTENTION_POSITION_CAP) {
+            self.handle.emit(EventKind::Note { text });
+        }
         self.handle.emit(EventKind::ProbeFinished {
             summary: hardware.summary(),
         });
@@ -1316,11 +1342,11 @@ impl Worker {
             });
         }
         let plan_for = |backend: BackendChoice, ctx: usize| {
-            plan(
+            arch.plan(
                 &model,
-                &cfg,
                 ctx,
                 tuning::budget(&hardware, backend, reserve),
+                backend,
             )
             .ok()
         };
@@ -1352,7 +1378,7 @@ impl Worker {
             .filter(|candidate| candidate.backend == BackendChoice::Cuda)
             .filter(|_| anything_fits)
         {
-            measure_candidate(candidate, &model, &cfg, &map, &tok, &self.handle);
+            measure_candidate(candidate, &model, &arch, &tok, &self.handle);
         }
 
         // The CPU reference candidates are measured only when no CUDA
@@ -1368,7 +1394,7 @@ impl Worker {
                 .iter_mut()
                 .filter(|candidate| candidate.backend == BackendChoice::CpuRef)
             {
-                measure_candidate(candidate, &model, &cfg, &map, &tok, &self.handle);
+                measure_candidate(candidate, &model, &arch, &tok, &self.handle);
             }
         } else {
             let reason = tuning::cpu_skipped_reason(&list).unwrap_or_else(|| {
@@ -1443,13 +1469,14 @@ impl Worker {
         // model that does not fit is streamed: the engine is given what is
         // left of the device after the cache and the activations, and it moves
         // the weights a token needs onto the device while it computes them.
-        let chosen_plan = plan(
-            &model,
-            &cfg,
-            configuration.ctx,
-            tuning::budget(&hardware, configuration.backend, reserve),
-        )
-        .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
+        let chosen_plan = arch
+            .plan(
+                &model,
+                configuration.ctx,
+                tuning::budget(&hardware, configuration.backend, reserve),
+                configuration.backend,
+            )
+            .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         let weight_budget = if chosen_plan.fits {
             None
         } else {
@@ -1462,8 +1489,7 @@ impl Worker {
         let engine = build_engine(
             configuration.backend,
             &model,
-            &cfg,
-            &map,
+            &arch,
             configuration.ctx,
             weight_budget,
         )
@@ -1765,10 +1791,83 @@ fn rate_of(tokens: usize, seconds: f64) -> Option<f64> {
     Some(tokens as f64 / seconds)
 }
 
-/// The engine of a session, whichever backend it runs on.
+/// What a load read out of a model file: the configuration and the tensor map
+/// of the architecture the file holds.
+///
+/// A qwen4exp model is not described by the configuration of a classic
+/// transformer, so the two are kept apart here and everything downstream -- the
+/// plan, the calibration and the engine -- reads whichever one the file is.
+enum Arch {
+    Classic { cfg: ArchConfig, map: LayerMap },
+    Qwen4Exp { cfg: Qwen4ExpConfig, map: Qwen4ExpMap },
+}
+
+impl Arch {
+    /// The architecture, as the file names it.
+    fn name(&self) -> &str {
+        match self {
+            Arch::Classic { cfg, .. } => &cfg.arch,
+            Arch::Qwen4Exp { .. } => model::qwen4exp::ARCH,
+        }
+    }
+
+    /// How many blocks the file declares.
+    fn blocks(&self) -> u32 {
+        match self {
+            Arch::Classic { cfg, .. } => cfg.block_count as u32,
+            Arch::Qwen4Exp { cfg, .. } => cfg.block_count as u32,
+        }
+    }
+
+    /// The memory this model needs at `ctx` on a device with `available` bytes
+    /// free, counted in the memory of that device.
+    fn plan(
+        &self,
+        model: &GgufModel,
+        ctx: usize,
+        available: usize,
+        backend: BackendChoice,
+    ) -> Result<MemoryPlan, ModelError> {
+        match self {
+            Arch::Classic { cfg, .. } => plan(model, cfg, ctx, available),
+            Arch::Qwen4Exp { cfg, map } => {
+                let plan = plan_qwen4exp(model, cfg, map, ctx, available)?;
+                Ok(match backend {
+                    // The buffers of the CPU reference backend are system
+                    // memory, so the cache of the engine sits in the memory
+                    // this plan is measured against. A card holds neither.
+                    BackendChoice::CpuRef => plan.shared_memory(),
+                    BackendChoice::Cuda => plan.device,
+                })
+            }
+        }
+    }
+
+    /// What a qwen4exp model keeps outside the device, in words.
+    ///
+    /// A classic model keeps everything in its device buffers, so it has
+    /// nothing to say here.
+    fn memory_note(&self, model: &GgufModel, ctx: usize) -> Option<String> {
+        let Arch::Qwen4Exp { cfg, map } = self else {
+            return None;
+        };
+        let plan = plan_qwen4exp(model, cfg, map, ctx, 0).ok()?;
+        Some(format!(
+            "this model keeps {} MiB of keys, values and n-gram window in system memory beside \
+             the device, and reads a table of {} MiB row by row out of the file",
+            plan.host_bytes / (1024 * 1024),
+            plan.table_bytes / (1024 * 1024),
+        ))
+    }
+}
+
+/// The engine of a session, whichever backend it runs on and whichever
+/// architecture it runs.
 enum AnyEngine {
     Cpu(Engine<CpuRefBackend>),
     Cuda(Engine<CudaBackend>),
+    Qwen4ExpCpu(Qwen4ExpEngine<CpuRefBackend>),
+    Qwen4ExpCuda(Qwen4ExpEngine<CudaBackend>),
 }
 
 impl AnyEngine {
@@ -1777,6 +1876,8 @@ impl AnyEngine {
         match self {
             AnyEngine::Cpu(engine) => engine.forward(token, pos),
             AnyEngine::Cuda(engine) => engine.forward(token, pos),
+            AnyEngine::Qwen4ExpCpu(engine) => engine.forward(token, pos),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.forward(token, pos),
         }
     }
 
@@ -1785,6 +1886,8 @@ impl AnyEngine {
         match self {
             AnyEngine::Cpu(engine) => engine.backend().device_bytes(),
             AnyEngine::Cuda(engine) => engine.backend().device_bytes(),
+            AnyEngine::Qwen4ExpCpu(engine) => engine.backend().device_bytes(),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.backend().device_bytes(),
         }
     }
 
@@ -1793,6 +1896,8 @@ impl AnyEngine {
         match self {
             AnyEngine::Cpu(engine) => engine.weight_budget(),
             AnyEngine::Cuda(engine) => engine.weight_budget(),
+            AnyEngine::Qwen4ExpCpu(engine) => engine.weight_budget(),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.weight_budget(),
         }
     }
 
@@ -1801,6 +1906,8 @@ impl AnyEngine {
         match self {
             AnyEngine::Cpu(engine) => engine.expert_budget(),
             AnyEngine::Cuda(engine) => engine.expert_budget(),
+            AnyEngine::Qwen4ExpCpu(engine) => engine.expert_budget(),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.expert_budget(),
         }
     }
 }
@@ -1815,13 +1922,12 @@ impl AnyEngine {
 fn build_engine(
     backend: BackendChoice,
     model: &GgufModel,
-    cfg: &ArchConfig,
-    map: &LayerMap,
+    arch: &Arch,
     ctx: usize,
     weight_budget: Option<usize>,
 ) -> Result<AnyEngine, String> {
-    match backend {
-        BackendChoice::CpuRef => Ok(AnyEngine::Cpu(
+    match (backend, arch) {
+        (BackendChoice::CpuRef, Arch::Classic { cfg, map }) => Ok(AnyEngine::Cpu(
             match weight_budget {
                 Some(budget) => {
                     Engine::with_weight_budget(CpuRefBackend::new(), model, cfg, map, ctx, budget)
@@ -1830,12 +1936,38 @@ fn build_engine(
             }
             .map_err(|e| e.to_string())?,
         )),
-        BackendChoice::Cuda => {
+        (BackendChoice::Cuda, Arch::Classic { cfg, map }) => {
             let cuda = CudaBackend::new().map_err(|e| format!("cannot open the card: {e}"))?;
             Ok(AnyEngine::Cuda(
                 match weight_budget {
                     Some(budget) => Engine::with_weight_budget(cuda, model, cfg, map, ctx, budget),
                     None => Engine::new(cuda, model, cfg, map, ctx),
+                }
+                .map_err(|e| e.to_string())?,
+            ))
+        }
+        (BackendChoice::CpuRef, Arch::Qwen4Exp { cfg, map }) => Ok(AnyEngine::Qwen4ExpCpu(
+            match weight_budget {
+                Some(budget) => Qwen4ExpEngine::with_weight_budget(
+                    CpuRefBackend::new(),
+                    model,
+                    cfg,
+                    map,
+                    ctx,
+                    budget,
+                ),
+                None => Qwen4ExpEngine::new(CpuRefBackend::new(), model, cfg, map, ctx),
+            }
+            .map_err(|e| e.to_string())?,
+        )),
+        (BackendChoice::Cuda, Arch::Qwen4Exp { cfg, map }) => {
+            let cuda = CudaBackend::new().map_err(|e| format!("cannot open the card: {e}"))?;
+            Ok(AnyEngine::Qwen4ExpCuda(
+                match weight_budget {
+                    Some(budget) => {
+                        Qwen4ExpEngine::with_weight_budget(cuda, model, cfg, map, ctx, budget)
+                    }
+                    None => Qwen4ExpEngine::new(cuda, model, cfg, map, ctx),
                 }
                 .map_err(|e| e.to_string())?,
             ))
@@ -1852,8 +1984,7 @@ fn build_engine(
 fn measure_candidate(
     candidate: &mut tuning::Candidate,
     model: &GgufModel,
-    cfg: &ArchConfig,
-    map: &LayerMap,
+    arch: &Arch,
     tok: &Tokenizer,
     handle: &TraceHandle,
 ) {
@@ -1861,7 +1992,7 @@ fn measure_candidate(
         text: format!("measuring {} (context {})", candidate.name, candidate.ctx),
     });
     let started = Instant::now();
-    candidate.measured_tps = measure(candidate.backend, model, cfg, map, tok, candidate.ctx);
+    candidate.measured_tps = measure(candidate.backend, model, arch, tok, candidate.ctx);
     let took = started.elapsed().as_secs_f64();
     handle.emit(EventKind::Note {
         text: match candidate.measured_tps {
@@ -1902,12 +2033,11 @@ fn build_profile() -> &'static str {
 fn measure(
     backend: BackendChoice,
     model: &GgufModel,
-    cfg: &ArchConfig,
-    map: &LayerMap,
+    arch: &Arch,
     tok: &Tokenizer,
     ctx: usize,
 ) -> Option<f64> {
-    let mut engine = build_engine(backend, model, cfg, map, ctx, None).ok()?;
+    let mut engine = build_engine(backend, model, arch, ctx, None).ok()?;
     let ids = tok.encode(CALIBRATION_PROMPT).ok()?;
     if ids.is_empty() {
         return None;

@@ -304,12 +304,12 @@ fn a_detection_that_refuses_keeps_the_configuration_refused() {
 /// transformer: its blocks carry hyper-connection mixers, a gated delta net,
 /// an indexer and an n-gram embedding, and none of them is a field here.
 ///
-/// The refusal says what is true -- the forward pass of the architecture is not
-/// implemented in this build yet -- and not what used to be true, that its
-/// rotary convention is unknown.  A refusal that names the wrong thing sends
-/// the reader after the wrong fix.
+/// The refusal says that, and not what used to be true, that its rotary
+/// convention is unknown.  A refusal that names the wrong thing sends the
+/// reader after the wrong fix.  The model is run through its own
+/// configuration, which is read and checked in `qwen4exp.rs`.
 #[test]
-fn a_qwen4exp_model_is_refused_for_the_forward_pass_and_not_for_its_rotary() {
+fn a_qwen4exp_model_is_refused_here_and_not_for_its_rotary() {
     let dir = Box::leak(Box::new(tempdir().unwrap()));
     let path = dir.path().join("qwen4exp.gguf");
     fs::write(&path, qwen4exp_fixture_seeded(11)).unwrap();
@@ -330,7 +330,7 @@ fn a_qwen4exp_model_is_refused_for_the_forward_pass_and_not_for_its_rotary() {
         "the refusal does not blame a convention this build implements for text: {reason}"
     );
     assert!(
-        reason.contains("forward pass"),
-        "the refusal says what is missing: {reason}"
+        reason.contains("Qwen4ExpConfig"),
+        "the refusal says where the model is described instead: {reason}"
     );
 }

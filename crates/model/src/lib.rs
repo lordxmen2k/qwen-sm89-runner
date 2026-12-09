@@ -10,7 +10,8 @@ pub mod rotary;
 pub use config::ArchConfig;
 pub use error::ModelError;
 pub use planner::{
-    overage_note, plan, reserve_note, MachineMemory, MemoryPlan, OsReserve, Reserve, RunMode,
+    overage_note, plan, plan_qwen4exp, reserve_note, MachineMemory, MemoryPlan, OsReserve,
+    Qwen4ExpPlan, Reserve, RunMode,
 };
 pub use qwen4exp::{
     validate as validate_qwen4exp, Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4ExpMap,

@@ -79,6 +79,19 @@ const KERNEL_NAMES: &[&str] = &[
     "axpy",
     "weighted_sum",
     "kv_write_f16",
+    // The operations a qwen4exp block needs.
+    "rmsnorm_grouped",
+    "sigmoid_mul",
+    "silu",
+    "sigmoid",
+    "stream_mean",
+    "stream_axpy",
+    "copy_range",
+    "conv1d_depthwise",
+    "gdn_delta_rule",
+    "rope_imrope",
+    "indexer_score",
+    "indexer_score_masked",
 ];
 
 /// Block size for every kernel that uses a shared-memory tree reduction.
@@ -167,6 +180,11 @@ pub struct CudaBackend {
     allocated: Arc<AtomicUsize>,
     /// The buffer the offsets of a gather are copied into, kept between calls.
     gather_scratch: Mutex<Option<CudaBuf>>,
+    /// The buffer the visibility mask of the indexer is copied into, one byte
+    /// per pool, kept between calls.
+    mask_scratch: Mutex<Option<CudaBuf>>,
+    /// The buffer a range copy is snapshotted into, kept between calls.
+    copy_scratch: Mutex<Option<CudaBuf>>,
     /// What this backend measured. The counters are taken, never estimated,
     /// and a reader who wants a measurement of one run calls
     /// [`Backend::reset_stats`] before it.
@@ -258,6 +276,8 @@ impl CudaBackend {
             funcs,
             allocated: Arc::new(AtomicUsize::new(0)),
             gather_scratch: Mutex::new(None),
+            mask_scratch: Mutex::new(None),
+            copy_scratch: Mutex::new(None),
             stats: Mutex::new(BackendStats::default()),
         })
     }
@@ -1265,6 +1285,669 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }
             .map(|_| ())
             .map_err(|e| KernelError::Backend(format!("launch kv_write_f16 pos={pos}: {e}")))
+    }
+
+    // -------------------------------------------------------------------
+    // The operations a qwen4exp block needs.
+    //
+    // Every one of them has a CPU twin in cpu_ref.rs, and that twin is the
+    // oracle: the device is measured against it. The kernels live in
+    // kernels/qwen4exp.cu.
+    // -------------------------------------------------------------------
+
+    /// One block per group, the same tree reduction the plain rmsnorm does,
+    /// but over the elements of one group instead of over the whole buffer.
+    fn rmsnorm_grouped(
+        &self,
+        x: &CudaBuf,
+        weight: &CudaBuf,
+        groups: usize,
+        group_len: usize,
+        eps: f32,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = groups.checked_mul(group_len).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_grouped: the sizes overflow".into())
+        })?;
+        need(
+            x,
+            "rmsnorm_grouped x",
+            byte_count(&[total, 4], "rmsnorm_grouped x")?,
+        )?;
+        need(
+            weight,
+            "rmsnorm_grouped weight",
+            byte_count(&[total, 4], "rmsnorm_grouped weight")?,
+        )?;
+        need(
+            out,
+            "rmsnorm_grouped out",
+            byte_count(&[total, 4], "rmsnorm_grouped out")?,
+        )?;
+        if groups == 0 || group_len == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("rmsnorm_grouped")?;
+        let groups_u32 = as_u32(groups, "rmsnorm_grouped group count")?;
+        let group_len_u32 = as_u32(group_len, "rmsnorm_grouped group length")?;
+        let cfg = LaunchConfig {
+            grid_dim: (groups_u32, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&weight.data);
+        builder.arg(&mut out.data);
+        builder.arg(&groups_u32);
+        builder.arg(&group_len_u32);
+        builder.arg(&eps);
+        // SAFETY: x, weight and out each hold groups * group_len floats; the
+        // kernel reduces each group inside its own block and writes exactly
+        // the elements of that group.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch rmsnorm_grouped groups={groups} group_len={group_len}: {e}"
+            ))
+        })
+    }
+
+    /// `out[i] = x[i] * sigmoid(y[i])`: the gate of a hyper-connection mixer
+    /// and of a gated delta net is a sigmoid and not a silu.
+    fn sigmoid_mul(
+        &self,
+        x: &CudaBuf,
+        y: &CudaBuf,
+        len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if len == 0 {
+            return Ok(());
+        }
+        need(x, "sigmoid_mul x", byte_count(&[len, 4], "sigmoid_mul x")?)?;
+        need(y, "sigmoid_mul y", byte_count(&[len, 4], "sigmoid_mul y")?)?;
+        need(out, "sigmoid_mul out", byte_count(&[len, 4], "sigmoid_mul out")?)?;
+
+        let f = self.func("sigmoid_mul")?;
+        let len_u32 = as_u32(len, "sigmoid_mul length")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&y.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        // SAFETY: x, y and out each hold at least len floats and the kernel
+        // reads and writes exactly those.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch sigmoid_mul len={len}: {e}")))
+    }
+
+    /// `out[i] = x[i] * sigmoid(x[i])`.
+    fn silu(&self, x: &CudaBuf, len: usize, out: &mut CudaBuf) -> Result<(), KernelError> {
+        if len == 0 {
+            return Ok(());
+        }
+        need(x, "silu x", byte_count(&[len, 4], "silu x")?)?;
+        need(out, "silu out", byte_count(&[len, 4], "silu out")?)?;
+
+        let f = self.func("silu")?;
+        let len_u32 = as_u32(len, "silu length")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        // SAFETY: x and out each hold at least len floats and the kernel reads
+        // and writes exactly those.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch silu len={len}: {e}")))
+    }
+
+    /// `out[i] = 1 / (1 + exp(-x[i]))`: the injection weights of a
+    /// hyper-connection become scatter weights centred on one with this.
+    fn sigmoid(&self, x: &CudaBuf, len: usize, out: &mut CudaBuf) -> Result<(), KernelError> {
+        if len == 0 {
+            return Ok(());
+        }
+        need(x, "sigmoid x", byte_count(&[len, 4], "sigmoid x")?)?;
+        need(out, "sigmoid out", byte_count(&[len, 4], "sigmoid out")?)?;
+
+        let f = self.func("sigmoid")?;
+        let len_u32 = as_u32(len, "sigmoid length")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&mut out.data);
+        builder.arg(&len_u32);
+        // SAFETY: x and out each hold at least len floats and the kernel reads
+        // and writes exactly those.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch sigmoid len={len}: {e}")))
+    }
+
+    /// `out[i] = (1 / streams) * sum over the streams of x[s * stream_len + i]`.
+    fn stream_mean(
+        &self,
+        x: &CudaBuf,
+        streams: usize,
+        stream_len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = streams
+            .checked_mul(stream_len)
+            .ok_or_else(|| KernelError::Backend("stream_mean: the sizes overflow".into()))?;
+        need(x, "stream_mean x", byte_count(&[total, 4], "stream_mean x")?)?;
+        need(
+            out,
+            "stream_mean out",
+            byte_count(&[stream_len, 4], "stream_mean out")?,
+        )?;
+        if streams == 0 || stream_len == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("stream_mean")?;
+        let streams_u32 = as_u32(streams, "stream_mean stream count")?;
+        let stream_len_u32 = as_u32(stream_len, "stream_mean stream length")?;
+        let cfg = elementwise_launch_config(stream_len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&mut out.data);
+        builder.arg(&streams_u32);
+        builder.arg(&stream_len_u32);
+        // SAFETY: x holds streams * stream_len floats and out holds
+        // stream_len floats; the kernel reads the first and writes the second.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch stream_mean streams={streams} stream_len={stream_len}: {e}"
+            ))
+        })
+    }
+
+    /// `residual[s * stream_len + i] += block[i] * w[s]`: the scatter of a
+    /// block output back into the parallel residual streams of a
+    /// hyper-connection, each stream scaled by its own weight.
+    fn stream_axpy(
+        &self,
+        residual: &mut CudaBuf,
+        block: &CudaBuf,
+        w: &CudaBuf,
+        streams: usize,
+        stream_len: usize,
+    ) -> Result<(), KernelError> {
+        let total = streams
+            .checked_mul(stream_len)
+            .ok_or_else(|| KernelError::Backend("stream_axpy: the sizes overflow".into()))?;
+        need(
+            residual,
+            "stream_axpy residual",
+            byte_count(&[total, 4], "stream_axpy residual")?,
+        )?;
+        need(
+            block,
+            "stream_axpy block",
+            byte_count(&[stream_len, 4], "stream_axpy block")?,
+        )?;
+        need(w, "stream_axpy w", byte_count(&[streams, 4], "stream_axpy w")?)?;
+        if total == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("stream_axpy")?;
+        let total_u32 = as_u32(total, "stream_axpy element count")?;
+        let streams_u32 = as_u32(streams, "stream_axpy stream count")?;
+        let stream_len_u32 = as_u32(stream_len, "stream_axpy stream length")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut residual.data);
+        builder.arg(&block.data);
+        builder.arg(&w.data);
+        builder.arg(&streams_u32);
+        builder.arg(&stream_len_u32);
+        // SAFETY: residual holds streams * stream_len floats, block holds
+        // stream_len floats and w holds streams floats; every thread owns one
+        // element of the residual and reads it before it writes it.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch stream_axpy streams={streams} stream_len={stream_len}: {e}"
+            ))
+        })
+    }
+
+    /// Copy a range of elements from one buffer to another.
+    ///
+    /// The host reference copies through a snapshot, so a range that overlaps
+    /// itself reads the source as it was before the copy. A device copy that
+    /// read and wrote one buffer at once would race with itself: a thread
+    /// that writes an element another thread has not read yet changes what
+    /// that thread sees, and no direction of the copy avoids it. So the
+    /// device takes the same snapshot: the source range is copied into a
+    /// scratch buffer, and the destination is written from the scratch. The
+    /// two launches copy between buffers that never alias.
+    fn copy_range(
+        &self,
+        src: &CudaBuf,
+        src_start: usize,
+        dst: &mut CudaBuf,
+        dst_start: usize,
+        len: usize,
+    ) -> Result<(), KernelError> {
+        let src_end = src_start.checked_add(len).ok_or_else(|| {
+            KernelError::Backend("copy_range: the source range overflows".into())
+        })?;
+        let dst_end = dst_start.checked_add(len).ok_or_else(|| {
+            KernelError::Backend("copy_range: the target range overflows".into())
+        })?;
+        need(
+            src,
+            "copy_range src",
+            byte_count(&[src_end, 4], "copy_range src")?,
+        )?;
+        need(
+            dst,
+            "copy_range dst",
+            byte_count(&[dst_end, 4], "copy_range dst")?,
+        )?;
+        if len == 0 {
+            return Ok(());
+        }
+
+        // The scratch holds the snapshot, and it is kept between calls: the
+        // device allocator is not asked for a buffer once per copy.
+        let bytes = byte_count(&[len, 4], "copy_range")?;
+        let mut guard = self.copy_scratch.lock().map_err(|_| {
+            KernelError::Backend("copy_range: the scratch lock is poisoned".into())
+        })?;
+        if guard.as_ref().is_none_or(|b| b.len() < bytes) {
+            *guard = Some(self.alloc_bytes(bytes)?);
+        }
+        let scratch = guard.as_mut().ok_or_else(|| {
+            KernelError::Backend("copy_range: the scratch buffer is missing".into())
+        })?;
+
+        let len_u32 = as_u32(len, "copy_range length")?;
+        let src_start_u32 = as_u32(src_start, "copy_range source start")?;
+        let dst_start_u32 = as_u32(dst_start, "copy_range destination start")?;
+        let zero_u32 = 0u32;
+        {
+            // Every launch asks for the kernel on its own, so the counter of
+            // the launches counts both of them.
+            let f = self.func("copy_range")?;
+            let cfg = elementwise_launch_config(len_u32);
+            let mut builder = self.stream.launch_builder(f);
+            builder.arg(&src.data);
+            builder.arg(&src_start_u32);
+            builder.arg(&mut scratch.data);
+            builder.arg(&zero_u32);
+            builder.arg(&len_u32);
+            // SAFETY: the host checked that src holds src_start + len floats
+            // and that the scratch holds len floats; the kernel reads the
+            // source range and writes the scratch.
+            unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+                KernelError::Backend(format!("launch copy_range into the scratch len={len}: {e}"))
+            })?;
+        }
+        {
+            let f = self.func("copy_range")?;
+            let cfg = elementwise_launch_config(len_u32);
+            let mut builder = self.stream.launch_builder(f);
+            builder.arg(&scratch.data);
+            builder.arg(&zero_u32);
+            builder.arg(&mut dst.data);
+            builder.arg(&dst_start_u32);
+            builder.arg(&len_u32);
+            // SAFETY: the scratch holds len floats and the host checked that
+            // dst holds dst_start + len floats; the kernel reads the scratch
+            // and writes the destination range.
+            unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+                KernelError::Backend(format!("launch copy_range out of the scratch len={len}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The depthwise causal convolution of a gated delta net. One thread per
+    /// channel: a thread owns the taps, the output and the part of the
+    /// rolling state of its own channel, so no two threads touch the same
+    /// element.
+    fn conv1d_depthwise(
+        &self,
+        state: &mut CudaBuf,
+        x: &CudaBuf,
+        kernel: &CudaBuf,
+        channels: usize,
+        taps: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if taps == 0 {
+            return Err(KernelError::Backend(
+                "conv1d_depthwise: a kernel with no taps convolves nothing".into(),
+            ));
+        }
+        let history = taps - 1;
+        need(
+            state,
+            "conv1d state",
+            byte_count(&[channels, history, 4], "conv1d state")?,
+        )?;
+        need(x, "conv1d x", byte_count(&[channels, 4], "conv1d x")?)?;
+        need(
+            kernel,
+            "conv1d kernel",
+            byte_count(&[taps, channels, 4], "conv1d kernel")?,
+        )?;
+        need(out, "conv1d out", byte_count(&[channels, 4], "conv1d out")?)?;
+        if channels == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("conv1d_depthwise")?;
+        let channels_u32 = as_u32(channels, "conv1d channel count")?;
+        let taps_u32 = as_u32(taps, "conv1d tap count")?;
+        let cfg = elementwise_launch_config(channels_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut state.data);
+        builder.arg(&x.data);
+        builder.arg(&kernel.data);
+        builder.arg(&channels_u32);
+        builder.arg(&taps_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: state holds channels * (taps - 1) floats, x holds channels
+        // floats, kernel holds taps * channels floats and out holds channels
+        // floats; every thread touches only the elements of its own channel.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch conv1d_depthwise channels={channels} taps={taps}: {e}"
+            ))
+        })
+    }
+
+    /// One step of the gated delta rule, one block per value head.
+    ///
+    /// The rows of a head are independent of each other, so a thread may own
+    /// a whole row: the prediction of a row reads that row and the
+    /// correction writes that row.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_rule(
+        &self,
+        q: &CudaBuf,
+        k: &CudaBuf,
+        v: &CudaBuf,
+        gate: &CudaBuf,
+        beta: &CudaBuf,
+        state: &mut CudaBuf,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if k_heads == 0 || v_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(
+                "gdn_delta_rule: a head count or a head width of zero is not a layer".into(),
+            ));
+        }
+        if !v_heads.is_multiple_of(k_heads) {
+            return Err(KernelError::Backend(format!(
+                "gdn_delta_rule: {v_heads} value heads do not divide into {k_heads} key heads"
+            )));
+        }
+        need(q, "gdn q", byte_count(&[k_heads, head_dim, 4], "gdn q")?)?;
+        need(k, "gdn k", byte_count(&[k_heads, head_dim, 4], "gdn k")?)?;
+        need(v, "gdn v", byte_count(&[v_heads, head_dim, 4], "gdn v")?)?;
+        need(gate, "gdn gate", byte_count(&[v_heads, 4], "gdn gate")?)?;
+        need(beta, "gdn beta", byte_count(&[v_heads, 4], "gdn beta")?)?;
+        need(
+            state,
+            "gdn state",
+            byte_count(&[v_heads, head_dim, head_dim, 4], "gdn state")?,
+        )?;
+        need(
+            out,
+            "gdn out",
+            byte_count(&[v_heads, head_dim, 4], "gdn out")?,
+        )?;
+
+        let f = self.func("gdn_delta_rule")?;
+        let k_heads_u32 = as_u32(k_heads, "gdn key head count")?;
+        let v_heads_u32 = as_u32(v_heads, "gdn value head count")?;
+        let head_dim_u32 = as_u32(head_dim, "gdn head dimension")?;
+        let cfg = LaunchConfig {
+            grid_dim: (v_heads_u32, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&k.data);
+        builder.arg(&v.data);
+        builder.arg(&gate.data);
+        builder.arg(&beta.data);
+        builder.arg(&mut state.data);
+        builder.arg(&k_heads_u32);
+        builder.arg(&v_heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that q and k hold k_heads * head_dim
+        // floats, that v and out hold v_heads * head_dim floats, that gate and
+        // beta hold v_heads floats and that the state holds
+        // v_heads * head_dim * head_dim floats; every block owns the state of
+        // one value head.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch gdn_delta_rule k_heads={k_heads} v_heads={v_heads} head_dim={head_dim}: {e}"
+            ))
+        })
+    }
+
+    /// The rotary embedding of a head with interleaved multi-modal positions.
+    ///
+    /// The kernel takes unsigned section widths, so the host refuses a
+    /// negative section and a section that does not fit in an unsigned int
+    /// before it narrows the four widths.
+    fn rope_imrope(
+        &self,
+        x: &mut CudaBuf,
+        p: RopeParams,
+        sections: [i64; 4],
+    ) -> Result<(), KernelError> {
+        if !p.check()? {
+            return Ok(());
+        }
+        need(x, "rope_imrope x", p.bytes()?)?;
+        if sections.iter().any(|s| *s < 0) {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope: a section of {sections:?} is negative"
+            )));
+        }
+        let sect_dims: i64 = sections.iter().sum();
+        if sect_dims <= 0 {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope: the sections {sections:?} cover no pairs"
+            )));
+        }
+        // The narrowing: the sections are unsigned in the kernel, and the
+        // host has refused a negative one, so only the width of the value is
+        // left to check.
+        let mut sect = [0u32; 4];
+        for (slot, width) in sect.iter_mut().zip(sections.iter()) {
+            *slot = u32::try_from(*width).map_err(|_| {
+                KernelError::Backend(format!(
+                    "rope_imrope: the section {width} does not fit in an unsigned int"
+                ))
+            })?;
+        }
+        let sect_dims_u32 = u32::try_from(sect_dims).map_err(|_| {
+            KernelError::Backend(format!(
+                "rope_imrope: the sections {sections:?} cover more pairs than an unsigned int holds"
+            ))
+        })?;
+
+        let f = self.func("rope_imrope")?;
+        let threads = p.pairs()?;
+        let cfg = LaunchConfig::for_num_elems(as_u32(threads, "rope_imrope thread count")?);
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
+        let heads_u32 = as_u32(p.heads, "head count")?;
+        let head_dim_u32 = as_u32(p.head_dim, "head dimension")?;
+        let rope_dim_u32 = as_u32(p.rope_dim, "rope dimension")?;
+        let pos_u32 = as_u32(p.pos, "position")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rope_dim_u32);
+        builder.arg(&pos_u32);
+        builder.arg(&p.base);
+        builder.arg(&p.freq_scale);
+        builder.arg(&p.mscale);
+        builder.arg(&sect[0]);
+        builder.arg(&sect[1]);
+        builder.arg(&sect[2]);
+        builder.arg(&sect[3]);
+        builder.arg(&sect_dims_u32);
+        // SAFETY: the kernel touches only the first rope_dim elements of each
+        // of the heads heads, all inside x.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!("launch rope_imrope pos={}: {e}", p.pos))
+        })
+    }
+
+    /// The score the lightning indexer of a sparse attention gives a pool:
+    /// the sum of the rectified dot product of every head, unweighted.
+    fn indexer_score(
+        &self,
+        q: &CudaBuf,
+        pooled: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        pools: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if head_dim == 0 {
+            return Err(KernelError::Backend(
+                "indexer_score: a head width of zero scores nothing".into(),
+            ));
+        }
+        need(q, "indexer q", byte_count(&[heads, head_dim, 4], "indexer q")?)?;
+        need(
+            pooled,
+            "indexer pooled",
+            byte_count(&[pools, head_dim, 4], "indexer pooled")?,
+        )?;
+        need(out, "indexer out", byte_count(&[pools, 4], "indexer out")?)?;
+        if pools == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("indexer_score")?;
+        let cfg = LaunchConfig {
+            grid_dim: (as_u32(pools, "indexer pool count")?, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let heads_u32 = as_u32(heads, "indexer head count")?;
+        let head_dim_u32 = as_u32(head_dim, "indexer head dimension")?;
+        let pools_u32 = as_u32(pools, "indexer pool count")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&pooled.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&pools_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that q holds heads * head_dim floats, that
+        // pooled holds pools * head_dim floats and that out holds pools
+        // floats; every block owns one pool.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch indexer_score heads={heads} head_dim={head_dim} pools={pools}: {e}"
+            ))
+        })
+    }
+
+    /// The indexer score with a visibility mask: a pool that is not visible
+    /// scores minus infinity, so no selection can pick it.
+    ///
+    /// The mask is a host slice, so it is copied into the device as one byte
+    /// per pool. The buffer it is copied into is kept between calls: the
+    /// device allocator is not asked for a buffer once per layer.
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_score_masked(
+        &self,
+        q: &CudaBuf,
+        pooled: &CudaBuf,
+        visible: &[bool],
+        heads: usize,
+        head_dim: usize,
+        pools: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if head_dim == 0 {
+            return Err(KernelError::Backend(
+                "indexer_score: a head width of zero scores nothing".into(),
+            ));
+        }
+        if visible.len() < pools {
+            return Err(KernelError::Backend(format!(
+                "indexer_score: the mask holds {} entries for {pools} pools",
+                visible.len()
+            )));
+        }
+        need(q, "indexer q", byte_count(&[heads, head_dim, 4], "indexer q")?)?;
+        need(
+            pooled,
+            "indexer pooled",
+            byte_count(&[pools, head_dim, 4], "indexer pooled")?,
+        )?;
+        need(out, "indexer out", byte_count(&[pools, 4], "indexer out")?)?;
+        if pools == 0 {
+            return Ok(());
+        }
+
+        let raw: Vec<u8> = visible.iter().take(pools).map(|v| u8::from(*v)).collect();
+        let mut guard = self.mask_scratch.lock().map_err(|_| {
+            KernelError::Backend("indexer_score: the mask lock is poisoned".into())
+        })?;
+        if guard.as_ref().is_none_or(|b| b.len() < pools) {
+            *guard = Some(self.alloc_bytes(pools)?);
+        }
+        let scratch = guard.as_mut().ok_or_else(|| {
+            KernelError::Backend("indexer_score: the mask buffer is missing".into())
+        })?;
+        self.stream
+            .memcpy_htod(&raw, &mut scratch.data)
+            .map_err(|e| KernelError::Backend(format!("indexer_score mask: {e}")))?;
+
+        let f = self.func("indexer_score_masked")?;
+        let cfg = LaunchConfig {
+            grid_dim: (as_u32(pools, "indexer pool count")?, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let heads_u32 = as_u32(heads, "indexer head count")?;
+        let head_dim_u32 = as_u32(head_dim, "indexer head dimension")?;
+        let pools_u32 = as_u32(pools, "indexer pool count")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&pooled.data);
+        builder.arg(&scratch.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&pools_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that q holds heads * head_dim floats, that
+        // pooled holds pools * head_dim floats and that out holds pools
+        // floats; the mask buffer holds one byte per pool and every block
+        // owns one pool.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch indexer_score_masked heads={heads} head_dim={head_dim} pools={pools}: {e}"
+            ))
+        })
     }
 }
 

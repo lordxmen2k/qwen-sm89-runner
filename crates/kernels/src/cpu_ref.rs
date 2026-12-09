@@ -339,6 +339,11 @@ impl Backend for CpuRefBackend {
         let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
         table.need("gather table", rows * row_bytes)?;
         out.need("gather out", cols * 4)?;
+        if row >= rows {
+            return Err(KernelError::Backend(format!(
+                "gather_row: row {row} is outside a table of {rows} rows"
+            )));
+        }
         let at = row * row_bytes;
         let mut vals = vec![0.0f32; cols];
         dequantize(ty, &table.as_bytes()[at..at + row_bytes], &mut vals)?;
@@ -767,9 +772,13 @@ impl Backend for CpuRefBackend {
         state.need("gdn state", v_heads * head_dim * head_dim * 4)?;
         out.need("gdn out", v_heads * head_dim * 4)?;
 
-        let group = v_heads / k_heads;
+        // The output of the reference op carries its own scale.
+        let scale = 1.0 / (head_dim as f32).sqrt();
         for h in 0..v_heads {
-            let kh = h / group;
+            // The key head of a value head is its own index modulo the key
+            // heads, as the reference op reads it: with 16 key heads and 32
+            // value heads, value heads 0 and 16 share key head 0.
+            let kh = h % k_heads;
             let base = h * head_dim * head_dim;
             let g = gate.f32_at(h);
             let b = beta.f32_at(h);
@@ -800,7 +809,7 @@ impl Backend for CpuRefBackend {
                 for e in 0..head_dim {
                     acc += state.f32_at(row + e) * q.f32_at(kh * head_dim + e);
                 }
-                out.set_f32(h * head_dim + d, acc);
+                out.set_f32(h * head_dim + d, acc * scale);
             }
         }
         Ok(())

@@ -82,15 +82,16 @@ impl ArchConfig {
         // A qwen4exp model is not described by this configuration: its blocks
         // carry hyper-connection mixers, a gated delta net, an indexer and an
         // n-gram embedding, and none of them is a field here.  Its own
-        // configuration and tensor map are read through `Qwen4ExpConfig`, and
-        // the forward pass that reads them is not implemented in this build
-        // yet, so the refusal says that and not that its rotary convention is
-        // unknown -- a refusal that names the wrong thing sends the reader
-        // after the wrong fix.
+        // configuration and tensor map are read through `Qwen4ExpConfig`, and a
+        // caller that wants to run one reads them there.  The refusal says
+        // that, and not that its rotary convention is unknown -- a refusal
+        // that names the wrong thing sends the reader after the wrong fix.
         if detection.architecture.as_deref() == Some(crate::qwen4exp::ARCH) {
             return Err(ModelError::Unsupported(
-                "the architecture qwen4exp is recognised and every tensor of its blocks is read, \
-                 and the forward pass of its blocks is not implemented in this build yet"
+                "the architecture qwen4exp is not described by the configuration of a classic \
+                 transformer: its blocks carry hyper-connection mixers, a gated delta net, an \
+                 indexer and an n-gram embedding, and its own configuration is read through \
+                 Qwen4ExpConfig"
                     .to_owned(),
             ));
         }
