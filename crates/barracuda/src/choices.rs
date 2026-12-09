@@ -73,7 +73,12 @@ pub const CUSTOM_LABEL: &str = "Custom";
 /// What the header of a model file says about the two dropdowns.
 ///
 /// Every field is `None` when the file does not say it, and is never a guess.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// There is deliberately no `Default`: a value of `None` for
+/// [`Facts::attention_position_cap`] means the attention of the architecture
+/// runs outside the CUDA attention kernel, which is the opposite of what is
+/// known about a model that has not been read. Use [`Facts::unknown`] for a
+/// model that is not on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
     /// `<arch>.context_length`: the context the model was trained for.
     pub native_context: Option<usize>,
@@ -81,13 +86,29 @@ pub struct Facts {
     pub kv_bytes_per_token: Option<u64>,
     /// Whether the vocabulary holds the tokens that open and close a thought.
     pub thinks: Option<bool>,
+    /// The positions the attention path of this architecture can hold, when
+    /// it has a ceiling of this build. `None` when its attention runs outside
+    /// the CUDA attention kernel, so that only the memory of the machine
+    /// bounds the context.
+    pub attention_position_cap: Option<usize>,
+    /// Whether the cache of this architecture is kept in system memory rather
+    /// than on the device, so that what an entry costs is compared with the
+    /// free memory of the host and not with the free memory of the card.
+    pub cache_in_host: bool,
 }
 
 impl Facts {
     /// The facts of a model that is not on the machine, or whose header could
-    /// not be read: nothing is known about it.
+    /// not be read: nothing is known about it, so it is offered what the
+    /// classic path of this build can hold.
     pub fn unknown() -> Facts {
-        Facts::default()
+        Facts {
+            native_context: None,
+            kv_bytes_per_token: None,
+            thinks: None,
+            attention_position_cap: Some(crate::tuning::ATTENTION_POSITION_CAP),
+            cache_in_host: false,
+        }
     }
 
     /// Reads the facts from the header of the file at `path`.
@@ -99,10 +120,33 @@ impl Facts {
         let shard = gguf::Shard::open(path)
             .map_err(|e| format!("cannot read the header of {}: {e}", path.display()))?;
         let detection = model::detect::detect_file(&shard.file);
+        let cache_in_host = detection.architecture.as_deref() == Some(model::qwen4exp::ARCH);
+        // The cache of a qwen4exp engine is kept in system memory and holds the
+        // raw indexer keys beside the keys and the values, so the arithmetic of
+        // a classic cache does not describe it: its own cost is read from the
+        // file. A file whose configuration cannot be read has no estimate,
+        // which is not a guess.
+        let kv_bytes_per_token = if cache_in_host {
+            gguf::GgufModel::open(path)
+                .ok()
+                .and_then(|model| {
+                    model::qwen4exp::Qwen4ExpConfig::from_metadata(model.metadata(), &model).ok()
+                })
+                .map(|cfg| model::qwen4exp_host_bytes_per_token(&cfg) as u64)
+        } else {
+            detection.kv_bytes_per_token()
+        };
         Ok(Facts {
             native_context: detection.facts.context_length.map(|c| c as usize),
-            kv_bytes_per_token: detection.kv_bytes_per_token(),
+            kv_bytes_per_token,
             thinks: model::detect::has_think_tokens(&shard.file.metadata),
+            attention_position_cap: match crate::tuning::PositionCeiling::of_architecture(
+                detection.architecture.as_deref(),
+            ) {
+                crate::tuning::PositionCeiling::Kernel(cap) => Some(cap),
+                crate::tuning::PositionCeiling::Memory => None,
+            },
+            cache_in_host,
         })
     }
 }
@@ -136,9 +180,9 @@ impl Choice {
 /// known; a model that is not on the machine yet is offered the whole ladder,
 /// because nothing is known about it. Every entry can be picked: the length is
 /// the decision to try it. An entry above the `cap` of this build is offered
-/// with what this build runs written beside it. `room` is what the device has
-/// free: an entry whose cache does not fit it is warned about and still
-/// offered.
+/// with what this build runs written beside it. `room` is what the machine has
+/// free **in the memory the cache of this model lives in**: an entry whose
+/// cache does not fit it is warned about and still offered.
 pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choice> {
     let mut out = Vec::with_capacity(CONTEXT_LADDER.len() + 2);
     out.push(Choice::of(
@@ -152,7 +196,7 @@ pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choi
         }
         let estimate = facts
             .kv_bytes_per_token
-            .map(|per_token| estimate(per_token.saturating_mul(context as u64), room));
+            .map(|per_token| estimate(per_token.saturating_mul(context as u64), room, facts));
         let note = if context > cap {
             // The entry is offered and can be picked. What this build runs is
             // written beside it, so the window it gets is never a mystery.
@@ -179,15 +223,20 @@ pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choi
 ///
 /// The estimate is the bytes of one token times the context. It is an
 /// estimate of an allocation the engine will make, and it says so with the
-/// sign of an approximation; it is never a measurement.
-fn estimate(bytes: u64, room: Option<u64>) -> String {
+/// sign of an approximation; it is never a measurement. The memory it names is
+/// the memory the cache of this architecture lives in.
+fn estimate(bytes: u64, room: Option<u64>, facts: &Facts) -> String {
     let size = format_bytes(bytes);
+    let what = if facts.cache_in_host {
+        "of cache in system memory"
+    } else {
+        "of cache"
+    };
     match room {
-        Some(room) if bytes > room => format!(
-            "≈ {size} of cache, more than the {} free",
-            format_bytes(room)
-        ),
-        _ => format!("≈ {size} of cache"),
+        Some(room) if bytes > room => {
+            format!("≈ {size} {what}, more than the {} free", format_bytes(room))
+        }
+        _ => format!("≈ {size} {what}"),
     }
 }
 

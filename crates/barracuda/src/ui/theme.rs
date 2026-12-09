@@ -68,6 +68,8 @@ pub struct Palette {
     pub dim: Color32,
     /// The colour of what can be pressed.
     pub accent: Color32,
+    /// The colour of something that ran.
+    pub ok: Color32,
     /// The colour of a warning.
     pub warn: Color32,
     /// The colour of a failure.
@@ -90,6 +92,7 @@ const DARK: Palette = Palette {
     text: Color32::from_rgb(222, 234, 246),
     dim: Color32::from_rgb(126, 146, 172),
     accent: Color32::from_rgb(34, 211, 238),
+    ok: Color32::from_rgb(74, 222, 128),
     warn: Color32::from_rgb(250, 178, 66),
     error: Color32::from_rgb(255, 92, 124),
     line: Color32::from_rgb(38, 62, 92),
@@ -102,6 +105,7 @@ const LIGHT: Palette = Palette {
     text: Color32::from_rgb(13, 20, 33),
     dim: Color32::from_rgb(74, 90, 112),
     accent: Color32::from_rgb(8, 112, 158),
+    ok: Color32::from_rgb(21, 128, 61),
     warn: Color32::from_rgb(150, 96, 0),
     error: Color32::from_rgb(192, 38, 38),
     line: Color32::from_rgb(203, 213, 225),
@@ -370,6 +374,7 @@ mod tests {
                 ("text", p.text),
                 ("dim", p.dim),
                 ("accent", p.accent),
+                ("ok", p.ok),
                 ("warn", p.warn),
                 ("error", p.error),
             ] {

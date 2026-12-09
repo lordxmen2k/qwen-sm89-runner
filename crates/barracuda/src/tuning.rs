@@ -10,9 +10,126 @@ use thiserror::Error;
 
 use crate::hardware::Hardware;
 
-/// The ceiling of the CUDA attention path, as recorded in the slice-1 plan
-/// notes. A candidate above it is offered at the ceiling, never above it.
+/// The ceiling of the CUDA attention kernel: the score of every context
+/// position lives in shared memory, so a block of 48 KB caps the context at
+/// this many positions. It belongs to that kernel, and to nothing else.
 pub const ATTENTION_POSITION_CAP: usize = 12_288;
+
+/// The ceiling of the positions a session can run, which belongs to the
+/// attention path of the architecture of its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionCeiling {
+    /// The attention of the architecture runs in the CUDA attention kernel,
+    /// which holds one score per position in shared memory: the context is
+    /// capped at this many positions.
+    Kernel(usize),
+    /// The attention of the architecture does not run in that kernel, so no
+    /// ceiling of this build bounds the context: the memory of the machine
+    /// does, and a context that does not fit is attempted and fails with what
+    /// the machine really has.
+    Memory,
+}
+
+impl PositionCeiling {
+    /// The ceiling of an architecture, by the name its header carries.
+    ///
+    /// An architecture this build does not name is read through the classic
+    /// path, which is the one that runs in the CUDA attention kernel, so it
+    /// gets the ceiling of that kernel.
+    pub fn of_architecture(architecture: Option<&str>) -> PositionCeiling {
+        match architecture {
+            Some(name) if name == model::qwen4exp::ARCH => PositionCeiling::Memory,
+            _ => PositionCeiling::Kernel(ATTENTION_POSITION_CAP),
+        }
+    }
+
+    /// The largest context this ceiling allows, for the places that need a
+    /// number. Only the memory of the machine bounds a context that has no
+    /// ceiling of this build, so the number there is the largest there is.
+    pub fn positions(self) -> usize {
+        match self {
+            PositionCeiling::Kernel(cap) => cap,
+            PositionCeiling::Memory => usize::MAX,
+        }
+    }
+
+    /// The context a session runs at when it was asked for `asked`.
+    ///
+    /// A context above the ceiling of the kernel runs at the ceiling; a
+    /// context of zero runs at one token. Nothing else is changed, and the
+    /// caller is told what was changed.
+    pub fn fit(self, asked: usize) -> (usize, Option<String>) {
+        if asked == 0 {
+            return (
+                1,
+                Some(
+                    "the context window of 0 tokens cannot hold a token: the session runs at 1 \
+                     token"
+                        .to_string(),
+                ),
+            );
+        }
+        match self {
+            PositionCeiling::Kernel(cap) if asked > cap => (
+                cap,
+                Some(format!(
+                    "the context window of {asked} tokens is above the {cap} positions the CUDA \
+                     attention kernel of this build holds: the session runs at {cap} tokens"
+                )),
+            ),
+            _ => (asked, None),
+        }
+    }
+}
+
+/// The ceiling the memory of the machine puts on the context of a model whose
+/// cache is kept in system memory.
+///
+/// The cache of such an engine is linear in the context, so the longest window
+/// a machine can hold is a number and not an estimate. A machine whose free
+/// memory was not measured has no ceiling here: a budget is never a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCeiling {
+    /// The bytes of system memory one more token costs.
+    pub per_token_bytes: usize,
+    /// The bytes of system memory the engine holds whatever the context is.
+    pub fixed_bytes: usize,
+    /// The bytes of system memory the cache may use.
+    pub budget_bytes: usize,
+}
+
+impl HostCeiling {
+    /// The longest window that fits the budget.
+    pub fn max_ctx(&self) -> usize {
+        self.budget_bytes.saturating_sub(self.fixed_bytes) / self.per_token_bytes.max(1)
+    }
+
+    /// The window a session runs at when it was asked for `asked`.
+    ///
+    /// A window the machine cannot hold runs at the longest window it can
+    /// hold, and never below one token: a window of no token cannot hold a
+    /// token. The note names what was asked for, what it would have taken, what
+    /// the machine has, and what ran.
+    pub fn fit(&self, asked: usize) -> (usize, Option<String>) {
+        let longest = self.max_ctx();
+        if asked <= longest {
+            return (asked, None);
+        }
+        let runs = longest.max(1);
+        let need = self
+            .fixed_bytes
+            .saturating_add(self.per_token_bytes.saturating_mul(asked));
+        (
+            runs,
+            Some(format!(
+                "the context window of {asked} tokens needs {} MiB of system memory for its \
+                 cache and this machine has {} MiB for it: the session runs at {runs} tokens",
+                need / MIB,
+                self.budget_bytes / MIB
+            )),
+        )
+    }
+}
 
 /// A mebibyte, for the notes that speak in mebibytes.
 const MIB: usize = 1024 * 1024;
@@ -126,15 +243,17 @@ pub fn budget(hw: &Hardware, backend: BackendChoice, reserve: OsReserve) -> usiz
 ///
 /// The CUDA backend comes first, at every context length of the ladder, and
 /// the CPU reference backend follows at the same context lengths. A context
-/// above [`ATTENTION_POSITION_CAP`] is produced at the ceiling. The `fits` of a
-/// candidate is the answer of the planner for that context on the device the
-/// candidate runs on; the budget is what [`budget`] says for that device.
+/// above the ceiling of the architecture is produced at the ceiling. The
+/// `fits` of a candidate is the answer of the planner for that context on the
+/// device the candidate runs on; the budget is what [`budget`] says for that
+/// device.
 pub fn candidates(
     hw: &Hardware,
     reserve: OsReserve,
+    ceiling: PositionCeiling,
     plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
 ) -> Vec<Candidate> {
-    candidates_over(hw, reserve, &CONTEXT_LADDER, plan_for)
+    candidates_over(hw, reserve, ceiling, &CONTEXT_LADDER, plan_for)
 }
 
 /// The ordered candidate list at one context length the caller asked for.
@@ -142,20 +261,22 @@ pub fn candidates(
 /// The context the user set before the load is the context the tuner measures:
 /// the candidates are the backends at that context and at no other, so a
 /// measurement is never taken for a configuration the session will not run.
-/// A context above [`ATTENTION_POSITION_CAP`] is offered at the ceiling.
+/// A context above the ceiling of the architecture is offered at the ceiling.
 pub fn candidates_at(
     hw: &Hardware,
     reserve: OsReserve,
+    ceiling: PositionCeiling,
     context: usize,
     plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
 ) -> Vec<Candidate> {
-    candidates_over(hw, reserve, &[context], plan_for)
+    candidates_over(hw, reserve, ceiling, &[context], plan_for)
 }
 
 /// The candidate list over a ladder of context lengths.
 fn candidates_over(
     hw: &Hardware,
     reserve: OsReserve,
+    ceiling: PositionCeiling,
     ladder: &[usize],
     plan_for: &dyn Fn(BackendChoice, usize) -> Option<MemoryPlan>,
 ) -> Vec<Candidate> {
@@ -170,8 +291,10 @@ fn candidates_over(
         let budget_bytes = budget(hw, *backend, reserve) as u64;
         for ctx in ladder {
             // A context above the ceiling is offered at the ceiling: a window
-            // this build cannot build is not a reason to offer nothing.
-            let ctx = (*ctx).clamp(1, ATTENTION_POSITION_CAP);
+            // this build cannot build is not a reason to offer nothing. An
+            // architecture whose attention is not in that kernel has no
+            // ceiling of this build, so its contexts are offered as they are.
+            let (ctx, _) = ceiling.fit((*ctx).max(1));
             let plan = plan_for(*backend, ctx);
             let fits = plan.as_ref().map(|plan| plan.fits).unwrap_or(false);
             let fixed_bytes = plan

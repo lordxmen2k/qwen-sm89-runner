@@ -638,6 +638,31 @@ enum ClientProbe {
     ),
 }
 
+/// What a line of the notice bar is.
+///
+/// A line that says what ran is not a line that says something went wrong, and
+/// the colour of the bar says which one it is: a reader must never read "the
+/// session runs at 12288 tokens" as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Something ran, or was done.
+    Success,
+    /// Something the user should know: a value that was brought to what this
+    /// build or this machine can run, a wait, a session that is busy.
+    Warning,
+    /// Something went wrong and has to be acted on.
+    Error,
+}
+
+/// A line of the notice bar, with what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// What the line says.
+    pub text: String,
+    /// What the line is, which is the colour it is painted in.
+    pub kind: NoticeKind,
+}
+
 /// The application.
 pub struct BarracudaApp {
     /// The runtime every load and every call is sent to.
@@ -718,8 +743,8 @@ pub struct BarracudaApp {
     /// of the model is full at the size the window opens with, and a control
     /// there would take the field a model reference is typed in away.
     options_open: bool,
-    /// The last thing that went wrong, shown to the user.
-    notice: Option<String>,
+    /// The last thing the window said, shown to the user.
+    notice: Option<Notice>,
     /// The size of the window, as it was last painted.
     window: Option<WindowGeometry>,
     /// The thread that measures the machine for the stats panel.
@@ -913,7 +938,7 @@ impl BarracudaApp {
     fn load(&mut self, spec: &str) {
         let spec = spec.trim();
         if spec.is_empty() {
-            self.notice = Some("the model reference is empty".to_string());
+            self.say(NoticeKind::Error, "the model reference is empty");
             return;
         }
         let (typed, mut notes) = self.load_options();
@@ -941,11 +966,14 @@ impl BarracudaApp {
         // The values are written now and not only when the window closes: a
         // run that ends any other way still starts the next one with them.
         self.save_settings();
-        self.notice = if notes.is_empty() {
-            None
+        if notes.is_empty() {
+            self.notice = None;
         } else {
-            Some(notes.join("; "))
-        };
+            // What ran in place of what was typed is not a failure: it is what
+            // the session will run at, and the bar says so in the colour of a
+            // thing to know and not of a thing that went wrong.
+            self.say(NoticeKind::Warning, notes.join("; "));
+        }
     }
 
     /// Downloads a model. A download has a trace of its own, and therefore a
@@ -958,9 +986,10 @@ impl BarracudaApp {
     fn download_model(&mut self, spec: &str) {
         let spec = spec.trim();
         if spec.is_empty() {
-            self.notice = Some(format!(
-                "the field beside Download is empty: type {DOWNLOAD_HINT}"
-            ));
+            self.say(
+                NoticeKind::Error,
+                format!("the field beside Download is empty: type {DOWNLOAD_HINT}"),
+            );
             return;
         }
         let policy = crate::download::DestinationPolicy {
@@ -968,10 +997,13 @@ impl BarracudaApp {
         };
         if let Ok(path) = crate::download::destination_for(spec, policy) {
             if path.is_file() {
-                self.notice = Some(format!(
-                    "{} is already on this machine; it can be loaded",
-                    path.display()
-                ));
+                self.say(
+                    NoticeKind::Success,
+                    format!(
+                        "{} is already on this machine; it can be loaded",
+                        path.display()
+                    ),
+                );
                 return;
             }
         }
@@ -980,7 +1012,7 @@ impl BarracudaApp {
         if let Some(index) = self.index_of(handle.id()) {
             self.selected = index;
         }
-        self.notice = Some(format!("downloading {spec}"));
+        self.say(NoticeKind::Success, format!("downloading {spec}"));
     }
 
     /// Downloads what the field beside the Download button holds.
@@ -997,10 +1029,13 @@ impl BarracudaApp {
     /// hand is offered by the dropdown.
     fn refresh_models(&mut self) {
         self.refresh_library();
-        self.notice = Some(format!(
-            "the list of models was read again: {} models",
-            self.library.len()
-        ));
+        self.say(
+            NoticeKind::Success,
+            format!(
+                "the list of models was read again: {} models",
+                self.library.len()
+            ),
+        );
     }
 
     /// The session that is running a call, newest first.
@@ -1036,15 +1071,15 @@ impl BarracudaApp {
     /// user stopped it. Nothing is waited for here.
     fn stop_model(&mut self) {
         let Some(id) = self.busy_session() else {
-            self.notice = Some("no session is running a call".to_string());
+            self.say(NoticeKind::Warning, "no session is running a call");
             return;
         };
         match self.runtime.stop(id) {
             Ok(()) => {
-                self.notice = Some("the call was asked to stop".to_string());
+                self.say(NoticeKind::Success, "the call was asked to stop");
             }
             Err(e) => {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
             }
         }
     }
@@ -1060,22 +1095,25 @@ impl BarracudaApp {
         let watched = self.recovery.take().is_some();
         self.last_load = None;
         let Some(id) = self.loaded_session() else {
-            self.notice = Some(if watched {
-                "no model is loaded, and the model will not be loaded again".to_string()
-            } else {
-                "no model is loaded".to_string()
-            });
+            self.say(
+                NoticeKind::Warning,
+                if watched {
+                    "no model is loaded, and the model will not be loaded again"
+                } else {
+                    "no model is loaded"
+                },
+            );
             return;
         };
         match self.runtime.unload(id) {
             Ok(_) => {
-                self.notice = Some(
-                    "the model was unloaded; its log stays and its row can still be deleted"
-                        .to_string(),
+                self.say(
+                    NoticeKind::Success,
+                    "the model was unloaded; its log stays and its row can still be deleted",
                 );
             }
             Err(e) => {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
             }
         }
     }
@@ -1158,7 +1196,7 @@ impl BarracudaApp {
         for report in self.runtime.reports() {
             if report.ready {
                 if let Err(e) = self.runtime.set_call_defaults(report.id, defaults) {
-                    self.notice = Some(e.to_string());
+                    self.say(NoticeKind::Error, e.to_string());
                 }
             }
         }
@@ -1170,7 +1208,7 @@ impl BarracudaApp {
             self.save_settings();
         }
         if !notes.is_empty() {
-            self.notice = Some(notes.join("; "));
+            self.say(NoticeKind::Warning, notes.join("; "));
         }
     }
 
@@ -1211,8 +1249,10 @@ impl BarracudaApp {
         crate::persist::forget_model(&mut self.settings, reference);
         self.refresh_library();
         self.save_settings();
-        self.notice =
-            Some("the model was taken out of the list; its file stays on disk".to_string());
+        self.say(
+            NoticeKind::Success,
+            "the model was taken out of the list; its file stays on disk",
+        );
     }
 
     /// Makes the endpoint that was typed the endpoint of the product.
@@ -1226,7 +1266,7 @@ impl BarracudaApp {
         let endpoint = match server::Endpoint::parse(text) {
             Ok(endpoint) => endpoint,
             Err(e) => {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
                 return;
             }
         };
@@ -1235,7 +1275,7 @@ impl BarracudaApp {
         let new = match started {
             Ok(new) => new,
             Err(e) => {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
                 return;
             }
         };
@@ -1247,7 +1287,7 @@ impl BarracudaApp {
         self.server_problem = None;
         if let Some(server) = &self.server {
             if let Err(e) = server.write_file() {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
             }
         }
         self.point_client_at_the_endpoint();
@@ -1258,10 +1298,13 @@ impl BarracudaApp {
             .map(|server| server.local_addr().to_string())
             .unwrap_or_else(|| text.trim().to_string());
         self.save_settings();
-        self.notice = Some(format!(
-            "the endpoint listens at {}",
-            self.base_url().unwrap_or_else(|| "no address".to_string())
-        ));
+        self.say(
+            NoticeKind::Success,
+            format!(
+                "the endpoint listens at {}",
+                self.base_url().unwrap_or_else(|| "no address".to_string())
+            ),
+        );
     }
 
     /// Goes back to an endpoint the operating system chooses a port for.
@@ -1275,7 +1318,7 @@ impl BarracudaApp {
         let new = match started {
             Ok(new) => new,
             Err(e) => {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
                 return;
             }
         };
@@ -1284,7 +1327,7 @@ impl BarracudaApp {
         self.server_problem = None;
         if let Some(server) = &self.server {
             if let Err(e) = server.write_file() {
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
             }
         }
         self.point_client_at_the_endpoint();
@@ -1295,10 +1338,13 @@ impl BarracudaApp {
             .map(|server| server.local_addr().to_string())
             .unwrap_or_default();
         self.save_settings();
-        self.notice = Some(format!(
-            "the endpoint listens at {}",
-            self.base_url().unwrap_or_else(|| "no address".to_string())
-        ));
+        self.say(
+            NoticeKind::Success,
+            format!(
+                "the endpoint listens at {}",
+                self.base_url().unwrap_or_else(|| "no address".to_string())
+            ),
+        );
     }
 
     /// The file the base URL of the endpoint is written to.
@@ -1343,12 +1389,12 @@ impl BarracudaApp {
     fn apply_models_dir(&mut self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
-            self.notice = Some("the model folder is empty".to_string());
+            self.say(NoticeKind::Error, "the model folder is empty");
             return;
         }
         let dir = PathBuf::from(text);
         if let Err(reason) = crate::download::prepare_models_dir(&dir) {
-            self.notice = Some(reason);
+            self.say(NoticeKind::Error, reason);
             return;
         }
         self.set_models_dir(Some(dir));
@@ -1374,7 +1420,10 @@ impl BarracudaApp {
         self.facts_for.clear();
         self.refresh_library();
         self.save_settings();
-        self.notice = Some(format!("the models are kept in {}", dir.display()));
+        self.say(
+            NoticeKind::Success,
+            format!("the models are kept in {}", dir.display()),
+        );
     }
 
     /// Sets the defaults the facts of a model call for.
@@ -1429,6 +1478,16 @@ impl BarracudaApp {
             Some(gpu) => gpu.free_vram_bytes,
             None => machine.host.free_ram_bytes,
         }
+    }
+
+    /// What the machine has free in the memory the cache of this model lives
+    /// in: the card for a model whose cache is on the device, the system
+    /// memory for a model whose cache is kept there.
+    fn room_for(&self, facts: &Facts) -> Option<u64> {
+        if !facts.cache_in_host {
+            return self.room();
+        }
+        self.machine.as_ref()?.host.free_ram_bytes
     }
 
     /// Keeps what a load was asked for, so the next run of the model starts
@@ -1666,12 +1725,19 @@ impl BarracudaApp {
             Tick::Idle => {}
             Tick::Reloaded { attempt, session } => {
                 self.ensure_tab(session);
-                self.notice = Some(format!(
-                    "the session failed, so the model was loaded again (attempt {attempt})"
-                ));
+                self.say(
+                    NoticeKind::Warning,
+                    format!("the session failed, so the model was loaded again (attempt {attempt})"),
+                );
             }
             Tick::Stopped(stop) => {
-                self.notice = Some(stop.reason());
+                // A session that ended on purpose is not a failure; one that
+                // was refused, or that failed every attempt, is.
+                let kind = match stop {
+                    crate::recovery::Stop::Ended => NoticeKind::Success,
+                    _ => NoticeKind::Error,
+                };
+                self.say(kind, stop.reason());
                 self.recovery = None;
             }
         }
@@ -1733,20 +1799,23 @@ impl BarracudaApp {
         match outcome {
             Ok(closed) => {
                 self.drop_tab(id);
-                self.notice = Some(match closed {
-                    Closed::Stopped => "the session was deleted".to_string(),
-                    Closed::Detached => "the session was deleted; its load was still running and \
-                                         ends on its own"
-                        .to_string(),
-                });
-            }
-            Err(RuntimeError::Busy) => {
-                self.notice = Some(
-                    "this session is answering a call; it can be deleted when the call ends"
-                        .to_string(),
+                self.say(
+                    NoticeKind::Success,
+                    match closed {
+                        Closed::Stopped => "the session was deleted".to_string(),
+                        Closed::Detached => "the session was deleted; its load was still running \
+                                             and ends on its own"
+                            .to_string(),
+                    },
                 );
             }
-            Err(e) => self.notice = Some(e.to_string()),
+            Err(RuntimeError::Busy) => {
+                self.say(
+                    NoticeKind::Warning,
+                    "this session is answering a call; it can be deleted when the call ends",
+                );
+            }
+            Err(e) => self.say(NoticeKind::Error, e.to_string()),
         }
     }
 
@@ -1927,7 +1996,7 @@ impl BarracudaApp {
             .collect();
         notes.extend(std::mem::take(&mut self.client.chat.notes));
         if !notes.is_empty() {
-            self.notice = Some(notes.join("; "));
+            self.say(NoticeKind::Warning, notes.join("; "));
             changed = true;
         }
         changed
@@ -2044,7 +2113,21 @@ impl BarracudaApp {
 
     /// The last thing the window said, when it said something.
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.notice.as_ref().map(|notice| notice.text.as_str())
+    }
+
+    /// What the last thing the window said is: a line that ran, a line to
+    /// know, or a line that went wrong.
+    pub fn notice_kind(&self) -> Option<NoticeKind> {
+        self.notice.as_ref().map(|notice| notice.kind)
+    }
+
+    /// Says something in the notice bar, with what it is.
+    fn say(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            kind,
+        });
     }
 
     /// The state of the session that is ready, as the pill of the top bar
@@ -2611,9 +2694,12 @@ impl BarracudaApp {
             .small(),
         );
         let facts = self.facts;
-        let room = self.room();
-        let context_choices =
-            choices::context_choices(&facts, room, crate::tuning::ATTENTION_POSITION_CAP);
+        let room = self.room_for(&facts);
+        // The ceiling of the dropdown belongs to the attention path of the
+        // model that is selected: a model whose attention runs outside the
+        // CUDA attention kernel is offered every length as it is.
+        let cap = facts.attention_position_cap.unwrap_or(usize::MAX);
+        let context_choices = choices::context_choices(&facts, room, cap);
         let budget_choices = choices::budget_choices(self.budget_context());
         let mut context_picked = false;
         let mut calls_picked = false;
@@ -2745,7 +2831,7 @@ impl BarracudaApp {
 
         if let Some(notice) = notice {
             egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
-                ui.colored_label(palette.error, notice);
+                ui.colored_label(notice_colour(notice.kind, palette), notice.text);
             });
         }
 
@@ -2993,7 +3079,7 @@ impl BarracudaApp {
     /// saves nothing and says nothing; a file that cannot be written says why.
     fn export_log(&mut self, id: TraceId) {
         let Some(handle) = self.runtime.registry().handle(id) else {
-            self.notice = Some("there is no trace to export".to_string());
+            self.say(NoticeKind::Error, "there is no trace to export");
             return;
         };
         let events = handle.events();
@@ -3007,7 +3093,10 @@ impl BarracudaApp {
         };
         match write_log(&path, &events) {
             Ok(()) => self.notice = None,
-            Err(e) => self.notice = Some(format!("cannot save the log to {}: {e}", path.display())),
+            Err(e) => self.say(
+                NoticeKind::Error,
+                format!("cannot save the log to {}: {e}", path.display()),
+            ),
         }
     }
 
@@ -3032,7 +3121,7 @@ impl BarracudaApp {
             return;
         };
         if self.tabs[index].chat.turn.is_some() {
-            self.notice = Some("the model is still answering".to_string());
+            self.say(NoticeKind::Warning, "the model is still answering");
             return;
         }
         let prompt = self.tabs[index].chat.conversation.push_user(message);
@@ -3055,7 +3144,7 @@ impl BarracudaApp {
                 // must send it once.
                 self.tabs[index].chat.conversation.retract_user();
                 self.tabs[index].chat.conversation.fail(&e.to_string());
-                self.notice = Some(e.to_string());
+                self.say(NoticeKind::Error, e.to_string());
             }
         }
     }
@@ -3067,11 +3156,14 @@ impl BarracudaApp {
     /// it again sends it once.
     fn send_client(&mut self, message: &str) {
         if self.client.chat.turn.is_some() {
-            self.notice = Some("the endpoint is still answering".to_string());
+            self.say(NoticeKind::Warning, "the endpoint is still answering");
             return;
         }
         let Some(endpoint) = self.client.endpoint.clone() else {
-            self.notice = Some("the endpoint of the product is not running".to_string());
+            self.say(
+                NoticeKind::Error,
+                "the endpoint of the product is not running",
+            );
             return;
         };
         let model = self.client.models.first().map(|model| model.id.clone());
@@ -3100,7 +3192,10 @@ impl BarracudaApp {
             return;
         }
         let Some(endpoint) = self.client.endpoint.clone() else {
-            self.notice = Some("the endpoint of the product is not running".to_string());
+            self.say(
+                NoticeKind::Error,
+                "the endpoint of the product is not running",
+            );
             return;
         };
         let (sender, receiver) = channel();
@@ -3163,12 +3258,25 @@ fn watched_path(reports: &[SessionReport]) -> Option<PathBuf> {
 /// would only be wrong from then on — and a red line under a finished answer
 /// reads as a failure that never happened. A line about anything else is left
 /// where it is.
-fn drop_busy_notice(notice: &mut Option<String>) {
+fn drop_busy_notice(notice: &mut Option<Notice>) {
     if matches!(
-        notice.as_deref(),
+        notice.as_ref().map(|notice| notice.text.as_str()),
         Some("the model is still answering") | Some("the endpoint is still answering")
     ) {
         *notice = None;
+    }
+}
+
+/// The colour a line of the notice bar is painted in.
+///
+/// What ran is green, what the user should know is the colour of a warning,
+/// and what went wrong is red. A line that says "the session runs at 12288
+/// tokens" is painted as a thing to know and never as a failure.
+fn notice_colour(kind: NoticeKind, palette: theme::Palette) -> egui::Color32 {
+    match kind {
+        NoticeKind::Success => palette.ok,
+        NoticeKind::Warning => palette.warn,
+        NoticeKind::Error => palette.error,
     }
 }
 
@@ -3434,11 +3542,11 @@ fn budget_window(asked: Option<usize>, running: Option<usize>) -> Option<usize> 
 mod tests {
     use super::{
         budget_window, client_request, drain_one, drop_busy_notice, dropdown_label, library_height,
-        model_field_width, parse_context, parse_device, parse_max_tokens, parse_temperature,
-        parse_top_p, startup_model, watched_path, window_params, write_log, BarracudaApp,
-        ChatState, ClientTurn, Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT,
-        MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME,
-        WINDOW_ITEM_SPACING,
+        model_field_width, notice_colour, parse_context, parse_device, parse_max_tokens,
+        parse_temperature, parse_top_p, startup_model, watched_path, window_params, write_log,
+        BarracudaApp, ChatState, ClientTurn, Notice, NoticeKind, Turn, DEFAULT_WINDOW,
+        DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES,
+        TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::choices::{self, Facts};
@@ -3449,6 +3557,7 @@ mod tests {
         CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason, UNTIL_CONTEXT_FULL,
     };
     use crate::tuning::BackendChoice;
+    use crate::ui::theme;
     use crate::ui::trace_tab;
     use model::{OsReserve, RunMode};
     use std::path::PathBuf;
@@ -3740,7 +3849,7 @@ mod tests {
         app.send_client("hello");
         assert!(app.client.chat.turn.is_none(), "no turn is started");
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice(),
             Some("the endpoint of the product is not running")
         );
         assert!(
@@ -3980,25 +4089,79 @@ mod tests {
     /// and a banner about anything else stays.
     #[test]
     fn the_line_that_says_to_wait_goes_when_the_answer_arrives() {
-        let mut notice = Some("the model is still answering".to_string());
+        let mut notice = Some(Notice {
+            text: "the model is still answering".to_string(),
+            kind: NoticeKind::Warning,
+        });
         drop_busy_notice(&mut notice);
         assert_eq!(notice, None, "the answer has arrived");
 
-        let mut notice = Some("the endpoint is still answering".to_string());
+        let mut notice = Some(Notice {
+            text: "the endpoint is still answering".to_string(),
+            kind: NoticeKind::Warning,
+        });
         drop_busy_notice(&mut notice);
         assert_eq!(notice, None, "the answer has arrived");
 
-        let mut notice = Some("cannot save the log to C:\\x.jsonl".to_string());
+        let mut notice = Some(Notice {
+            text: "cannot save the log to C:\\x.jsonl".to_string(),
+            kind: NoticeKind::Error,
+        });
         drop_busy_notice(&mut notice);
         assert_eq!(
-            notice.as_deref(),
+            notice.as_ref().map(|notice| notice.text.as_str()),
             Some("cannot save the log to C:\\x.jsonl"),
             "a line about something else is not dropped"
         );
 
-        let mut notice: Option<String> = None;
+        let mut notice: Option<Notice> = None;
         drop_busy_notice(&mut notice);
         assert_eq!(notice, None);
+    }
+
+    /// The colour of the notice bar says what the line is: what ran is green,
+    /// what the user should know is the colour of a warning, and what went
+    /// wrong is red. A line that says what ran is never painted as a failure.
+    #[test]
+    fn the_notice_bar_is_painted_by_what_the_line_is() {
+        for choice in [theme::ThemeChoice::Dark, theme::ThemeChoice::Light] {
+            let palette = theme::palette(choice);
+            assert_eq!(notice_colour(NoticeKind::Success, palette), palette.ok);
+            assert_eq!(notice_colour(NoticeKind::Warning, palette), palette.warn);
+            assert_eq!(notice_colour(NoticeKind::Error, palette), palette.error);
+            assert_ne!(palette.ok, palette.error, "{choice:?}");
+            assert_ne!(palette.warn, palette.error, "{choice:?}");
+            assert_ne!(palette.ok, palette.warn, "{choice:?}");
+        }
+    }
+
+    /// What the window says carries what it is: something that ran, something
+    /// to know, or something to act on.
+    #[test]
+    fn every_line_of_the_notice_bar_says_what_it_is() {
+        let (_runtime, mut app) = window();
+
+        // Nothing to stop and nothing loaded are things to know, not failures.
+        app.stop_model();
+        assert_eq!(app.notice(), Some("no session is running a call"));
+        assert_eq!(app.notice_kind(), Some(NoticeKind::Warning));
+
+        app.unload_model();
+        assert_eq!(app.notice(), Some("no model is loaded"));
+        assert_eq!(app.notice_kind(), Some(NoticeKind::Warning));
+
+        // Something that ran.
+        app.refresh_models();
+        assert_eq!(app.notice_kind(), Some(NoticeKind::Success));
+
+        // Something the user has to act on.
+        app.load("");
+        assert_eq!(app.notice(), Some("the model reference is empty"));
+        assert_eq!(app.notice_kind(), Some(NoticeKind::Error));
+
+        app.apply_models_dir("   ");
+        assert_eq!(app.notice(), Some("the model folder is empty"));
+        assert_eq!(app.notice_kind(), Some(NoticeKind::Error));
     }
 
     /// A report of a session, for the file the disk row is about.
@@ -4126,6 +4289,8 @@ mod tests {
                 native_context: Some(4096),
                 kv_bytes_per_token: Some(4096),
                 thinks: Some(true),
+                attention_position_cap: Some(crate::tuning::ATTENTION_POSITION_CAP),
+                cache_in_host: false,
             },
             &model,
         );
@@ -4146,6 +4311,8 @@ mod tests {
                 native_context: Some(32_768),
                 kv_bytes_per_token: None,
                 thinks: Some(true),
+                attention_position_cap: Some(crate::tuning::ATTENTION_POSITION_CAP),
+                cache_in_host: false,
             },
             &model,
         );
@@ -4186,6 +4353,8 @@ mod tests {
                 native_context: Some(32_768),
                 kv_bytes_per_token: None,
                 thinks: Some(true),
+                attention_position_cap: Some(crate::tuning::ATTENTION_POSITION_CAP),
+                cache_in_host: false,
             },
             &model,
         );
@@ -4284,8 +4453,9 @@ mod tests {
         );
         assert_eq!(
             typed.fitted().options.context,
-            Some(crate::tuning::ATTENTION_POSITION_CAP),
-            "the load runs at the window this build holds"
+            Some(32_768),
+            "the window does not decide the ceiling: the attention path of the model does, and \
+             it is known only once the file is opened"
         );
     }
 
@@ -4368,6 +4538,8 @@ mod tests {
                 native_context: Some(4096),
                 kv_bytes_per_token: None,
                 thinks: Some(false),
+                attention_position_cap: Some(crate::tuning::ATTENTION_POSITION_CAP),
+                cache_in_host: false,
             },
             "owner/third:model.gguf",
         );
@@ -4657,7 +4829,7 @@ mod tests {
             app.index_of(watched).is_some(),
             "the session that was loaded again has a tab of its own"
         );
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(notice.contains("loaded again"), "{notice}");
         assert!(notice.contains("attempt 1"), "{notice}");
         runtime.shutdown();
@@ -4702,7 +4874,7 @@ mod tests {
             app.recovery.is_none(),
             "the window stopped watching: a model that is not there is not loaded again"
         );
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(notice.contains("not loaded again"), "{notice}");
         runtime.shutdown();
     }
@@ -4793,7 +4965,7 @@ mod tests {
 
         assert!(app.recovery.is_none(), "the user ended it");
         assert!(app.last_load.is_none());
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(notice.contains("not be loaded again"), "{notice}");
         runtime.shutdown();
     }
@@ -4857,12 +5029,15 @@ mod tests {
     }
 
     /// Every entry of a dropdown can be picked, and every value it writes runs:
-    /// a value this build cannot run is brought to the closest value it can,
-    /// and the note says what ran. Nothing is ever refused.
+    /// nothing about the context is decided before the model is opened, and a
+    /// model whose attention runs in the CUDA attention kernel is brought to
+    /// the longest window that kernel holds, with the note saying what ran.
+    /// Nothing is ever refused.
     #[test]
     fn every_value_a_dropdown_offers_can_be_picked_and_runs() {
         let facts = Facts::unknown();
         let cap = crate::tuning::ATTENTION_POSITION_CAP;
+        let kernel = crate::tuning::PositionCeiling::Kernel(cap);
         let mut brought_down = 0;
         for choice in choices::context_choices(&facts, None, cap) {
             let Some(value) = choice.value.as_deref() else {
@@ -4870,27 +5045,53 @@ mod tests {
             };
             let (context, note) = parse_context(value);
             assert!(note.is_none(), "{choice:?} is not a value: {note:?}");
-            let fitted = LoadOptions {
+            let asked = LoadOptions {
                 context,
                 ..LoadOptions::default()
-            }
-            .fitted();
+            };
+            // The window decides nothing about the ceiling of the context: the
+            // architecture of the model decides it, once its file is opened.
+            let kept = asked.fitted();
+            assert_eq!(kept.options, asked, "{choice:?}");
+            assert!(kept.notes.is_empty(), "{choice:?}: {:?}", kept.notes);
+            let beside = choice.note.clone().unwrap_or_default();
             match context {
                 Some(context) if context > cap => {
                     brought_down += 1;
+                    let fitted = asked.fitted_with(kernel);
                     assert_eq!(fitted.options.context, Some(cap), "{choice:?}");
                     assert!(
                         fitted.notes.join(" ").contains(&cap.to_string()),
                         "{choice:?} is brought down without naming the ceiling"
                     );
+                    assert!(
+                        beside.contains(&format!("this build holds {cap} positions")),
+                        "{choice:?} does not say what this build runs: {beside}"
+                    );
                 }
-                _ => assert!(fitted.notes.is_empty(), "{choice:?}: {:?}", fitted.notes),
+                _ => assert!(
+                    !beside.contains("this build holds"),
+                    "{choice:?} is at or below the ceiling and must not be capped: {beside}"
+                ),
             }
         }
         assert!(
             brought_down > 0,
-            "the ladder reaches above what this build holds, so nothing was brought down"
+            "the ladder reaches above what the kernel holds, so nothing was brought down"
         );
+        // A model whose attention runs outside that kernel is offered every
+        // length as it is: nothing this build decides caps it.
+        let unbounded = Facts {
+            attention_position_cap: None,
+            ..Facts::unknown()
+        };
+        for choice in choices::context_choices(&unbounded, None, usize::MAX) {
+            let beside = choice.note.clone().unwrap_or_default();
+            assert!(
+                !beside.contains("this build holds"),
+                "{choice:?} has no ceiling of this build: {beside}"
+            );
+        }
         for choice in choices::budget_choices(None) {
             let value = choice.value.as_deref().expect("the choice has a value");
             let (max_tokens, note) = parse_max_tokens(value);
@@ -4956,9 +5157,10 @@ mod tests {
     }
 
     /// A value the build cannot run never stops a load: the session is
-    /// started, it runs at the closest value the build can, and the window
-    /// says what ran in place of what was asked for. The typed value stays in
-    /// the field and in the settings.
+    /// started, and the typed value stays in the field and in the settings.
+    /// The window decides nothing about the ceiling of the context, because
+    /// the ceiling belongs to the attention path of the model, which is known
+    /// only once its file is opened: the session says what ran.
     #[test]
     fn a_load_with_a_value_the_build_cannot_run_is_started_and_says_what_ran() {
         // The load saves the settings, so the window of this test keeps its
@@ -4969,12 +5171,6 @@ mod tests {
         app.context_input = "999999".to_string();
         app.load("owner/name:file.gguf");
 
-        let notice = app.notice.clone().expect("the window says what ran");
-        assert!(notice.contains("999999"), "{notice}");
-        assert!(
-            notice.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
-            "{notice}"
-        );
         assert_eq!(
             runtime.reports().len(),
             1,
@@ -4984,6 +5180,12 @@ mod tests {
             app.context_input, "999999",
             "the typed value stays in the field"
         );
+        if let Some(notice) = app.notice() {
+            assert!(
+                !notice.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
+                "the window does not decide the ceiling of the context: {notice}"
+            );
+        }
         let entry = crate::persist::model_settings(&app.settings, "owner/name:file.gguf")
             .expect("the load is remembered");
         assert_eq!(
@@ -5095,7 +5297,7 @@ mod tests {
             "the trace is gone, so no row comes back"
         );
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice(),
             Some("the session was deleted"),
             "the window says what it did"
         );
@@ -5121,7 +5323,7 @@ mod tests {
         assert!(app.index_of(id).is_some());
         assert!(runtime.registry().handle(id).is_some());
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice(),
             Some("this session is answering a call; it can be deleted when the call ends")
         );
     }
@@ -5244,8 +5446,7 @@ mod tests {
         assert_eq!(runtime.models_dir(), before, "the folder did not change");
         assert!(app.settings.models_dir.is_none(), "nothing was written");
         assert!(
-            app.notice
-                .as_deref()
+            app.notice()
                 .is_some_and(|notice| notice.contains("models.txt")),
             "the window says why: {:?}",
             app.notice
@@ -5293,7 +5494,7 @@ mod tests {
         assert!(model.is_file(), "the file of the model stays on disk");
         assert_eq!(app.settings.hidden_models, vec![reference]);
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice(),
             Some("the model was taken out of the list; its file stays on disk")
         );
     }
@@ -5419,7 +5620,7 @@ mod tests {
             runtime.registry().handles().is_empty(),
             "nothing is fetched for a model that is already here"
         );
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(
             notice.contains("already on this machine"),
             "the window says the model is here: {notice}"
@@ -5536,7 +5737,7 @@ mod tests {
             app.index_of(id).is_some(),
             "the download has a tab of its own, so its progress is in a log"
         );
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(
             notice.contains(&app.download_input),
             "the window says what it fetches: {notice}"
@@ -5680,7 +5881,7 @@ mod tests {
         assert!(
             runtime.report(id).is_none(),
             "the model is out of memory: {notice}",
-            notice = app.notice.clone().unwrap_or_default()
+            notice = app.notice().unwrap_or_default()
         );
         assert!(
             runtime.registry().handle(id).is_some(),
@@ -5700,7 +5901,7 @@ mod tests {
             runtime.registry().handles().is_empty(),
             "nothing is started for an empty field, whatever the dropdown holds"
         );
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(
             notice.contains("empty") && notice.contains("owner/name:file.gguf"),
             "the window says what to type: {notice}"
@@ -5735,7 +5936,7 @@ mod tests {
             "the model that was dropped in is offered: {:?}",
             app.library
         );
-        let notice = app.notice.clone().unwrap_or_default();
+        let notice = app.notice().unwrap_or_default();
         assert!(
             notice.contains("read again"),
             "the window says what it did: {notice}"

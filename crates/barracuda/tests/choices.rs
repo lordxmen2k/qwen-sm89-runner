@@ -15,12 +15,15 @@ use gguf::Value;
 use tempfile::tempdir;
 use testutil::gguf_bytes;
 
-/// A model of 8K of context, whose cache costs 4 KiB a token.
+/// A model of 8K of context, whose cache costs 4 KiB a token, whose attention
+/// runs in the CUDA attention kernel of this build.
 fn facts() -> Facts {
     Facts {
         native_context: Some(8192),
         kv_bytes_per_token: Some(4096),
         thinks: Some(false),
+        attention_position_cap: Some(barracuda::tuning::ATTENTION_POSITION_CAP),
+        cache_in_host: false,
     }
 }
 
@@ -349,6 +352,67 @@ fn the_facts_of_a_model_are_read_from_its_header_alone() {
     // 2 layers x 2 kv heads x (16 + 16) x 2 bytes.
     assert_eq!(facts.kv_bytes_per_token, Some(256));
     assert_eq!(facts.thinks, Some(true));
+    assert!(
+        !facts.cache_in_host,
+        "the cache of a classic model is on the device"
+    );
+    assert_eq!(
+        facts.attention_position_cap,
+        Some(barracuda::tuning::ATTENTION_POSITION_CAP),
+        "the attention of a classic model runs in the CUDA attention kernel"
+    );
+}
+
+/// The cache of a qwen4exp engine is kept in system memory and holds the raw
+/// indexer keys beside the keys and the values, so what a token costs is its
+/// own arithmetic and not the arithmetic of a classic cache, and the memory
+/// the estimate is compared with is the memory of the host.
+#[test]
+fn the_facts_of_a_model_whose_cache_is_in_system_memory_are_read_from_its_own_rules() {
+    let dir = tempdir().unwrap();
+    let path: PathBuf = dir.path().join("qwen4exp.gguf");
+    fs::write(&path, testutil::qwen4exp_fixture_with_tokenizer(11)).unwrap();
+
+    let facts = Facts::read(&path).expect("the header is read");
+    assert!(facts.cache_in_host, "its cache is in system memory");
+    assert_eq!(
+        facts.attention_position_cap, None,
+        "its attention does not run in the CUDA attention kernel, so no ceiling of this build \
+         bounds its window"
+    );
+
+    let model = gguf::GgufModel::open(&path).expect("the fixture opens");
+    let cfg = model::qwen4exp::Qwen4ExpConfig::from_metadata(model.metadata(), &model)
+        .expect("the configuration of the fixture");
+    assert_eq!(
+        facts.kv_bytes_per_token,
+        Some(model::qwen4exp_host_bytes_per_token(&cfg) as u64),
+        "what a token costs is what the planner counts for the host"
+    );
+    assert!(
+        facts.kv_bytes_per_token.expect("a cost") > 0,
+        "a token costs something"
+    );
+}
+
+/// The note beside an entry names the memory the cache lives in, so a reader
+/// is never told that a cache in system memory does not fit the card.
+#[test]
+fn the_estimate_names_the_memory_the_cache_lives_in() {
+    let mut host = facts();
+    host.cache_in_host = true;
+    host.native_context = Some(1_048_576);
+    let choices = context_choices(&host, Some(16 * 1024 * 1024), usize::MAX);
+    let note = entry(&choices, "8K").note.clone().expect("the estimate");
+    assert!(note.contains("of cache in system memory"), "{note}");
+    assert!(note.contains("more than"), "{note}");
+
+    let device = context_choices(&facts(), Some(16 * 1024 * 1024), usize::MAX);
+    let note = entry(&device, "8K").note.clone().expect("the estimate");
+    assert!(
+        !note.contains("system memory"),
+        "the cache of this model is on the device: {note}"
+    );
 }
 
 #[test]

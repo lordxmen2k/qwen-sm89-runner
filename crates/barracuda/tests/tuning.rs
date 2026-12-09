@@ -1,13 +1,19 @@
 use barracuda::hardware::{GpuInfo, Hardware, HostInfo};
 use barracuda::tuning::{
     attempt_when_nothing_fits, budget, candidates, candidates_at, choose, cpu_skipped_reason,
-    needs_cpu_measurement, weight_budget, weights_note, BackendChoice, Candidate, TuningError,
-    ATTENTION_POSITION_CAP,
+    needs_cpu_measurement, weight_budget, weights_note, BackendChoice, Candidate, HostCeiling,
+    PositionCeiling, TuningError, ATTENTION_POSITION_CAP,
 };
 use model::{MemoryPlan, OsReserve, RunMode};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+
+/// The ceiling of an architecture whose attention runs in the CUDA attention
+/// kernel, which is the ceiling the candidates of these tests are built with.
+fn kernel() -> PositionCeiling {
+    PositionCeiling::Kernel(ATTENTION_POSITION_CAP)
+}
 
 /// A candidate of a backend.
 fn on(backend: BackendChoice, fits: bool, tps: Option<f64>) -> Candidate {
@@ -118,7 +124,7 @@ fn the_attention_cap_is_the_context_ceiling() {
 
 #[test]
 fn the_candidate_list_starts_with_the_cuda_backend() {
-    let list = candidates(&machine(), balanced(), &|_, _| fitting_plan());
+    let list = candidates(&machine(), balanced(), kernel(), &|_, _| fitting_plan());
     assert_eq!(
         list.len(),
         12,
@@ -139,7 +145,7 @@ fn the_candidate_list_starts_with_the_cuda_backend() {
 #[test]
 fn without_a_gpu_only_the_cpu_candidates_are_produced() {
     let hw = Hardware::from_parts(Vec::new(), HostInfo::default());
-    let list = candidates(&hw, balanced(), &|_, _| fitting_plan());
+    let list = candidates(&hw, balanced(), kernel(), &|_, _| fitting_plan());
     assert_eq!(list.len(), 6);
     assert!(list.iter().all(|c| c.backend == BackendChoice::CpuRef));
 }
@@ -148,7 +154,7 @@ fn without_a_gpu_only_the_cpu_candidates_are_produced() {
 /// offered: the tuner measures the backends at that context and at no other.
 #[test]
 fn a_context_the_caller_asked_for_is_the_only_one_offered() {
-    let list = candidates_at(&machine(), balanced(), 3000, &|_, _| fitting_plan());
+    let list = candidates_at(&machine(), balanced(), kernel(), 3000, &|_, _| fitting_plan());
     assert_eq!(list.len(), 2, "one candidate per backend: {list:?}");
     assert_eq!(list[0].backend, BackendChoice::Cuda);
     assert_eq!(list[1].backend, BackendChoice::CpuRef);
@@ -168,6 +174,7 @@ fn a_context_above_the_ceiling_is_offered_at_the_ceiling() {
     let list = candidates_at(
         &machine(),
         balanced(),
+        kernel(),
         ATTENTION_POSITION_CAP + 1,
         &|_, _| fitting_plan(),
     );
@@ -188,7 +195,7 @@ fn a_context_above_the_ceiling_is_offered_at_the_ceiling() {
 /// is offered is one token.
 #[test]
 fn a_context_of_zero_is_offered_at_one_token() {
-    let list = candidates_at(&machine(), balanced(), 0, &|_, _| fitting_plan());
+    let list = candidates_at(&machine(), balanced(), kernel(), 0, &|_, _| fitting_plan());
     assert_eq!(
         list.len(),
         2,
@@ -204,7 +211,7 @@ fn a_context_of_zero_is_offered_at_one_token() {
 #[test]
 fn a_context_that_was_asked_for_is_offered_on_the_host_alone_without_a_card() {
     let hw = Hardware::from_parts(Vec::new(), HostInfo::default());
-    let list = candidates_at(&hw, balanced(), 4096, &|_, _| fitting_plan());
+    let list = candidates_at(&hw, balanced(), kernel(), 4096, &|_, _| fitting_plan());
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].backend, BackendChoice::CpuRef);
     assert_eq!(list[0].ctx, 4096);
@@ -215,7 +222,7 @@ fn a_context_that_was_asked_for_is_offered_on_the_host_alone_without_a_card() {
 /// reference backend.
 #[test]
 fn the_budget_is_the_free_memory_minus_what_the_system_keeps() {
-    let list = candidates(&machine(), balanced(), &|_, _| fitting_plan());
+    let list = candidates(&machine(), balanced(), kernel(), &|_, _| fitting_plan());
     // The card has 12 GiB in all and 8 GiB free. Balanced keeps 5% of the
     // total, which is under the floor of 768 MiB, so the floor is kept.
     assert_eq!(list[0].vram_budget_bytes, 8 * GIB - 768 * MIB);
@@ -227,12 +234,16 @@ fn the_budget_is_the_free_memory_minus_what_the_system_keeps() {
 /// A mode that leaves the system less gives the model more.
 #[test]
 fn performance_leaves_the_system_less_than_normal() {
-    let normal = candidates(&machine(), OsReserve::for_mode(RunMode::Normal), &|_, _| {
-        fitting_plan()
-    });
+    let normal = candidates(
+        &machine(),
+        OsReserve::for_mode(RunMode::Normal),
+        kernel(),
+        &|_, _| fitting_plan(),
+    );
     let performance = candidates(
         &machine(),
         OsReserve::for_mode(RunMode::Performance),
+        kernel(),
         &|_, _| fitting_plan(),
     );
     assert!(
@@ -255,7 +266,7 @@ fn a_reserve_the_user_asked_for_is_what_is_kept() {
     let reserve = OsReserve::for_mode(RunMode::Balanced)
         .with_vram_bytes(4 * GIB)
         .with_ram_bytes(8 * GIB);
-    let list = candidates(&machine(), reserve, &|_, _| fitting_plan());
+    let list = candidates(&machine(), reserve, kernel(), &|_, _| fitting_plan());
     assert_eq!(list[0].vram_budget_bytes, 4 * GIB);
     assert_eq!(list[6].vram_budget_bytes, 8 * GIB);
 }
@@ -265,7 +276,7 @@ fn a_reserve_bigger_than_the_free_memory_leaves_no_budget() {
     let reserve = OsReserve::for_mode(RunMode::Balanced)
         .with_vram_bytes(64 * GIB)
         .with_ram_bytes(64 * GIB);
-    let list = candidates(&machine(), reserve, &|_, _| fitting_plan());
+    let list = candidates(&machine(), reserve, kernel(), &|_, _| fitting_plan());
     assert_eq!(list[0].vram_budget_bytes, 0);
     assert_eq!(list[6].vram_budget_bytes, 0);
 }
@@ -280,7 +291,7 @@ fn the_budget_of_a_machine_that_was_not_measured_is_nothing() {
 #[test]
 fn the_budget_is_the_same_number_the_candidates_carry() {
     let hw = machine();
-    let list = candidates(&hw, balanced(), &|_, _| fitting_plan());
+    let list = candidates(&hw, balanced(), kernel(), &|_, _| fitting_plan());
     assert_eq!(
         list[0].vram_budget_bytes,
         budget(&hw, BackendChoice::Cuda, balanced()) as u64
@@ -295,7 +306,7 @@ fn the_budget_is_the_same_number_the_candidates_carry() {
 /// would run on, not against the memory of another device.
 #[test]
 fn the_fit_of_a_candidate_is_the_answer_for_its_own_backend() {
-    let list = candidates(&machine(), balanced(), &|backend, _| {
+    let list = candidates(&machine(), balanced(), kernel(), &|backend, _| {
         if backend == BackendChoice::Cuda {
             fitting_plan()
         } else {
@@ -318,7 +329,7 @@ fn the_fit_of_a_candidate_is_the_answer_for_its_own_backend() {
 
 #[test]
 fn the_fit_of_a_candidate_is_the_answer_of_the_planner() {
-    let list = candidates(&machine(), balanced(), &|_, _| None);
+    let list = candidates(&machine(), balanced(), kernel(), &|_, _| None);
     assert!(
         list.iter().all(|candidate| !candidate.fits),
         "a context the planner cannot plan does not fit"
@@ -489,7 +500,7 @@ fn a_device_whose_memory_was_not_measured_attempts_the_smallest_context() {
 /// weights: the cache and the activations.
 #[test]
 fn a_candidate_carries_what_its_context_costs_beside_the_weights() {
-    let list = candidates(&machine(), balanced(), &|_, ctx| {
+    let list = candidates(&machine(), balanced(), kernel(), &|_, ctx| {
         Some(MemoryPlan {
             weights_bytes: 40 * GIB as usize,
             kv_bytes: ctx * 1024,
@@ -602,4 +613,82 @@ fn the_note_of_a_model_without_experts_says_that_layers_are_read_as_they_are_com
     );
     assert!(note.contains("6144 MiB"), "what the device holds: {note}");
     assert!(!note.contains("experts"), "there are no experts: {note}");
+}
+
+/// The ceiling of a model whose cache is in system memory: one token costs
+/// 45 KiB, the engine holds 1 MiB whatever the context is, and the machine has
+/// 12 GiB for it.
+fn host() -> HostCeiling {
+    HostCeiling {
+        per_token_bytes: 45 * 1024,
+        fixed_bytes: MIB as usize,
+        budget_bytes: 12 * GIB as usize,
+    }
+}
+
+#[test]
+fn the_longest_window_a_machine_can_hold_is_the_budget_minus_the_fixed_part() {
+    let ceiling = host();
+    let longest = (12 * GIB as usize - MIB as usize) / (45 * 1024);
+    assert_eq!(ceiling.max_ctx(), longest);
+    // The arithmetic is exact: a budget of exactly n tokens holds n tokens.
+    let exact = HostCeiling {
+        per_token_bytes: 4096,
+        fixed_bytes: 1024,
+        budget_bytes: 1024 + 4096 * 1000,
+    };
+    assert_eq!(exact.max_ctx(), 1000);
+    assert_eq!(
+        HostCeiling {
+            budget_bytes: 1024 + 4096 * 1000 - 1,
+            ..exact
+        }
+        .max_ctx(),
+        999,
+        "one byte short of a token holds the window below it"
+    );
+}
+
+#[test]
+fn a_window_the_machine_can_hold_is_kept_and_says_nothing() {
+    let ceiling = host();
+    for asked in [1usize, 4096, ceiling.max_ctx()] {
+        let (runs, note) = ceiling.fit(asked);
+        assert_eq!(runs, asked, "at {asked}");
+        assert!(note.is_none(), "at {asked}: {note:?}");
+    }
+}
+
+#[test]
+fn a_window_the_machine_cannot_hold_runs_at_the_longest_it_can_and_says_what_ran() {
+    let ceiling = host();
+    let asked = 1_048_576;
+    let (runs, note) = ceiling.fit(asked);
+    assert_eq!(runs, ceiling.max_ctx());
+    assert!(runs < asked);
+    let note = note.expect("what ran in place of what was asked for is said");
+    assert!(note.contains(&asked.to_string()), "what was asked: {note}");
+    assert!(note.contains(&runs.to_string()), "what ran: {note}");
+    assert!(
+        note.contains("system memory"),
+        "the ceiling is the memory of the machine: {note}"
+    );
+    // What the window would have taken, and what the machine has, are both
+    // named: 1048576 tokens at 45 KiB is 46080 MiB, and the engine holds
+    // 1 MiB more whatever the context is.
+    assert!(note.contains("46081 MiB"), "what it needs: {note}");
+    assert!(note.contains("12288 MiB"), "what the machine has: {note}");
+}
+
+#[test]
+fn a_machine_that_cannot_hold_the_fixed_part_runs_at_one_token() {
+    let ceiling = HostCeiling {
+        per_token_bytes: 45 * 1024,
+        fixed_bytes: 8 * GIB as usize,
+        budget_bytes: 4 * GIB as usize,
+    };
+    assert_eq!(ceiling.max_ctx(), 0, "no token fits");
+    let (runs, note) = ceiling.fit(1_048_576);
+    assert_eq!(runs, 1, "a window of no token cannot hold a token");
+    assert!(note.is_some(), "what ran is said");
 }

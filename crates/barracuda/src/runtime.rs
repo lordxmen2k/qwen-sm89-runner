@@ -130,38 +130,44 @@ pub struct Fitted {
 }
 
 impl LoadOptions {
+    /// The values a session can really run with before its model is opened.
+    ///
+    /// The ceiling of the context belongs to the attention path of the
+    /// architecture, which is known only once the header of the file has been
+    /// read, so nothing about the context is decided here: the worker fits it
+    /// again with [`LoadOptions::fitted_with`] once the architecture is known,
+    /// and says what ran. Everything else is fitted here.
+    pub fn fitted(&self) -> Fitted {
+        self.fitted_with(tuning::PositionCeiling::Memory)
+    }
+
     /// The values a session can really run with.
     ///
     /// Every value is kept when it can run. A value that cannot is brought to
     /// the closest value that can, and the note says what ran in its place:
-    /// the context to the longest window the attention path of this build
+    /// the context to the longest window the attention path of the model
     /// holds, a budget of zero to one token, a temperature that cannot be
     /// sampled to greedy, and a top-p that is not a share of the distribution
     /// to the nearest share there is.
     ///
+    /// The ceiling of the context belongs to the attention path of the
+    /// architecture, so it is given here: a model whose attention runs in the
+    /// CUDA attention kernel is capped by what a block of shared memory holds,
+    /// and a model whose attention runs outside that kernel is capped by
+    /// nothing this build decides.
+    ///
     /// Fitting is done once: options that were fitted are fitted again to
     /// themselves, with no note, so a caller that fits for its own report and
     /// a worker that fits again say the same thing once.
-    pub fn fitted(&self) -> Fitted {
+    pub fn fitted_with(&self, ceiling: tuning::PositionCeiling) -> Fitted {
         let mut options = *self;
         let mut notes: Vec<String> = Vec::new();
 
         if let Some(context) = options.context {
-            if context == 0 {
-                options.context = Some(1);
-                notes.push(
-                    "the context window of 0 tokens cannot hold a token: the session runs at 1 \
-                     token"
-                        .to_string(),
-                );
-            } else if context > tuning::ATTENTION_POSITION_CAP {
-                options.context = Some(tuning::ATTENTION_POSITION_CAP);
-                notes.push(format!(
-                    "the context window of {context} tokens is above the {} positions the \
-                     attention path of this build holds: the session runs at {} tokens",
-                    tuning::ATTENTION_POSITION_CAP,
-                    tuning::ATTENTION_POSITION_CAP
-                ));
+            let (fitted, note) = ceiling.fit(context);
+            options.context = Some(fitted);
+            if let Some(note) = note {
+                notes.push(note);
             }
         }
         if options.max_tokens == Some(0) {
@@ -1400,7 +1406,12 @@ impl Worker {
         // What was asked for before the load is brought to what this build
         // can run, and every change is a note in the trace: a value the user
         // sent is never refused, and what ran in its place is said.
-        let fitted = self.options.fitted();
+        //
+        // The ceiling of the context belongs to the attention path of the
+        // architecture, which is known only once the header of the file has
+        // been read, so the context is fitted again below, once the
+        // architecture is known. Nothing else depends on the architecture.
+        let fitted = self.options.fitted_with(tuning::PositionCeiling::Memory);
         for note in &fitted.notes {
             self.handle.emit(EventKind::Note { text: note.clone() });
         }
@@ -1528,10 +1539,42 @@ impl Worker {
             report.quantisation = Some(quantisation.clone());
         });
 
-        // The plan needs the free memory, so the probe runs before it. The
-        // probe is reported after the plan, in the order of the plan.
+        // The probe reads the machine once, and everything below is measured
+        // against it: the plan needs the free memory of the device, and the
+        // ceiling of the context needs the free memory of the host.
         let hardware = Hardware::probe();
         let reserve = self.reserve;
+
+        // The ceiling of the context belongs to the attention path of the
+        // architecture, which is known now: a model whose attention runs in the
+        // CUDA attention kernel is capped by what a block of shared memory
+        // holds, and a model whose attention runs outside that kernel is capped
+        // by nothing this build decides. The context is fitted here, once, and
+        // the note says what ran in place of what was asked for.
+        let ceiling = tuning::PositionCeiling::of_architecture(detection.architecture.as_deref());
+        if let Some(context) = self.options.context {
+            let (fitted, note) = ceiling.fit(context);
+            if let Some(note) = note {
+                self.options.context = Some(fitted);
+                self.handle.emit(EventKind::Note { text: note });
+            }
+        }
+
+        // The memory of the machine is a ceiling as well, for a model whose
+        // cache is kept in system memory: a window whose cache the machine
+        // cannot hold runs at the longest window it can hold, and the note
+        // names what was asked for, what it would have taken and what ran.
+        if let (Some(context), Some(host)) =
+            (self.options.context, arch.host_ceiling(&hardware, reserve))
+        {
+            let (fitted, note) = host.fit(context);
+            if let Some(note) = note {
+                self.options.context = Some(fitted);
+                self.handle.emit(EventKind::Note { text: note });
+            }
+        }
+
+        // The probe is reported after the plan, in the order of the plan.
         // The device the session is planned against first: the fastest one the
         // policy allows. Every candidate is planned against its own device.
         let preferred = [BackendChoice::Cuda, BackendChoice::CpuRef]
@@ -1539,13 +1582,15 @@ impl Worker {
             .find(|backend| self.policy.allows(*backend))
             .unwrap_or(BackendChoice::CpuRef);
         let available = tuning::budget(&hardware, preferred, reserve);
+        // The plan is taken at the context the session runs at, so the numbers
+        // it reports are the numbers of this session and not of a length it
+        // will never hold.
+        let planned_ctx = self
+            .options
+            .context
+            .unwrap_or(tuning::ATTENTION_POSITION_CAP);
         let memory = arch
-            .plan(
-                &model,
-                tuning::ATTENTION_POSITION_CAP,
-                available,
-                preferred,
-            )
+            .plan(&model, planned_ctx, available, preferred)
             .map_err(|e| LoadFailure::Unreported(e.to_string()))?;
         self.handle.emit(EventKind::PlanComputed {
             total_bytes: memory.total_bytes as u64,
@@ -1555,7 +1600,7 @@ impl Worker {
         // A model that keeps part of itself outside the device says so, so a
         // reader of the trace can tell a small device footprint from a small
         // memory footprint.
-        if let Some(text) = arch.memory_note(&model, tuning::ATTENTION_POSITION_CAP) {
+        if let Some(text) = arch.memory_note(&model, planned_ctx) {
             self.handle.emit(EventKind::Note { text });
         }
         self.handle.emit(EventKind::ProbeFinished {
@@ -1631,8 +1676,10 @@ impl Worker {
             .ok()
         };
         let mut list = match self.options.context {
-            Some(context) => tuning::candidates_at(&hardware, reserve, context, &plan_for),
-            None => tuning::candidates(&hardware, reserve, &plan_for),
+            Some(context) => {
+                tuning::candidates_at(&hardware, reserve, ceiling, context, &plan_for)
+            }
+            None => tuning::candidates(&hardware, reserve, ceiling, &plan_for),
         };
         list.retain(|candidate| self.policy.allows(candidate.backend));
         if let Some(device) = self.options.device {
@@ -2150,6 +2197,30 @@ impl Arch {
             plan.table_bytes / (1024 * 1024),
         ))
     }
+
+    /// The ceiling the memory of the machine puts on the context of this
+    /// model, when its cache is kept in system memory.
+    ///
+    /// The cache of a qwen4exp engine is linear in the context, so the longest
+    /// window the machine can hold is a number. A classic model keeps its cache
+    /// on the device, where the plan and the tuner already bound it, so it has
+    /// no ceiling here. A machine whose free memory was not measured has none
+    /// either: a budget is never a guess.
+    fn host_ceiling(&self, hw: &Hardware, reserve: OsReserve) -> Option<tuning::HostCeiling> {
+        let Arch::Qwen4Exp { cfg, .. } = self else {
+            return None;
+        };
+        let free = hw.host.free_ram_bytes?;
+        let keep = reserve.ram_bytes(hw.host.total_ram_bytes);
+        let budget = usize::try_from(free)
+            .ok()?
+            .saturating_sub(usize::try_from(keep).ok()?);
+        Some(tuning::HostCeiling {
+            per_token_bytes: model::qwen4exp_host_bytes_per_token(cfg),
+            fixed_bytes: model::qwen4exp_host_fixed_bytes(cfg),
+            budget_bytes: budget,
+        })
+    }
 }
 
 /// The engine of a session, whichever backend it runs on and whichever
@@ -2512,6 +2583,7 @@ mod tests {
         DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
     };
     use super::{EventKind, Runtime, Session, BUSY};
+    use crate::tuning;
     use crate::tuning::ATTENTION_POSITION_CAP;
     use std::sync::atomic::{AtomicBool, AtomicU8};
     use std::sync::mpsc::channel;
@@ -2767,8 +2839,8 @@ mod tests {
         assert!(note.contains('1'), "{note}");
     }
 
-    /// A window above what the attention path of this build holds runs at the
-    /// longest window the build holds, and the note names both numbers.
+    /// A window above what the CUDA attention kernel holds runs at the longest
+    /// window the kernel holds, and the note names both numbers.
     #[test]
     fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
         let context = ATTENTION_POSITION_CAP + 1;
@@ -2776,13 +2848,149 @@ mod tests {
             context: Some(context),
             ..LoadOptions::default()
         }
-        .fitted();
+        .fitted_with(tuning::PositionCeiling::Kernel(ATTENTION_POSITION_CAP));
         assert_eq!(fitted.options.context, Some(ATTENTION_POSITION_CAP));
         let note = fitted.notes.join(" ");
         assert!(note.contains(&context.to_string()), "{note}");
         assert!(
             note.contains(&ATTENTION_POSITION_CAP.to_string()),
             "the note names the ceiling: {note}"
+        );
+    }
+
+    /// The ceiling belongs to the attention path of the architecture, so
+    /// nothing about the context is decided before the model is opened: a
+    /// window that is longer than the kernel holds is kept until the
+    /// architecture says which ceiling it has.
+    #[test]
+    fn the_context_is_kept_until_the_architecture_of_the_model_is_known() {
+        let asked = LoadOptions {
+            context: Some(1_048_576),
+            ..LoadOptions::default()
+        };
+        let fitted = asked.fitted();
+        assert_eq!(fitted.options.context, Some(1_048_576));
+        assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
+    }
+
+    /// An architecture whose attention does not run in the CUDA attention
+    /// kernel has no ceiling of this build: its window is the window that was
+    /// asked for, and only the memory of the machine bounds it.
+    #[test]
+    fn an_architecture_whose_attention_is_not_in_the_kernel_has_no_ceiling() {
+        assert_eq!(
+            tuning::PositionCeiling::of_architecture(Some(model::qwen4exp::ARCH)),
+            tuning::PositionCeiling::Memory
+        );
+        assert_eq!(
+            tuning::PositionCeiling::of_architecture(Some("qwen3")),
+            tuning::PositionCeiling::Kernel(ATTENTION_POSITION_CAP)
+        );
+        assert_eq!(
+            tuning::PositionCeiling::of_architecture(None),
+            tuning::PositionCeiling::Kernel(ATTENTION_POSITION_CAP),
+            "an architecture this build does not name is read through the classic path"
+        );
+
+        let asked = LoadOptions {
+            context: Some(1_048_576),
+            ..LoadOptions::default()
+        };
+        let fitted = asked.fitted_with(tuning::PositionCeiling::Memory);
+        assert_eq!(fitted.options.context, Some(1_048_576));
+        assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
+    }
+
+    /// The memory of the machine bounds the window of a model whose cache is
+    /// kept in system memory: the longest window is what the free memory holds
+    /// after what the system keeps, a window the machine cannot hold runs at
+    /// the longest it can, and a machine whose free memory was not measured
+    /// bounds nothing, because a budget is never a guess.
+    #[test]
+    fn the_memory_of_the_machine_bounds_the_window_of_a_model_whose_cache_is_in_system_memory() {
+        let file = tempfile::NamedTempFile::new().expect("a temporary file");
+        std::fs::write(file.path(), testutil::qwen4exp_fixture_with_tokenizer(11))
+            .expect("the fixture is written");
+        let model = gguf::GgufModel::open(file.path()).expect("the fixture opens");
+        let cfg = model::qwen4exp::Qwen4ExpConfig::from_metadata(model.metadata(), &model)
+            .expect("the configuration of the fixture");
+        let map = model::qwen4exp::validate(&model, &cfg).expect("the tensor map");
+        let per_token = model::qwen4exp_host_bytes_per_token(&cfg);
+        let fixed = model::qwen4exp_host_fixed_bytes(&cfg);
+        assert!(per_token > 0, "a token costs something");
+        let arch = super::Arch::Qwen4Exp { cfg, map };
+
+        // Nothing is kept for the system here, so the whole free memory is the
+        // budget of the cache, and it holds a thousand tokens.
+        let reserve = model::OsReserve::for_mode(model::RunMode::Balanced).with_ram_bytes(0);
+        let free = (fixed + per_token * 1000) as u64;
+        let hw = crate::hardware::Hardware::from_parts(
+            Vec::new(),
+            crate::hardware::HostInfo {
+                logical_cores: Some(4),
+                physical_cores: Some(2),
+                total_ram_bytes: Some(free * 2),
+                free_ram_bytes: Some(free),
+            },
+        );
+        let ceiling = arch
+            .host_ceiling(&hw, reserve)
+            .expect("the machine bounds the window");
+        assert_eq!(ceiling.max_ctx(), 1000);
+        assert_eq!(ceiling.fit(1000), (1000, None), "what fits is kept");
+        let (runs, note) = ceiling.fit(1_048_576);
+        assert_eq!(runs, 1000, "the longest window the machine holds");
+        assert!(
+            note.expect("what ran is said").contains("system memory"),
+            "the note names the memory that bounds the window"
+        );
+
+        // A machine whose free memory was not measured bounds nothing.
+        let unknown = crate::hardware::Hardware::from_parts(
+            Vec::new(),
+            crate::hardware::HostInfo {
+                logical_cores: None,
+                physical_cores: None,
+                total_ram_bytes: None,
+                free_ram_bytes: None,
+            },
+        );
+        assert!(
+            arch.host_ceiling(&unknown, reserve).is_none(),
+            "a budget that was not measured is not a budget"
+        );
+    }
+
+    /// A classic model keeps its cache on the device, where the plan and the
+    /// tuner already bound it, so the memory of the host is no ceiling of its
+    /// window.
+    #[test]
+    fn a_classic_model_is_not_bounded_by_the_memory_of_the_host() {
+        let file = tempfile::NamedTempFile::new().expect("a temporary file");
+        std::fs::write(
+            file.path(),
+            testutil::qwen3_fixture_seeded_with_tokenizer(7),
+        )
+        .expect("the fixture is written");
+        let model = gguf::GgufModel::open(file.path()).expect("the fixture opens");
+        let detection = model::detect::detect_model(&model);
+        let cfg = model::ArchConfig::from_detected(model.metadata(), &model, &detection)
+            .expect("the configuration of the fixture");
+        let map = model::validate(&model, &cfg).expect("the tensor map");
+        let arch = super::Arch::Classic { cfg, map };
+        let hw = crate::hardware::Hardware::from_parts(
+            Vec::new(),
+            crate::hardware::HostInfo {
+                logical_cores: Some(4),
+                physical_cores: Some(2),
+                total_ram_bytes: Some(64 << 30),
+                free_ram_bytes: Some(1 << 20),
+            },
+        );
+        assert!(
+            arch.host_ceiling(&hw, model::OsReserve::for_mode(model::RunMode::Balanced))
+                .is_none(),
+            "the cache of a classic model is not in the memory of the host"
         );
     }
 
@@ -2940,6 +3148,65 @@ mod tests {
         let fit = fit_call(&params, 512, &LoadOptions::default(), vec![1, 2, 3]).expect("a call");
         assert_eq!(fit.budget, 509);
         assert!(fit.notes.is_empty(), "{:?}", fit.notes);
+    }
+
+    /// The prompt and the reply share the window at every window this model
+    /// can be asked for, and not only at the small ones: what a call reads
+    /// plus what it may produce is never above the window, whatever was asked
+    /// for. A reply that fits is produced in full; a reply above what the
+    /// window has left is cut to what is left, and says so.
+    #[test]
+    fn the_prompt_and_the_reply_share_the_window_at_every_window_of_this_model() {
+        for ctx in [12_288usize, 32_768, 262_144, 1_048_576] {
+            for asked in [UNTIL_CONTEXT_FULL, 1, 4096, ctx, ctx.saturating_mul(2)] {
+                for prompt in [1usize, ctx / 2, ctx - 1, ctx, ctx + 1, ctx * 2] {
+                    let ids: Vec<u32> = (0..prompt as u32).collect();
+                    let fit = fit_call(
+                        &CallParams {
+                            max_tokens: Some(asked),
+                            ..CallParams::default()
+                        },
+                        ctx,
+                        &LoadOptions::default(),
+                        ids,
+                    )
+                    .expect("a prompt of at least one token is a call");
+                    assert_eq!(fit.resolved.ctx, ctx, "the window of the session is kept");
+                    let left = fit.resolved.ctx - fit.ids.len();
+                    assert!(
+                        fit.ids.len() + fit.budget <= fit.resolved.ctx,
+                        "a prompt of {} and a reply of {} are above the window of {}: asked for a \
+                         reply of {asked} at a window of {ctx} with a prompt of {prompt}",
+                        fit.ids.len(),
+                        fit.budget,
+                        fit.resolved.ctx
+                    );
+                    if asked == UNTIL_CONTEXT_FULL {
+                        assert_eq!(
+                            fit.budget, left,
+                            "an uncapped reply is what the window holds"
+                        );
+                    } else if asked <= left {
+                        assert_eq!(fit.budget, asked, "a reply that fits is produced in full");
+                        assert!(
+                            fit.notes.iter().all(|note| !note.contains("above the")),
+                            "a reply that fits is not reported as cut: {:?}",
+                            fit.notes
+                        );
+                    } else {
+                        assert_eq!(
+                            fit.budget, left,
+                            "a reply above the window is cut to what is left"
+                        );
+                        assert!(
+                            fit.notes.iter().any(|note| note.contains("above the")),
+                            "a reply that was cut says so: {:?}",
+                            fit.notes
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// A prompt longer than the window is cut in the middle, so the start of

@@ -1352,8 +1352,8 @@ mod tests {
     #[test]
     fn settings_this_build_cannot_run_are_brought_to_what_it_can_and_say_so() {
         let mut settings = Settings::default();
-        // A window above the positions this build holds, and a reply that is
-        // not below the window it shares with the prompt.
+        // A window above the positions the CUDA attention kernel holds, and a
+        // reply that is not below the window it shares with the prompt.
         remember_model_settings(
             &mut settings,
             "owner/name:model.gguf",
@@ -1366,19 +1366,19 @@ mod tests {
         let fitted = load_options(&settings, "owner/name:model.gguf");
         assert_eq!(
             fitted.options.context,
-            Some(crate::tuning::ATTENTION_POSITION_CAP),
-            "the session runs at the longest window this build holds"
+            Some(32_768),
+            "the context is kept: the ceiling belongs to the attention path of the model, \
+             which is known only once its file is opened"
         );
         assert_eq!(
             fitted.options.max_tokens,
             Some(16_384),
             "the budget the user asked for is kept"
         );
-        let note = fitted.notes.join(" ");
-        assert!(note.contains("32768"), "{note}");
         assert!(
-            note.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
-            "the note names what this build holds: {note}"
+            fitted.notes.is_empty(),
+            "nothing is changed before the model is opened: {:?}",
+            fitted.notes
         );
 
         // A reply that is not below the window is kept, and the note says what
