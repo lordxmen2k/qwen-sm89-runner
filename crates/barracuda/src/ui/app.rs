@@ -4125,7 +4125,10 @@ mod tests {
     /// before it runs.
     #[test]
     fn a_window_loads_nothing_when_it_was_not_asked_to_run_on_start() {
-        let (runtime, mut app) = window();
+        // A directory of its own, so a run of this test that does start a
+        // load never writes a settings file into the crate.
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
         assert!(!app.settings.run_on_start);
 
         app.start();
