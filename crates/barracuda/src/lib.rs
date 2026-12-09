@@ -238,16 +238,59 @@ pub fn run_serve() -> Result<(), BarracudaError> {
         Retries::Off => None,
         _ => Some(Supervisor::new(model.clone(), options, retries, session)),
     };
+    // The notes the worker writes after the model is opened -- what ran in
+    // place of what was asked for, once the architecture of the model is
+    // known -- are printed as they arrive, the way the notes of the settings
+    // are printed before the load.
+    let mut read: std::collections::HashMap<trace::TraceId, NotesRead> =
+        std::collections::HashMap::new();
     loop {
         std::thread::sleep(SERVE_TICK);
         // A worker that ended without a word leaves a session that reads as a
         // load that is still running for ever: it is marked here, so the trace
         // says why the endpoint has no model.
         runtime.note_dead_workers();
+        for report in runtime.reports() {
+            let seen = read.entry(report.id).or_default();
+            for note in worker_notes(runtime.registry(), report.id, seen) {
+                eprintln!("barracuda: {note}");
+            }
+        }
         if let Some(line) = serve_tick(&mut supervisor, &runtime, &model) {
             println!("{line}");
         }
     }
+}
+
+/// What the endpoint has already read of the trace of a session.
+#[derive(Debug, Default)]
+struct NotesRead {
+    /// The sequence of the last event that was read.
+    cursor: u64,
+    /// Whether the model of the session was opened.
+    ///
+    /// The notes the settings were fitted with are printed before the load, so
+    /// a note the worker writes before the model is opened says nothing new;
+    /// the notes written once the architecture of the model is known do.
+    opened: bool,
+}
+
+/// The notes the worker of a session wrote since the last look, in order.
+fn worker_notes(
+    registry: &trace::TraceRegistry,
+    id: trace::TraceId,
+    read: &mut NotesRead,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for event in registry.events_since(id, read.cursor) {
+        read.cursor = event.seq;
+        match &event.kind {
+            trace::EventKind::OpenFinished { .. } => read.opened = true,
+            trace::EventKind::Note { text } if read.opened => out.push(text.clone()),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// One look at the session the endpoint serves.
@@ -278,8 +321,48 @@ fn serve_tick(
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_tick, Retries, Supervisor};
+    use super::{serve_tick, worker_notes, NotesRead, Retries, Supervisor};
     use crate::runtime::{LoadOptions, Runtime};
+
+    /// The notes the worker writes once the model is opened are printed, and
+    /// the notes the settings were already fitted with are not printed twice.
+    #[test]
+    fn the_notes_of_the_worker_are_read_once_the_model_is_opened() {
+        let runtime = Runtime::new();
+        let handle = runtime.registry().start_trace("owner/name:model.gguf");
+        let id = handle.id();
+        handle.emit(trace::EventKind::Note {
+            text: "what the settings were fitted with".to_string(),
+        });
+        handle.emit(trace::EventKind::OpenFinished {
+            arch: "qwen4exp".to_string(),
+            layers: 41,
+            quantisation: "IQ4_XS".to_string(),
+            bytes: 1,
+        });
+        handle.emit(trace::EventKind::Note {
+            text: "the session runs at 262144 tokens".to_string(),
+        });
+
+        let mut read = NotesRead::default();
+        assert_eq!(
+            worker_notes(runtime.registry(), id, &mut read),
+            vec!["the session runs at 262144 tokens".to_string()],
+            "only what the settings could not say is read"
+        );
+        assert!(
+            worker_notes(runtime.registry(), id, &mut read).is_empty(),
+            "a note is read once"
+        );
+
+        handle.emit(trace::EventKind::Note {
+            text: "a note that arrives later".to_string(),
+        });
+        assert_eq!(
+            worker_notes(runtime.registry(), id, &mut read),
+            vec!["a note that arrives later".to_string()]
+        );
+    }
 
     /// A model reference that names a file of this machine that is not there:
     /// a load of it fails at once, without a network.
