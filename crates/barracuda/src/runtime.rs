@@ -130,45 +130,31 @@ pub struct Fitted {
 }
 
 impl LoadOptions {
-    /// The values a session can really run with before its model is opened.
-    ///
-    /// The ceiling of the context belongs to the attention path of the
-    /// architecture, which is known only once the header of the file has been
-    /// read, so nothing about the context is decided here: the worker fits it
-    /// again with [`LoadOptions::fitted_with`] once the architecture is known,
-    /// and says what ran. Everything else is fitted here.
-    pub fn fitted(&self) -> Fitted {
-        self.fitted_with(tuning::PositionCeiling::Memory)
-    }
-
     /// The values a session can really run with.
     ///
-    /// Every value is kept when it can run. A value that cannot is brought to
-    /// the closest value that can, and the note says what ran in its place:
-    /// the context to the longest window the attention path of the model
-    /// holds, a budget of zero to one token, a temperature that cannot be
-    /// sampled to greedy, and a top-p that is not a share of the distribution
-    /// to the nearest share there is.
-    ///
-    /// The ceiling of the context belongs to the attention path of the
-    /// architecture, so it is given here: a model whose attention runs in the
-    /// CUDA attention kernel is capped by what a block of shared memory holds,
-    /// and a model whose attention runs outside that kernel is capped by
-    /// nothing this build decides.
+    /// The context is never brought down: the window the user set is the
+    /// window the session is built at, and a window the machine or the
+    /// attention kernel cannot hold fails when it is reached. A window of no
+    /// token cannot hold a token, so it runs at one token. Every other value
+    /// that cannot run is brought to the closest value that can, and the note
+    /// says what ran in its place: a budget of zero to one token, a
+    /// temperature that cannot be sampled to greedy, and a top-p that is not a
+    /// share of the distribution to the nearest share there is.
     ///
     /// Fitting is done once: options that were fitted are fitted again to
     /// themselves, with no note, so a caller that fits for its own report and
     /// a worker that fits again say the same thing once.
-    pub fn fitted_with(&self, ceiling: tuning::PositionCeiling) -> Fitted {
+    pub fn fitted(&self) -> Fitted {
         let mut options = *self;
         let mut notes: Vec<String> = Vec::new();
 
-        if let Some(context) = options.context {
-            let (fitted, note) = ceiling.fit(context);
-            options.context = Some(fitted);
-            if let Some(note) = note {
-                notes.push(note);
-            }
+        if options.context == Some(0) {
+            options.context = Some(1);
+            notes.push(
+                "the context window of 0 tokens cannot hold a token: the session runs at 1 \
+                 token"
+                    .to_string(),
+            );
         }
         if options.max_tokens == Some(0) {
             options.max_tokens = Some(1);
@@ -1403,15 +1389,13 @@ impl Worker {
             model_ref: spec.clone(),
         });
 
-        // What was asked for before the load is brought to what this build
-        // can run, and every change is a note in the trace: a value the user
-        // sent is never refused, and what ran in its place is said.
-        //
-        // The ceiling of the context belongs to the attention path of the
-        // architecture, which is known only once the header of the file has
-        // been read, so the context is fitted again below, once the
-        // architecture is known. Nothing else depends on the architecture.
-        let fitted = self.options.fitted_with(tuning::PositionCeiling::Memory);
+        // What was asked for before the load is what the session is built at,
+        // and the few values that cannot run at all are brought to the closest
+        // value that can, with a note in the trace. The context is never
+        // brought down: a window the machine or the attention kernel cannot
+        // hold is attempted at the length that was asked for, and fails when it
+        // is reached.
+        let fitted = self.options.fitted();
         for note in &fitted.notes {
             self.handle.emit(EventKind::Note { text: note.clone() });
         }
@@ -1547,30 +1531,26 @@ impl Worker {
 
         // The ceiling of the context belongs to the attention path of the
         // architecture, which is known now: a model whose attention runs in the
-        // CUDA attention kernel is capped by what a block of shared memory
-        // holds, and a model whose attention runs outside that kernel is capped
-        // by nothing this build decides. The context is fitted here, once, and
-        // the note says what ran in place of what was asked for.
+        // CUDA attention kernel meets the ceiling of that kernel, and a model
+        // whose attention runs outside it meets nothing this build decides.
+        // The window is not changed here: what it will meet is said, and the
+        // session is built at the length that was asked for.
         let ceiling = tuning::PositionCeiling::of_architecture(detection.architecture.as_deref());
         if let Some(context) = self.options.context {
-            let (fitted, note) = ceiling.fit(context);
-            if let Some(note) = note {
-                self.options.context = Some(fitted);
-                self.handle.emit(EventKind::Note { text: note });
+            if let Some(text) = ceiling.note(context) {
+                self.handle.emit(EventKind::Note { text });
             }
         }
 
         // The memory of the machine is a ceiling as well, for a model whose
-        // cache is kept in system memory: a window whose cache the machine
-        // cannot hold runs at the longest window it can hold, and the note
-        // names what was asked for, what it would have taken and what ran.
+        // cache is kept in system memory. A window whose cache the machine
+        // cannot hold is built at the length that was asked for, and the note
+        // names what it needs and what the machine has for it.
         if let (Some(context), Some(host)) =
             (self.options.context, arch.host_ceiling(&hardware, reserve))
         {
-            let (fitted, note) = host.fit(context);
-            if let Some(note) = note {
-                self.options.context = Some(fitted);
-                self.handle.emit(EventKind::Note { text: note });
+            if let Some(text) = host.note(context) {
+                self.handle.emit(EventKind::Note { text });
             }
         }
 
@@ -1676,10 +1656,8 @@ impl Worker {
             .ok()
         };
         let mut list = match self.options.context {
-            Some(context) => {
-                tuning::candidates_at(&hardware, reserve, ceiling, context, &plan_for)
-            }
-            None => tuning::candidates(&hardware, reserve, ceiling, &plan_for),
+            Some(context) => tuning::candidates_at(&hardware, reserve, context, &plan_for),
+            None => tuning::candidates(&hardware, reserve, &plan_for),
         };
         list.retain(|candidate| self.policy.allows(candidate.backend));
         if let Some(device) = self.options.device {
@@ -2839,31 +2817,42 @@ mod tests {
         assert!(note.contains('1'), "{note}");
     }
 
-    /// A window above what the CUDA attention kernel holds runs at the longest
-    /// window the kernel holds, and the note names both numbers.
+    /// A window above what the CUDA attention kernel holds is not brought
+    /// down: the session is built at the length that was asked for, and what
+    /// the window will meet is said by the ceiling of the architecture.
     #[test]
-    fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
+    fn a_context_above_the_ceiling_is_not_brought_down() {
         let context = ATTENTION_POSITION_CAP + 1;
         let fitted = LoadOptions {
             context: Some(context),
             ..LoadOptions::default()
         }
-        .fitted_with(tuning::PositionCeiling::Kernel(ATTENTION_POSITION_CAP));
-        assert_eq!(fitted.options.context, Some(ATTENTION_POSITION_CAP));
-        let note = fitted.notes.join(" ");
+        .fitted();
+        assert_eq!(
+            fitted.options.context,
+            Some(context),
+            "the window the user set is the window the session is built at"
+        );
+        assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
+        let note = tuning::PositionCeiling::Kernel(ATTENTION_POSITION_CAP)
+            .note(context)
+            .expect("what the window will meet is said");
         assert!(note.contains(&context.to_string()), "{note}");
         assert!(
             note.contains(&ATTENTION_POSITION_CAP.to_string()),
-            "the note names the ceiling: {note}"
+            "the note names what the kernel holds: {note}"
+        );
+        assert!(
+            note.contains("built at"),
+            "the note says the session is built at what was asked: {note}"
         );
     }
 
-    /// The ceiling belongs to the attention path of the architecture, so
-    /// nothing about the context is decided before the model is opened: a
-    /// window that is longer than the kernel holds is kept until the
-    /// architecture says which ceiling it has.
+    /// Nothing about the context is decided before the model is opened, and
+    /// nothing is decided after it either: a window of a million tokens is
+    /// kept.
     #[test]
-    fn the_context_is_kept_until_the_architecture_of_the_model_is_known() {
+    fn a_window_of_a_million_tokens_is_kept() {
         let asked = LoadOptions {
             context: Some(1_048_576),
             ..LoadOptions::default()
@@ -2896,9 +2885,15 @@ mod tests {
             context: Some(1_048_576),
             ..LoadOptions::default()
         };
-        let fitted = asked.fitted_with(tuning::PositionCeiling::Memory);
+        let fitted = asked.fitted();
         assert_eq!(fitted.options.context, Some(1_048_576));
         assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
+        assert_eq!(
+            tuning::PositionCeiling::of_architecture(Some(model::qwen4exp::ARCH))
+                .note(1_048_576),
+            None,
+            "nothing this build decides bounds the window of this architecture"
+        );
     }
 
     /// The memory of the machine bounds the window of a model whose cache is
@@ -2937,12 +2932,21 @@ mod tests {
             .host_ceiling(&hw, reserve)
             .expect("the machine bounds the window");
         assert_eq!(ceiling.max_ctx(), 1000);
-        assert_eq!(ceiling.fit(1000), (1000, None), "what fits is kept");
-        let (runs, note) = ceiling.fit(1_048_576);
-        assert_eq!(runs, 1000, "the longest window the machine holds");
+        assert_eq!(
+            ceiling.note(1000),
+            None,
+            "a window the machine holds says nothing"
+        );
+        let note = ceiling
+            .note(1_048_576)
+            .expect("what the window will meet is said");
         assert!(
-            note.expect("what ran is said").contains("system memory"),
+            note.contains("system memory"),
             "the note names the memory that bounds the window"
+        );
+        assert!(
+            note.contains("built at 1048576 tokens"),
+            "the window is not brought down: {note}"
         );
 
         // A machine whose free memory was not measured bounds nothing.

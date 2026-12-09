@@ -5028,17 +5028,16 @@ mod tests {
         assert_eq!(parse_device("tpu").0, None);
     }
 
-    /// Every entry of a dropdown can be picked, and every value it writes runs:
-    /// nothing about the context is decided before the model is opened, and a
-    /// model whose attention runs in the CUDA attention kernel is brought to
-    /// the longest window that kernel holds, with the note saying what ran.
-    /// Nothing is ever refused.
+    /// Every entry of a dropdown can be picked, and every value it writes is
+    /// the value the session is built at: nothing about the context is decided
+    /// before the model is opened, and nothing is brought down after it. An
+    /// entry above what the attention kernel of this build holds says what
+    /// will happen, and is still offered. Nothing is ever refused.
     #[test]
     fn every_value_a_dropdown_offers_can_be_picked_and_runs() {
         let facts = Facts::unknown();
         let cap = crate::tuning::ATTENTION_POSITION_CAP;
-        let kernel = crate::tuning::PositionCeiling::Kernel(cap);
-        let mut brought_down = 0;
+        let mut above = 0;
         for choice in choices::context_choices(&facts, None, cap) {
             let Some(value) = choice.value.as_deref() else {
                 continue;
@@ -5049,38 +5048,36 @@ mod tests {
                 context,
                 ..LoadOptions::default()
             };
-            // The window decides nothing about the ceiling of the context: the
-            // architecture of the model decides it, once its file is opened.
+            // The window the user set is the window the session is built at:
+            // nothing this build decides brings it down.
             let kept = asked.fitted();
             assert_eq!(kept.options, asked, "{choice:?}");
             assert!(kept.notes.is_empty(), "{choice:?}: {:?}", kept.notes);
             let beside = choice.note.clone().unwrap_or_default();
             match context {
                 Some(context) if context > cap => {
-                    brought_down += 1;
-                    let fitted = asked.fitted_with(kernel);
-                    assert_eq!(fitted.options.context, Some(cap), "{choice:?}");
+                    above += 1;
                     assert!(
-                        fitted.notes.join(" ").contains(&cap.to_string()),
-                        "{choice:?} is brought down without naming the ceiling"
+                        beside.contains(&format!("holds {cap} positions")),
+                        "{choice:?} does not say what the kernel holds: {beside}"
                     );
                     assert!(
-                        beside.contains(&format!("this build holds {cap} positions")),
-                        "{choice:?} does not say what this build runs: {beside}"
+                        beside.contains("attempted and fails"),
+                        "{choice:?} does not say what will happen: {beside}"
                     );
                 }
                 _ => assert!(
-                    !beside.contains("this build holds"),
-                    "{choice:?} is at or below the ceiling and must not be capped: {beside}"
+                    !beside.contains("holds"),
+                    "{choice:?} is at or below what the kernel holds: {beside}"
                 ),
             }
         }
         assert!(
-            brought_down > 0,
-            "the ladder reaches above what the kernel holds, so nothing was brought down"
+            above > 0,
+            "the ladder reaches above what the kernel holds, so nothing was said about it"
         );
         // A model whose attention runs outside that kernel is offered every
-        // length as it is: nothing this build decides caps it.
+        // length as it is: nothing this build decides bounds it.
         let unbounded = Facts {
             attention_position_cap: None,
             ..Facts::unknown()
@@ -5088,12 +5085,16 @@ mod tests {
         for choice in choices::context_choices(&unbounded, None, usize::MAX) {
             let beside = choice.note.clone().unwrap_or_default();
             assert!(
-                !beside.contains("this build holds"),
+                !beside.contains("holds"),
                 "{choice:?} has no ceiling of this build: {beside}"
             );
         }
         for choice in choices::budget_choices(None) {
-            let value = choice.value.as_deref().expect("the choice has a value");
+            // The last entry writes nothing: a budget the ladder does not hold
+            // is typed, and the field is left as it is.
+            let Some(value) = choice.value.as_deref() else {
+                continue;
+            };
             let (max_tokens, note) = parse_max_tokens(value);
             assert!(note.is_none(), "{choice:?}: {note:?}");
             let fitted = LoadOptions {

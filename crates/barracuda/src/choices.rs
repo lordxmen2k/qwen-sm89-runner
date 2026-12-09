@@ -176,13 +176,13 @@ impl Choice {
 
 /// The entries of the context dropdown.
 ///
-/// The ladder stops at the context the model was trained for, when it is
-/// known; a model that is not on the machine yet is offered the whole ladder,
-/// because nothing is known about it. Every entry can be picked: the length is
-/// the decision to try it. An entry above the `cap` of this build is offered
-/// with what this build runs written beside it. `room` is what the machine has
-/// free **in the memory the cache of this model lives in**: an entry whose
-/// cache does not fit it is warned about and still offered.
+/// Every length of the ladder is offered for every model: the length that is
+/// picked is the length the session is built at, and a model that was trained
+/// for less is no reason to hide a length. An entry above what the attention
+/// kernel of this build holds is offered with what will happen written beside
+/// it. `room` is what the machine has free **in the memory the cache of this
+/// model lives in**: an entry whose cache does not fit it is warned about and
+/// still offered.
 pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choice> {
     let mut out = Vec::with_capacity(CONTEXT_LADDER.len() + 2);
     out.push(Choice::of(
@@ -191,17 +191,18 @@ pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choi
         Some("the tuner chooses".to_string()),
     ));
     for (context, label) in CONTEXT_LADDER {
-        if facts.native_context.is_some_and(|native| context > native) {
-            continue;
-        }
         let estimate = facts
             .kv_bytes_per_token
             .map(|per_token| estimate(per_token.saturating_mul(context as u64), room, facts));
         let note = if context > cap {
-            // The entry is offered and can be picked. What this build runs is
-            // written beside it, so the window it gets is never a mystery.
-            let limit =
-                format!("this build holds {cap} positions, so {label} runs at {cap} tokens");
+            // The entry is offered and can be picked, and the length that is
+            // picked is the length the session is built at. What the attention
+            // kernel of this build holds is written beside it, so a failure is
+            // expected and never a smaller window.
+            let limit = format!(
+                "the CUDA attention kernel of this build holds {cap} positions, so {label} is \
+                 attempted and fails when a call reaches past {cap}"
+            );
             Some(match estimate {
                 Some(estimate) => format!("{estimate} — {limit}"),
                 None => limit,
@@ -245,9 +246,10 @@ fn estimate(bytes: u64, room: Option<u64>, facts: &Facts) -> String {
 /// Every budget can be picked. The prompt and the reply share the window, so a
 /// budget that is not below it is cut to what the window has left after the
 /// prompt of a call, and the note beside the entry says so. The entry that has
-/// no cap but the window is always offered: the window is what caps it.
+/// no cap but the window is always offered: the window is what caps it. The
+/// last entry writes nothing, so a budget the ladder does not hold is typed.
 pub fn budget_choices(context: Option<usize>) -> Vec<Choice> {
-    let mut out = Vec::with_capacity(MAX_TOKEN_LADDER.len() + 1);
+    let mut out = Vec::with_capacity(MAX_TOKEN_LADDER.len() + 2);
     for (tokens, label) in MAX_TOKEN_LADDER {
         let note = context.filter(|context| tokens >= *context).map(|context| {
             let window = if context == 1 {
@@ -266,6 +268,11 @@ pub fn budget_choices(context: Option<usize>) -> Vec<Choice> {
         UNTIL_FULL_LABEL,
         Some(UNTIL_FULL_NUMBER.to_string()),
         Some("no cap but the context window".to_string()),
+    ));
+    out.push(Choice::of(
+        CUSTOM_LABEL,
+        None,
+        Some("type any number of tokens".to_string()),
     ));
     out
 }

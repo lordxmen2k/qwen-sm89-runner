@@ -96,15 +96,20 @@ fn an_entry_writes_the_exact_value_under_its_label() {
 }
 
 #[test]
-fn only_the_options_up_to_the_native_context_are_offered() {
-    // A model of 32K of context stops at 32K.
+fn every_length_is_offered_for_a_model_that_was_trained_for_less() {
+    // A model of 32K of context is offered the whole ladder: the length the
+    // user picks is the length the session is built at, and what a model was
+    // trained for is not a limit this dropdown sets.
     let mut model = facts();
     model.native_context = Some(32_768);
     let choices = context_choices(&model, None, usize::MAX);
     assert_eq!(
         labels(&choices),
-        vec!["auto", "2K", "4K", "8K", "16K", "32K", "Custom"]
+        vec![
+            "auto", "2K", "4K", "8K", "16K", "32K", "64K", "128K", "256K", "512K", "1M", "Custom"
+        ]
     );
+    assert_eq!(entry(&choices, "1M").value.as_deref(), Some("1048576"));
 }
 
 #[test]
@@ -129,11 +134,11 @@ fn a_model_whose_context_is_not_known_yet_is_offered_the_whole_ladder() {
 }
 
 #[test]
-fn an_option_above_what_this_build_supports_can_still_be_picked() {
-    // This build holds 12288 positions. 16K and above are still offered and can
-    // be picked: the length is the decision to try it, so nothing in this
-    // dropdown can be greyed out. What the build runs is written beside them,
-    // and a load that is asked for one runs at the window this build holds.
+fn an_option_above_what_the_attention_kernel_holds_can_still_be_picked() {
+    // The attention kernel of this build holds 12288 positions. 16K and above
+    // are still offered and can be picked, and the length that is picked is
+    // the length the session is built at: what the kernel holds is written
+    // beside them, and a session that cannot hold it fails.
     let mut model = facts();
     model.native_context = Some(1_048_576);
     let choices = context_choices(&model, None, 12_288);
@@ -146,9 +151,10 @@ fn an_option_above_what_this_build_supports_can_still_be_picked() {
     let note = above
         .note
         .clone()
-        .expect("what this build runs is written beside it");
+        .expect("what the kernel holds is written beside it");
     assert!(note.contains("12288"), "{note}");
-    // The option this build can load says nothing about the cap.
+    assert!(note.contains("attempted and fails"), "{note}");
+    // The option the kernel can hold says nothing about it.
     let note = entry(&choices, "8K").note.clone().expect("the estimate");
     assert!(!note.contains("positions"), "{note}");
     // Every entry of the ladder is there, and an entry is a label, a value and
@@ -222,10 +228,21 @@ fn a_budget_that_is_not_below_the_window_is_offered_with_what_a_call_produces() 
 #[test]
 fn every_budget_is_offered_when_the_context_is_not_known() {
     let budgets = budget_choices(None);
-    assert_eq!(budgets.len(), MAX_TOKEN_LADDER.len() + 1);
+    assert_eq!(
+        budgets.len(),
+        MAX_TOKEN_LADDER.len() + 2,
+        "the ladder, the budget that has no cap, and the entry that types one: {budgets:?}"
+    );
     assert!(
-        budgets.iter().all(|choice| choice.value.is_some()),
-        "every entry writes a budget: {budgets:?}"
+        budgets[..budgets.len() - 1]
+            .iter()
+            .all(|choice| choice.value.is_some()),
+        "every entry of the ladder writes a budget: {budgets:?}"
+    );
+    let typed = budgets.last().expect("the last entry is there");
+    assert_eq!(
+        typed.value, None,
+        "the last entry writes nothing, so a budget the ladder does not hold is typed: {typed:?}"
     );
 }
 

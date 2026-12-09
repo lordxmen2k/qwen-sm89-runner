@@ -632,7 +632,7 @@ fn a_context_set_before_the_load_is_the_context_of_the_session() {
 }
 
 #[test]
-fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
+fn a_context_above_what_the_kernel_holds_is_built_as_it_was_asked_for() {
     let dir = tempfile::tempdir().unwrap();
     let model = tiny_model(dir.path());
 
@@ -646,13 +646,21 @@ fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
     );
     let events = load_events(&rt, handle.id());
 
-    let text = note(&events, "20000").expect("the trace says what was asked for and what ran");
-    assert!(text.contains("12288"), "the note names the ceiling: {text}");
+    let text = note(&events, "positions the CUDA attention kernel")
+        .expect("the trace says what the window will meet");
+    assert!(
+        text.contains("12288"),
+        "the note names what the kernel holds: {text}"
+    );
+    assert!(
+        text.contains("built at 20000 tokens"),
+        "the note says the session is built at what was asked: {text}"
+    );
     assert!(
         !events
             .iter()
             .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
-        "a context above the ceiling is not refused: {events:?}"
+        "a window above what the kernel holds is not refused: {events:?}"
     );
     let ctx = events
         .iter()
@@ -662,16 +670,16 @@ fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
         })
         .expect("the engine is ready");
     assert_eq!(
-        ctx, 12_288,
-        "the session runs at the window this build holds"
+        ctx, 20_000,
+        "the session runs at the window that was asked for"
     );
     assert_eq!(
         rt.report(handle.id())
             .expect("the session is known")
             .context,
-        Some(12_288)
+        Some(20_000)
     );
-    // The tuner measured at the ceiling and at no other context.
+    // The tuner measured at that context and at no other.
     let chosen = events
         .iter()
         .find_map(|x| match &x.kind {
@@ -682,8 +690,8 @@ fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
     assert!(
         chosen
             .iter()
-            .all(|candidate| candidate.name.contains("12288")),
-        "every candidate is at the window this build holds: {chosen:?}"
+            .all(|candidate| candidate.name.contains("20000")),
+        "every candidate is at the window that was asked for: {chosen:?}"
     );
 
     rt.shutdown();
