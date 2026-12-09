@@ -876,6 +876,75 @@ impl BarracudaApp {
         ));
     }
 
+    /// The session that is running a call, newest first.
+    ///
+    /// The Stop button acts on it: a call is stopped, not a model.
+    fn busy_session(&self) -> Option<TraceId> {
+        self.runtime
+            .reports()
+            .into_iter()
+            .map(|report| report.id)
+            .find(|id| self.runtime.busy(*id))
+    }
+
+    /// The session that holds a model in memory and is not answering a call,
+    /// newest first.
+    ///
+    /// The Unload button acts on it: a model that is answering a call is not
+    /// taken from under the call.
+    fn loaded_session(&self) -> Option<TraceId> {
+        self.runtime
+            .reports()
+            .into_iter()
+            .map(|report| report.id)
+            .find(|id| {
+                self.runtime.report(*id).is_some_and(|report| report.ready)
+                    && !self.runtime.busy(*id)
+            })
+    }
+
+    /// Stops the call that is running.
+    ///
+    /// The worker ends the call between two tokens and its trace says that the
+    /// user stopped it. Nothing is waited for here.
+    fn stop_model(&mut self) {
+        let Some(id) = self.busy_session() else {
+            self.notice = Some("no session is running a call".to_string());
+            return;
+        };
+        match self.runtime.stop(id) {
+            Ok(()) => {
+                self.notice = Some("the call was asked to stop".to_string());
+            }
+            Err(e) => {
+                self.notice = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Takes the model out of memory.
+    ///
+    /// The session ends and what it held is released, so the weights leave the
+    /// device; the trace stays, so the log of the session can still be read and
+    /// its row can still be deleted.
+    fn unload_model(&mut self) {
+        let Some(id) = self.loaded_session() else {
+            self.notice = Some("no model is loaded".to_string());
+            return;
+        };
+        match self.runtime.unload(id) {
+            Ok(_) => {
+                self.notice = Some(
+                    "the model was unloaded; its log stays and its row can still be deleted"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                self.notice = Some(e.to_string());
+            }
+        }
+    }
+
     /// What the fields of the section ask for of the next load.
     ///
     /// A field the product cannot honour is refused with the reason, so the
@@ -1686,6 +1755,8 @@ impl BarracudaApp {
     fn top_panel(&mut self, ctx: &egui::Context) {
         let mut load: Option<String> = None;
         let mut download = false;
+        let mut stop = false;
+        let mut unload = false;
         let mut refresh = false;
         let mut remove: Option<String> = None;
         let mut theme = self.theme;
@@ -1787,6 +1858,30 @@ impl BarracudaApp {
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
                 }
+                // A call that is running is stopped, and a model that is in
+                // memory is taken out of it. The two buttons are enabled by
+                // what the sessions really are, so a button that would do
+                // nothing is never offered.
+                let busy = self.busy_session();
+                let loaded = self.loaded_session();
+                ui.add_enabled_ui(busy.is_some(), |ui| {
+                    if ui
+                        .button("Stop")
+                        .on_hover_text("Stop the call that is running")
+                        .clicked()
+                    {
+                        stop = true;
+                    }
+                });
+                ui.add_enabled_ui(loaded.is_some(), |ui| {
+                    if ui
+                        .button("Unload")
+                        .on_hover_text("Take the model out of memory; its log stays")
+                        .clicked()
+                    {
+                        unload = true;
+                    }
+                });
                 // A model that is not on this machine is named in the field
                 // beside Download: the button fetches what that field holds,
                 // the log of the download says how it goes, and the model
@@ -1852,6 +1947,12 @@ impl BarracudaApp {
         }
         if download {
             self.start_download();
+        }
+        if stop {
+            self.stop_model();
+        }
+        if unload {
+            self.unload_model();
         }
         if refresh {
             self.refresh_models();
@@ -2900,7 +3001,9 @@ mod tests {
     use crate::choices::{self, Facts};
     use crate::endpoint_client;
     use crate::persist::Settings;
-    use crate::runtime::{CallEvent, LoadOptions, Runtime, SessionReport, StopReason};
+    use crate::runtime::{
+        CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason, UNTIL_CONTEXT_FULL,
+    };
     use crate::tuning::BackendChoice;
     use crate::ui::trace_tab;
     use model::{OsReserve, RunMode};
@@ -4417,6 +4520,93 @@ mod tests {
             app.library
         );
         runtime.close(handle.id()).ok();
+    }
+
+    /// The Stop button ends the call that is running, and the Unload button
+    /// takes the model out of memory while its log stays.
+    #[test]
+    fn the_stop_button_ends_the_call_and_the_unload_button_frees_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("tiny.gguf");
+        std::fs::write(&model, testutil::qwen3_fixture_seeded_with_tokenizer(7)).unwrap();
+        let settings = Settings {
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let id = runtime.load(&model.to_string_lossy()).id();
+        for _ in 0..600 {
+            if runtime.report(id).is_some_and(|report| report.ready) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            runtime.report(id).is_some_and(|report| report.ready),
+            "the tiny fixture must load"
+        );
+        assert!(
+            app.loaded_session().is_some(),
+            "a model that is loaded can be unloaded"
+        );
+        assert!(
+            app.busy_session().is_none(),
+            "nothing is running before a call is made"
+        );
+
+        runtime
+            .call(
+                id,
+                "hello",
+                CallParams {
+                    max_tokens: Some(UNTIL_CONTEXT_FULL),
+                    ..CallParams::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            app.busy_session(),
+            Some(id),
+            "the call that is running is the one the Stop button acts on"
+        );
+        app.stop_model();
+        for _ in 0..600 {
+            if runtime
+                .registry()
+                .events_since(id, 0)
+                .iter()
+                .any(|x| matches!(x.kind, trace::EventKind::CallFinished { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let stop = runtime
+            .registry()
+            .events_since(id, 0)
+            .iter()
+            .find_map(|x| match &x.kind {
+                trace::EventKind::CallFinished { stop, .. } => Some(*stop),
+                _ => None,
+            })
+            .expect("the call ended");
+        assert_eq!(
+            stop,
+            StopReason::Stopped,
+            "the call ended because it was stopped"
+        );
+
+        app.unload_model();
+        assert!(
+            runtime.report(id).is_none(),
+            "the model is out of memory: {notice}",
+            notice = app.notice.clone().unwrap_or_default()
+        );
+        assert!(
+            runtime.registry().handle(id).is_some(),
+            "the log of the session stays"
+        );
+        runtime.close(id).ok();
     }
 
     #[test]

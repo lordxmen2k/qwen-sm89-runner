@@ -1084,6 +1084,50 @@ fn a_session_that_stopped_at_the_acquisition_is_not_still_loading() {
 fn a_reply_the_model_ended_is_not_reported_as_cut_off() {
     assert_eq!(stop_phrase(StopReason::EndOfText), "the model ended the reply");
     assert_eq!(stop_phrase(StopReason::Length), "cut off at the limit of the turn");
+    assert_eq!(stop_phrase(StopReason::Stopped), "stopped by the user");
+}
+
+#[test]
+fn a_trace_whose_model_was_unloaded_is_not_ready_any_more() {
+    let state = |events: &[Event]| summarise(trace::TraceId(1), events, 0).state;
+    assert_eq!(
+        state(&[ev(1, EventKind::EngineReady { ctx: 2048, device_bytes: 4096 })]),
+        TraceState::Ready
+    );
+    assert_eq!(
+        state(&[
+            ev(1, EventKind::EngineReady { ctx: 2048, device_bytes: 4096 }),
+            ev(
+                2,
+                EventKind::SessionUnloaded {
+                    path: Some("C:\\models\\f.gguf".into()),
+                    device_bytes: Some(4096),
+                }
+            ),
+        ]),
+        TraceState::Unloaded,
+        "a model that left memory is not a model that is ready"
+    );
+}
+
+#[test]
+fn the_line_of_an_unload_says_what_left_the_device() {
+    let text = describe(&EventKind::SessionUnloaded {
+        path: Some("C:\\models\\f.gguf".into()),
+        device_bytes: Some(4096),
+    });
+    assert!(text.contains("unloaded"), "{text}");
+    assert!(text.contains("4096"), "{text}");
+    assert!(text.contains("f.gguf"), "{text}");
+    let text = describe(&EventKind::SessionUnloaded {
+        path: None,
+        device_bytes: None,
+    });
+    assert!(text.contains("unloaded"), "{text}");
+    assert!(
+        !text.contains("bytes"),
+        "a session that held nothing on a device claims no bytes: {text}"
+    );
 }
 
 #[test]

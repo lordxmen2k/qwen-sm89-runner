@@ -985,3 +985,145 @@ fn the_defaults_of_a_trace_that_does_not_exist_are_refused() {
     assert!(matches!(err, barracuda::runtime::RuntimeError::NoSuchTrace));
     rt.shutdown();
 }
+
+/// A call that is stopped ends at once, and the trace says why it ended.
+#[test]
+fn a_call_that_is_stopped_ends_with_the_reason_it_was_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load(&model.to_string_lossy());
+    wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+    });
+
+    rt.call(
+        handle.id(),
+        "hello",
+        CallParams {
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..CallParams::default()
+        },
+    )
+    .unwrap();
+    // The session is busy from the moment the call is queued, so the stop is
+    // asked for before the first token is produced.
+    rt.stop(handle.id()).expect("the session is running a call");
+
+    let events = wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::CallFinished { .. }))
+    });
+    let stop = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::CallFinished { stop, .. } => Some(*stop),
+            _ => None,
+        })
+        .expect("the call finished");
+    assert_eq!(
+        stop,
+        trace::StopReason::Stopped,
+        "the trace says the call was stopped: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::CallFailed { .. })),
+        "a call that was stopped did not fail: {events:?}"
+    );
+    rt.shutdown();
+}
+
+/// A session that is not running a call has nothing to stop.
+#[test]
+fn a_session_that_is_not_running_a_call_is_not_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load(&model.to_string_lossy());
+    wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+    });
+
+    let err = rt.stop(handle.id()).unwrap_err();
+    assert!(
+        matches!(err, barracuda::runtime::RuntimeError::NotRunning),
+        "a session at rest is not stopped: {err}"
+    );
+    rt.shutdown();
+}
+
+/// Unloading a session takes the model out of memory and keeps its trace, so
+/// the log of what the session did can still be read.
+#[test]
+fn a_session_that_is_unloaded_leaves_memory_and_keeps_its_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load(&model.to_string_lossy());
+    wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+    });
+    assert!(
+        rt.report(handle.id()).expect("the session is known").ready,
+        "the session holds the model before it is unloaded"
+    );
+
+    rt.unload(handle.id()).expect("the session is unloaded");
+
+    assert!(
+        rt.report(handle.id()).is_none(),
+        "the session is gone, so nothing holds the model"
+    );
+    assert!(
+        rt.registry().handle(handle.id()).is_some(),
+        "the trace of the session stays, so its log can be read"
+    );
+    let events = rt.registry().events_since(handle.id(), 0);
+    assert!(
+        events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::SessionUnloaded { .. })),
+        "the trace says the model was unloaded: {events:?}"
+    );
+    assert!(
+        rt.close(handle.id()).is_ok(),
+        "the row of a session that was unloaded can still be deleted"
+    );
+    rt.shutdown();
+}
+
+/// A session that is answering a call is not unloaded under the user: the
+/// call is stopped first.
+#[test]
+fn a_session_that_is_running_a_call_is_not_unloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = tiny_model(dir.path());
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load(&model.to_string_lossy());
+    wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+    });
+    rt.call(
+        handle.id(),
+        "hello",
+        CallParams {
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..CallParams::default()
+        },
+    )
+    .unwrap();
+
+    let err = rt.unload(handle.id()).unwrap_err();
+    assert!(
+        matches!(err, barracuda::runtime::RuntimeError::Busy),
+        "a session that is answering a call is not unloaded: {err}"
+    );
+    rt.stop(handle.id()).expect("the session is running a call");
+    rt.shutdown();
+}

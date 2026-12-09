@@ -876,6 +876,10 @@ fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
             transferred: required_bool(value, "transferred")?,
             digest_checked: required_bool(value, "digest_checked")?,
         },
+        "session_unloaded" => EventKind::SessionUnloaded {
+            path: optional_string(value, "path")?,
+            device_bytes: optional_number(value, "device_bytes")?.map(|v| v as u64),
+        },
         "open_started" => EventKind::OpenStarted {
             path: required_string(value, "path")?,
         },

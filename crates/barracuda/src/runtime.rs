@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -235,6 +235,9 @@ pub enum RuntimeError {
     /// The session is already running a call.
     #[error("the session is busy with another call")]
     Busy,
+    /// The session is not running a call, so there is nothing to stop.
+    #[error("the session is not running a call")]
+    NotRunning,
     /// The call cannot be made.
     #[error("{0}")]
     Invalid(String),
@@ -446,6 +449,9 @@ pub struct Runtime {
 struct Session {
     sender: Sender<Command>,
     state: Arc<AtomicU8>,
+    /// Whether the call that is running was asked to stop. The worker reads it
+    /// between two tokens, so a call ends as soon as it can.
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// What the session knows about its model and its work.
     report: Arc<Mutex<SessionReport>>,
@@ -546,11 +552,13 @@ impl Runtime {
         let handle = self.registry.start_trace(spec);
         let (sender, receiver) = channel::<Command>();
         let state = Arc::new(AtomicU8::new(IDLE));
+        let stop = Arc::new(AtomicBool::new(false));
         let report = Arc::new(Mutex::new(SessionReport::new(handle.id(), spec)));
         let worker = Worker {
             handle: handle.clone(),
             receiver,
             state: Arc::clone(&state),
+            stop: Arc::clone(&stop),
             report: Arc::clone(&report),
             policy: self.policy,
             reserve: self.reserve(),
@@ -569,6 +577,7 @@ impl Runtime {
                     Session {
                         sender,
                         state,
+                        stop,
                         thread: Some(thread),
                         report,
                     },
@@ -602,11 +611,13 @@ impl Runtime {
         let handle = self.registry.start_trace(spec);
         let (sender, receiver) = channel::<Command>();
         let state = Arc::new(AtomicU8::new(IDLE));
+        let stop = Arc::new(AtomicBool::new(false));
         let report = Arc::new(Mutex::new(SessionReport::new(handle.id(), spec)));
         let worker = Worker {
             handle: handle.clone(),
             receiver,
             state: Arc::clone(&state),
+            stop: Arc::clone(&stop),
             report: Arc::clone(&report),
             policy: self.policy,
             reserve: self.reserve(),
@@ -625,6 +636,7 @@ impl Runtime {
                     Session {
                         sender,
                         state,
+                        stop,
                         thread: Some(thread),
                         report,
                     },
@@ -698,6 +710,9 @@ impl Runtime {
         {
             return Err(RuntimeError::Busy);
         }
+        // A stop that was asked for belongs to the call it was asked for: the
+        // next call starts clean.
+        session.stop.store(false, Ordering::SeqCst);
         if session
             .sender
             .send(Command::Call {
@@ -713,6 +728,74 @@ impl Runtime {
             ));
         }
         Ok(())
+    }
+
+    /// Asks the session to stop the call it is running.
+    ///
+    /// The worker reads the request between two tokens, so the call ends as
+    /// soon as it can and its trace says that the user stopped it. Nothing is
+    /// waited for here: a caller that wants to know the call is over watches
+    /// the trace.
+    pub fn stop(&self, id: TraceId) -> Result<(), RuntimeError> {
+        let sessions = self.lock();
+        let Some(session) = sessions.get(&id) else {
+            return Err(RuntimeError::NoSuchTrace);
+        };
+        if session.state.load(Ordering::SeqCst) != BUSY {
+            return Err(RuntimeError::NotRunning);
+        }
+        session.stop.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Takes the model of a session out of memory and keeps its trace.
+    ///
+    /// The worker stops and what it held is released, so the weights leave the
+    /// device; the trace stays in the registry, so the log of the session can
+    /// still be read and its row can still be deleted. The trace says that the
+    /// model was unloaded.
+    ///
+    /// A session that is running a call is refused: a call is never ended by
+    /// taking the model from under it. A session that is still loading is not
+    /// waited for, because a load cannot be interrupted.
+    pub fn unload(&self, id: TraceId) -> Result<Closed, RuntimeError> {
+        let mut sessions = self.lock();
+        let Some(session) = sessions.get(&id) else {
+            return Err(RuntimeError::NoSuchTrace);
+        };
+        if session.state.load(Ordering::SeqCst) == BUSY {
+            return Err(RuntimeError::Busy);
+        }
+        let report = self.report_of(session);
+        let waits = waits_for_the_worker(&report);
+        let Some(session) = sessions.remove(&id) else {
+            return Err(RuntimeError::NoSuchTrace);
+        };
+        drop(sessions);
+
+        session.state.store(IDLE, Ordering::SeqCst);
+        // The command is queued behind whatever the worker still does, so a
+        // worker that is inside its load takes it when the load is over.
+        let _ = session.sender.send(Command::Shutdown);
+        if waits {
+            if let Some(thread) = session.thread {
+                let _ = thread.join();
+            }
+        }
+        // The trace says what happened once the worker can no longer write to
+        // it: a reader never sees an unload before the last event of the
+        // session.
+        if let Some(handle) = self.registry.handle(id) {
+            handle.emit(EventKind::SessionUnloaded {
+                path: report.path.clone(),
+                device_bytes: report.device_bytes,
+            });
+        }
+        Ok(if waits {
+            Closed::Stopped
+        } else {
+            Closed::Detached
+        })
     }
 
     /// Ends a session: its worker stops, what the session held is released
@@ -864,6 +947,8 @@ struct Worker {
     handle: TraceHandle,
     receiver: Receiver<Command>,
     state: Arc<AtomicU8>,
+    /// Whether the call that is running was asked to stop.
+    stop: Arc<AtomicBool>,
     report: Arc<Mutex<SessionReport>>,
     policy: BackendPolicy,
     reserve: OsReserve,
@@ -1566,7 +1651,15 @@ impl Worker {
         // cost the same.
         let prefill_start = Instant::now();
         let mut logits = Vec::new();
+        // A stop that was asked for is read between two tokens of the prompt
+        // as well: a long prompt must not keep the model busy after the user
+        // asked it to stop.
+        let mut stopped = false;
         for (pos, id) in ids.iter().enumerate() {
+            if self.stop.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
             logits = loaded
                 .engine
                 .forward(*id, pos)
@@ -1582,10 +1675,19 @@ impl Worker {
         let mut pos = ids.len();
         let start = Instant::now();
         // The call is cut off by its budget unless the model ends the reply
-        // first, and the endpoint says which of the two happened.
-        let mut stop = StopReason::Length;
+        // first, and the endpoint says which of the two happened. A call that
+        // was stopped while its prompt was read produced no token at all.
+        let mut stop = if stopped {
+            StopReason::Stopped
+        } else {
+            StopReason::Length
+        };
 
-        while generated.len() < budget {
+        while generated.len() < budget && !stopped {
+            if self.stop.load(Ordering::SeqCst) {
+                stop = StopReason::Stopped;
+                break;
+            }
             let next = if resolved.temperature <= 0.0 {
                 sample_greedy(&logits)
             } else {

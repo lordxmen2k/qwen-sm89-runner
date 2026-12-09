@@ -155,6 +155,21 @@ fn every_event_kind_survives_the_round_trip() {
             tokens_per_second: Some(20.0),
             stop: StopReason::EndOfText,
         },
+        EventKind::CallFinished {
+            call_id: 4,
+            tokens: 1,
+            elapsed_ms: 10,
+            tokens_per_second: None,
+            stop: StopReason::Stopped,
+        },
+        EventKind::SessionUnloaded {
+            path: Some("C:\\models\\f.gguf".into()),
+            device_bytes: Some(4096),
+        },
+        EventKind::SessionUnloaded {
+            path: None,
+            device_bytes: None,
+        },
         EventKind::CallFailed {
             call_id: 3,
             reason: "out of memory".into(),

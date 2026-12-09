@@ -79,6 +79,7 @@ fn kind_tag(kind: &EventKind) -> &'static str {
         EventKind::CallFinished { .. } => "call_finished",
         EventKind::CallTimed { .. } => "call_timed",
         EventKind::CallFailed { .. } => "call_failed",
+        EventKind::SessionUnloaded { .. } => "session_unloaded",
         EventKind::Note { .. } => "note",
     }
 }
@@ -251,6 +252,13 @@ fn write_fields(out: &mut String, kind: &EventKind) {
         EventKind::CallFailed { call_id, reason } => {
             field_u64(out, "call_id", *call_id);
             field_string(out, "reason", reason);
+        }
+        EventKind::SessionUnloaded {
+            path,
+            device_bytes,
+        } => {
+            field_opt_string(out, "path", path.as_deref());
+            field_opt_u64(out, "device_bytes", *device_bytes);
         }
         EventKind::Note { text } => field_string(out, "text", text),
     }

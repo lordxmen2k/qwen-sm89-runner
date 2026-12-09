@@ -67,14 +67,20 @@ pub enum StopReason {
     /// The call reached the number of tokens it was allowed to produce, or
     /// the end of the context.
     Length,
+    /// The user stopped the call.
+    Stopped,
 }
 
 impl StopReason {
     /// The reason as the OpenAI API names it.
+    ///
+    /// A reply the user stopped has no name in that API, and it is not called
+    /// `stop`: a reader that is told `stop` believes the reply is whole.
     pub fn as_str(self) -> &'static str {
         match self {
             StopReason::EndOfText => "stop",
             StopReason::Length => "length",
+            StopReason::Stopped => "cancelled",
         }
     }
 
@@ -86,6 +92,7 @@ impl StopReason {
         match name {
             "stop" => Some(StopReason::EndOfText),
             "length" => Some(StopReason::Length),
+            "cancelled" => Some(StopReason::Stopped),
             _ => None,
         }
     }
@@ -184,5 +191,15 @@ pub enum EventKind {
     },
     CallTimed { call_id: u64, timings: CallTimings },
     CallFailed { call_id: u64, reason: String },
+    /// The model of the trace was unloaded: what the session held left memory
+    /// and the session ended, while the trace itself stays.
+    ///
+    /// A field that was never known is `None`: a session that was unloaded
+    /// while it was still loading never opened a file and never held bytes on
+    /// a device, and the product does not invent either.
+    SessionUnloaded {
+        path: Option<String>,
+        device_bytes: Option<u64>,
+    },
     Note { text: String },
 }

@@ -900,6 +900,12 @@ fn runtime_error(e: RuntimeError) -> http::Response {
             "rate_limit_error",
         ),
         RuntimeError::NoSuchTrace => no_session(),
+        RuntimeError::NotRunning => http::Response::error(
+            409,
+            "Conflict",
+            "the session is not running a call",
+            "invalid_request_error",
+        ),
         RuntimeError::Invalid(reason) => {
             http::Response::error(400, "Bad Request", &reason, "invalid_request_error")
         }

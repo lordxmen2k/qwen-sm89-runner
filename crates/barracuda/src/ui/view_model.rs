@@ -41,6 +41,9 @@ pub enum TraceState {
     Loading,
     /// The engine is ready and the trace can be called.
     Ready,
+    /// The model of the trace left memory: the session ended and the trace
+    /// stays, so its log can still be read.
+    Unloaded,
     /// The trace holds a refusal or a failure.
     Failed,
 }
@@ -54,6 +57,7 @@ impl TraceState {
             TraceState::Downloaded => "Downloaded",
             TraceState::Loading => "Loading",
             TraceState::Ready => "Ready",
+            TraceState::Unloaded => "Unloaded",
             TraceState::Failed => "Failed",
         }
     }
@@ -399,6 +403,19 @@ pub fn describe(kind: &EventKind) -> String {
             timings.prompt_tokens, timings.prefill_ms, timings.decode_tokens, timings.decode_ms
         ),
         EventKind::CallFailed { call_id, reason } => format!("call {call_id} failed: {reason}"),
+        EventKind::SessionUnloaded {
+            path,
+            device_bytes,
+        } => {
+            let mut text = "the model was unloaded".to_string();
+            if let Some(path) = path {
+                text.push_str(&format!(": {path}"));
+            }
+            if let Some(bytes) = device_bytes {
+                text.push_str(&format!("; {bytes} bytes left the device"));
+            }
+            text
+        }
         EventKind::Note { text } => text.clone(),
     }
 }
@@ -416,6 +433,7 @@ fn state_of(events: &[Event]) -> TraceState {
             EventKind::AcquisitionFinished { .. } => state = TraceState::Downloaded,
             EventKind::OpenStarted { .. } => state = TraceState::Loading,
             EventKind::EngineReady { .. } => state = TraceState::Ready,
+            EventKind::SessionUnloaded { .. } => state = TraceState::Unloaded,
             EventKind::ResolveRefused { .. }
             | EventKind::OpenRefused { .. }
             | EventKind::CallFailed { .. } => state = TraceState::Failed,
@@ -462,7 +480,7 @@ pub fn elapsed(events: &[Event], now: SystemTime) -> Option<String> {
 fn is_running(events: &[Event]) -> bool {
     if !matches!(
         state_of(events),
-        TraceState::Ready | TraceState::Failed
+        TraceState::Ready | TraceState::Failed | TraceState::Unloaded
     ) {
         return true;
     }
@@ -914,6 +932,7 @@ pub fn stop_phrase(stop: StopReason) -> &'static str {
     match stop {
         StopReason::EndOfText => "the model ended the reply",
         StopReason::Length => "cut off at the limit of the turn",
+        StopReason::Stopped => "stopped by the user",
     }
 }
 
