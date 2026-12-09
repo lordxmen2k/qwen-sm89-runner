@@ -1097,3 +1097,63 @@ fn the_card_answers_what_the_reference_answers() {
         );
     }
 }
+
+#[test]
+fn a_second_sequence_after_a_reset_answers_what_the_first_one_answered() {
+    // A session answers one call after another, and every call is a sequence of
+    // its own. An engine that kept what the first sequence left behind would
+    // answer the second one with the memory of the first.
+    let ctx = 16;
+    let (_keep, model, cfg, map) = fixture(11);
+    let mut engine = Qwen4ExpEngine::new(CpuRefBackend::new(), &model, &cfg, &map, ctx)
+        .expect("the engine is built");
+
+    let tokens = [3u32, 7, 11, 2, 5, 9];
+    let first: Vec<Vec<f32>> = tokens
+        .iter()
+        .enumerate()
+        .map(|(pos, token)| engine.forward(*token, pos).expect("the first sequence"))
+        .collect();
+
+    engine.reset();
+
+    for (pos, token) in tokens.iter().enumerate() {
+        let again = engine.forward(*token, pos).expect("the second sequence");
+        let worst = distance(&first[pos], &again);
+        assert!(
+            worst < tolerance(&first[pos]),
+            "token {token} at position {pos} of the second sequence differs by {worst}, and the \
+             first sequence is the answer it must repeat"
+        );
+    }
+}
+
+#[test]
+fn a_sequence_read_without_a_reset_carries_the_one_before_it() {
+    // The other half of the rule: the state is real, so the test above is not
+    // passing because nothing is ever kept. Reading the same tokens again
+    // without a reset answers something else.
+    let ctx = 16;
+    let (_keep, model, cfg, map) = fixture(11);
+    let mut engine = Qwen4ExpEngine::new(CpuRefBackend::new(), &model, &cfg, &map, ctx)
+        .expect("the engine is built");
+
+    let tokens = [3u32, 7, 11, 2, 5, 9];
+    let mut first = Vec::new();
+    for (pos, token) in tokens.iter().enumerate() {
+        first.push(engine.forward(*token, pos).expect("the first sequence"));
+    }
+
+    let mut carried = false;
+    for (pos, token) in tokens.iter().enumerate() {
+        let again = engine.forward(*token, pos).expect("the same tokens again");
+        if distance(&first[pos], &again) > tolerance(&first[pos]) {
+            carried = true;
+        }
+    }
+    assert!(
+        carried,
+        "the same tokens read twice in a row answered the same, so the engine keeps no state and \
+         a reset would change nothing"
+    );
+}

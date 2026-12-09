@@ -1204,3 +1204,72 @@ fn a_session_that_is_running_a_call_is_not_unloaded() {
     rt.stop(handle.id()).expect("the session is running a call");
     rt.shutdown();
 }
+
+/// The token ids of the last call that started in `events`, in the order the
+/// call produced them.
+fn tokens_of_the_last_call(events: &[trace::Event]) -> Vec<u32> {
+    let call_id = events
+        .iter()
+        .filter_map(|x| match &x.kind {
+            EventKind::CallStarted { call_id, .. } => Some(*call_id),
+            _ => None,
+        })
+        .next_back()
+        .expect("a call started");
+    events
+        .iter()
+        .filter_map(|x| match &x.kind {
+            EventKind::Token {
+                call_id: id,
+                token_id,
+                ..
+            } if *id == call_id => Some(*token_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_second_call_in_a_session_answers_what_the_first_one_answered() {
+    // A session answers one call after another, and a call is a sequence of its
+    // own: the same prompt with the same parameters must produce the same
+    // tokens the second time. An engine that kept the state of the first
+    // sequence would answer the second call with the memory of the first one,
+    // which is what a model that carries its linear states, its n-gram window
+    // and its pooled keys from one call into the next does.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen4exp.gguf");
+    // Weights from a wide range: at the narrow one the deep blocks of the
+    // architecture barely reach the answer, and two different sequences produce
+    // the same tokens, so the test could not see the state that is carried.
+    std::fs::write(
+        &path,
+        testutil::qwen4exp_fixture_with_tokenizer_scaled(11, 0.5),
+    )
+    .unwrap();
+
+    let rt = Runtime::with_policy(BackendPolicy::CpuReference);
+    let handle = rt.load(&path.to_string_lossy());
+    wait_for(&rt, handle.id(), |e| {
+        e.iter()
+            .any(|x| matches!(x.kind, EventKind::EngineReady { .. }))
+    });
+
+    let params = CallParams {
+        ctx: Some(64),
+        temperature: Some(0.0),
+        max_tokens: Some(UNTIL_CONTEXT_FULL),
+        ..CallParams::default()
+    };
+    let first =
+        tokens_of_the_last_call(&call_and_wait(&rt, handle.id(), "hello", params.clone(), 0));
+    let second = tokens_of_the_last_call(&call_and_wait(&rt, handle.id(), "hello", params, 1));
+
+    assert!(!first.is_empty(), "the first call produced tokens");
+    assert_eq!(
+        first, second,
+        "the same call, asked twice in one session, answered differently"
+    );
+
+    rt.shutdown();
+}

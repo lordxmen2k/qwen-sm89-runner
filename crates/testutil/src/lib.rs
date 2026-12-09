@@ -654,9 +654,21 @@ pub fn qwen4exp_fixture_scaled(
 /// tokenizer is a sequence of token ids the embedding matrix has a row for.
 /// This is the fixture a session loads: a load needs a tokenizer.
 pub fn qwen4exp_fixture_with_tokenizer(seed: u32) -> Vec<u8> {
+    qwen4exp_fixture_with_tokenizer_scaled(seed, QWEN4EXP_AMPLITUDE)
+}
+
+/// The same model with a byte-level tokenizer and weights drawn from a wider
+/// range.
+///
+/// A session loads a model that carries a tokenizer, and a test that has to see
+/// what the state of one sequence does to the tokens of the next one needs
+/// weights large enough for the deep blocks of the architecture to reach the
+/// answer: at the narrow range they contribute almost nothing, and the tokens of
+/// two different sequences come out the same.
+pub fn qwen4exp_fixture_with_tokenizer_scaled(seed: u32, amplitude: f32) -> Vec<u8> {
     qwen4exp_fixture_inner(
         seed,
-        QWEN4EXP_AMPLITUDE,
+        amplitude,
         BYTE_VOCABULARY as u64,
         true,
         |_kv, _tensors| {},

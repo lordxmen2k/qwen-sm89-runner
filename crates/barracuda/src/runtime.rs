@@ -1672,6 +1672,13 @@ impl Worker {
             report.prompt_tokens += ids.len() as u64;
         });
 
+        // A call is a new sequence. The engine keeps what the tokens of a
+        // sequence leave behind -- the states of the linear layers, the window
+        // of the n-gram embedding, the pooled keys of the indexer -- and a
+        // second call that read them would answer with the memory of the first
+        // one instead of with its own prompt.
+        loaded.engine.reset();
+
         // The prefill and the decode are timed apart: the prompt is read once
         // and the tokens are produced one by one, and the two phases do not
         // cost the same.
@@ -1908,6 +1915,22 @@ impl AnyEngine {
             AnyEngine::Cuda(engine) => engine.expert_budget(),
             AnyEngine::Qwen4ExpCpu(engine) => engine.expert_budget(),
             AnyEngine::Qwen4ExpCuda(engine) => engine.expert_budget(),
+        }
+    }
+
+    /// Forgets the sequence the engine was reading.
+    ///
+    /// An architecture that keeps state between the tokens of a sequence -- the
+    /// states of its linear layers, the window of its n-gram embedding, the
+    /// pooled keys of its indexer -- would otherwise answer the next call with
+    /// what the call before it left behind. A call is a new sequence, so it
+    /// starts from nothing.
+    fn reset(&mut self) {
+        match self {
+            AnyEngine::Cpu(engine) => engine.reset(),
+            AnyEngine::Cuda(engine) => engine.reset(),
+            AnyEngine::Qwen4ExpCpu(engine) => engine.reset(),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.reset(),
         }
     }
 }
