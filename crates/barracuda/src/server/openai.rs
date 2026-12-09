@@ -30,6 +30,10 @@ pub struct ChatRequest {
     pub seed: Option<u64>,
     /// Whether the reply is streamed.
     pub stream: bool,
+    /// What was read as something other than what was written, one sentence
+    /// each. A value a client sends is never refused: it is read as the
+    /// closest value that can run, and this says so.
+    pub warnings: Vec<String>,
 }
 
 /// The request of a completion: the prompt form.
@@ -51,6 +55,8 @@ pub struct CompletionRequest {
     pub seed: Option<u64>,
     /// Whether the reply is streamed.
     pub stream: bool,
+    /// What was read as something other than what was written.
+    pub warnings: Vec<String>,
 }
 
 /// Reads the request of a chat completion.
@@ -81,15 +87,17 @@ pub fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
         turns.push(Message::new(role, content));
     }
 
+    let mut warnings: Vec<String> = Vec::new();
     Ok(ChatRequest {
-        model: optional_string(&value, "model")?,
+        model: optional_string(&value, "model", &mut warnings),
         messages: turns,
-        max_tokens: optional_budget(&value, "max_tokens")?,
-        temperature: optional_f32(&value, "temperature")?,
-        top_p: optional_f32(&value, "top_p")?,
-        top_k: optional_u32(&value, "top_k")?,
-        seed: optional_u64(&value, "seed")?,
-        stream: optional_bool(&value, "stream")?.unwrap_or(false),
+        max_tokens: optional_budget(&value, "max_tokens", &mut warnings),
+        temperature: optional_f32(&value, "temperature", &mut warnings),
+        top_p: optional_f32(&value, "top_p", &mut warnings),
+        top_k: optional_u32(&value, "top_k", &mut warnings),
+        seed: optional_u64(&value, "seed", &mut warnings),
+        stream: optional_bool(&value, "stream", &mut warnings).unwrap_or(false),
+        warnings,
     })
 }
 
@@ -105,15 +113,17 @@ pub fn parse_completion_request(body: &str) -> Result<CompletionRequest, String>
     if prompt.is_empty() {
         return Err("the prompt of the request is empty".to_string());
     }
+    let mut warnings: Vec<String> = Vec::new();
     Ok(CompletionRequest {
-        model: optional_string(&value, "model")?,
+        model: optional_string(&value, "model", &mut warnings),
         prompt: prompt.to_string(),
-        max_tokens: optional_budget(&value, "max_tokens")?,
-        temperature: optional_f32(&value, "temperature")?,
-        top_p: optional_f32(&value, "top_p")?,
-        top_k: optional_u32(&value, "top_k")?,
-        seed: optional_u64(&value, "seed")?,
-        stream: optional_bool(&value, "stream")?.unwrap_or(false),
+        max_tokens: optional_budget(&value, "max_tokens", &mut warnings),
+        temperature: optional_f32(&value, "temperature", &mut warnings),
+        top_p: optional_f32(&value, "top_p", &mut warnings),
+        top_k: optional_u32(&value, "top_k", &mut warnings),
+        seed: optional_u64(&value, "seed", &mut warnings),
+        stream: optional_bool(&value, "stream", &mut warnings).unwrap_or(false),
+        warnings,
     })
 }
 
@@ -133,6 +143,7 @@ pub fn chat_completion(
     reasoning: &str,
     finish_reason: &str,
     timings: &Timings,
+    warnings: &[String],
 ) -> String {
     let mut message = vec![
         (
@@ -150,7 +161,7 @@ pub fn chat_completion(
             JsonValue::String(reasoning.to_string()),
         ));
     }
-    JsonValue::Object(vec![
+    let mut members = vec![
         ("id".to_string(), JsonValue::String(id.to_string())),
         (
             "object".to_string(),
@@ -171,8 +182,9 @@ pub fn chat_completion(
         ),
         ("usage".to_string(), usage(timings)),
         ("timings".to_string(), timings_object(timings)),
-    ])
-    .write()
+    ];
+    push_warnings(&mut members, warnings);
+    JsonValue::Object(members).write()
 }
 
 /// The body of a completion: the prompt form.
@@ -183,8 +195,9 @@ pub fn completion(
     text: &str,
     finish_reason: &str,
     timings: &Timings,
+    warnings: &[String],
 ) -> String {
-    JsonValue::Object(vec![
+    let mut members = vec![
         ("id".to_string(), JsonValue::String(id.to_string())),
         (
             "object".to_string(),
@@ -205,8 +218,28 @@ pub fn completion(
         ),
         ("usage".to_string(), usage(timings)),
         ("timings".to_string(), timings_object(timings)),
-    ])
-    .write()
+    ];
+    push_warnings(&mut members, warnings);
+    JsonValue::Object(members).write()
+}
+
+/// What the answer really ran with, when that is not what was asked for.
+///
+/// The member is there only when there is something to say, so an answer that
+/// ran exactly as asked has the shape every client knows.
+fn push_warnings(members: &mut Vec<(String, JsonValue)>, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    members.push((
+        "warnings".to_string(),
+        JsonValue::Array(
+            warnings
+                .iter()
+                .map(|warning| JsonValue::String(warning.clone()))
+                .collect(),
+        ),
+    ));
 }
 
 /// One chunk of a streamed chat completion.
@@ -227,6 +260,7 @@ pub fn chat_chunk(
     reasoning: Option<&str>,
     finish_reason: Option<&str>,
     timings: Option<&Timings>,
+    warnings: &[String],
 ) -> String {
     let mut choice = vec![("index".to_string(), JsonValue::Number(0.0))];
     let mut delta = Vec::new();
@@ -269,6 +303,7 @@ pub fn chat_chunk(
         members.push(("usage".to_string(), usage(timings)));
         members.push(("timings".to_string(), timings_object(timings)));
     }
+    push_warnings(&mut members, warnings);
     JsonValue::Object(members).write()
 }
 
@@ -280,6 +315,7 @@ pub fn completion_chunk(
     text: Option<&str>,
     finish_reason: Option<&str>,
     timings: Option<&Timings>,
+    warnings: &[String],
 ) -> String {
     let mut members = vec![
         ("id".to_string(), JsonValue::String(id.to_string())),
@@ -311,6 +347,7 @@ pub fn completion_chunk(
         members.push(("usage".to_string(), usage(timings)));
         members.push(("timings".to_string(), timings_object(timings)));
     }
+    push_warnings(&mut members, warnings);
     JsonValue::Object(members).write()
 }
 
@@ -372,87 +409,140 @@ fn parse_body(body: &str) -> Result<JsonValue, String> {
 }
 
 /// A member of an object, when it is a string.
-fn optional_string(value: &JsonValue, key: &str) -> Result<Option<String>, String> {
+///
+/// A member of another type is not refused: it is left out, and the warning
+/// says so. Nothing a client sends is refused for the type of a value.
+fn optional_string(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<String> {
     match value.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::String(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(format!("the member {key:?} of the request is not a string")),
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(text)) => Some(text.clone()),
+        Some(_) => {
+            warnings.push(format!(
+                "the member {key:?} of the request is not a string: it was left out"
+            ));
+            None
+        }
     }
 }
 
 /// A member of an object, when it is a number.
-fn optional_f64(value: &JsonValue, key: &str) -> Result<Option<f64>, String> {
+///
+/// A string that reads as a number is a number. A member of another type is
+/// left out, with a warning.
+fn optional_f64(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<f64> {
     match value.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Number(number)) => Ok(Some(*number)),
-        Some(_) => Err(format!("the member {key:?} of the request is not a number")),
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Number(number)) => Some(*number),
+        Some(JsonValue::String(text)) => match text.trim().parse::<f64>() {
+            Ok(number) => {
+                warnings.push(format!(
+                    "the member {key:?} of the request is the string {text:?}: it is read as the \
+                     number {number}"
+                ));
+                Some(number)
+            }
+            Err(_) => {
+                warnings.push(format!(
+                    "the member {key:?} of the request is the string {text:?}, which is not a \
+                     number: it was left out"
+                ));
+                None
+            }
+        },
+        Some(_) => {
+            warnings.push(format!(
+                "the member {key:?} of the request is not a number: it was left out"
+            ));
+            None
+        }
     }
 }
 
 /// A member of an object, when it is a number the sampler takes.
-fn optional_f32(value: &JsonValue, key: &str) -> Result<Option<f32>, String> {
-    Ok(optional_f64(value, key)?.map(|number| number as f32))
+fn optional_f32(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<f32> {
+    optional_f64(value, key, warnings).map(|number| number as f32)
 }
 
 /// A member of an object, when it is a budget of tokens.
 ///
 /// A whole number is a budget; -1 is no cap but the context window, as
-/// llama.cpp writes it. Anything else is refused: a budget is a count of
-/// tokens, and the only budget that is not a count is -1.
-fn optional_budget(value: &JsonValue, key: &str) -> Result<Option<usize>, String> {
-    let Some(number) = optional_f64(value, key)? else {
-        return Ok(None);
-    };
-    if !number.is_finite() || number.fract() != 0.0 {
-        return Err(format!(
-            "the member {key:?} of the request is not a whole number of tokens"
+/// llama.cpp writes it. Nothing else is refused: a number that is not whole is
+/// brought down to the whole number below it, a negative number that is not -1
+/// is read as no cap but the window, and a number this machine cannot count is
+/// read as no cap but the window as well. Every reading that is not the
+/// literal one is a warning.
+fn optional_budget(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<usize> {
+    let number = optional_f64(value, key, warnings)?;
+    if !number.is_finite() {
+        warnings.push(format!(
+            "the member {key:?} of the request is {number}: a reply produces what the context \
+             window has left after its prompt"
         ));
+        return Some(crate::runtime::UNTIL_CONTEXT_FULL);
     }
     if number == -1.0 {
-        return Ok(Some(crate::runtime::UNTIL_CONTEXT_FULL));
+        return Some(crate::runtime::UNTIL_CONTEXT_FULL);
     }
     if number < 0.0 {
-        return Err(format!(
-            "the member {key:?} of the request is negative, and -1 is the only budget that is \
-             not a count"
+        warnings.push(format!(
+            "the member {key:?} of the request is {number}, which is negative, and -1 is the only \
+             budget that is not a count: a reply produces what the context window has left after \
+             its prompt"
+        ));
+        return Some(crate::runtime::UNTIL_CONTEXT_FULL);
+    }
+    let whole = number.floor();
+    if whole != number {
+        warnings.push(format!(
+            "the member {key:?} of the request is {number}, which is not a whole number of tokens: \
+             the whole number below it, {whole}, is the budget"
         ));
     }
-    if number > usize::MAX as f64 {
-        return Err(format!(
-            "the member {key:?} of the request is more tokens than this machine can count"
+    if whole >= usize::MAX as f64 {
+        warnings.push(format!(
+            "the member {key:?} of the request is more tokens than this machine can count: a \
+             reply produces what the context window has left after its prompt"
         ));
+        return Some(crate::runtime::UNTIL_CONTEXT_FULL);
     }
-    Ok(Some(number as usize))
+    Some(whole as usize)
 }
 
-/// A member of an object, when it is a whole number.
-fn optional_u32(value: &JsonValue, key: &str) -> Result<Option<u32>, String> {
-    match optional_f64(value, key)? {
-        None => Ok(None),
-        Some(number) if number < 0.0 => {
-            Err(format!("the member {key:?} of the request is negative"))
-        }
-        Some(number) => Ok(Some(number as u32)),
+/// A member of an object, when it is a whole number that is not negative.
+fn optional_u32(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<u32> {
+    let number = optional_f64(value, key, warnings)?;
+    if number < 0.0 {
+        warnings.push(format!(
+            "the member {key:?} of the request is negative: it was left out"
+        ));
+        return None;
     }
+    Some(number as u32)
 }
 
-/// A member of an object, when it is a whole number.
-fn optional_u64(value: &JsonValue, key: &str) -> Result<Option<u64>, String> {
-    match optional_f64(value, key)? {
-        None => Ok(None),
-        Some(number) if number < 0.0 => {
-            Err(format!("the member {key:?} of the request is negative"))
-        }
-        Some(number) => Ok(Some(number as u64)),
+/// A member of an object, when it is a whole number that is not negative.
+fn optional_u64(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<u64> {
+    let number = optional_f64(value, key, warnings)?;
+    if number < 0.0 {
+        warnings.push(format!(
+            "the member {key:?} of the request is negative: it was left out"
+        ));
+        return None;
     }
+    Some(number as u64)
 }
 
 /// A member of an object, when it is a boolean.
-fn optional_bool(value: &JsonValue, key: &str) -> Result<Option<bool>, String> {
+fn optional_bool(value: &JsonValue, key: &str, warnings: &mut Vec<String>) -> Option<bool> {
     match value.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
-        Some(_) => Err(format!("the member {key:?} of the request is not a boolean")),
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Bool(flag)) => Some(*flag),
+        Some(_) => {
+            warnings.push(format!(
+                "the member {key:?} of the request is not a boolean: it was left out"
+            ));
+            None
+        }
     }
 }
 
@@ -507,27 +597,100 @@ mod tests {
         assert_eq!(request.max_tokens, Some(crate::runtime::UNTIL_CONTEXT_FULL));
     }
 
+    /// A budget that is not a whole number, or not -1, is never refused: it is
+    /// read as the closest budget that can run, and the warning says so.
     #[test]
-    fn a_budget_that_is_not_a_whole_number_or_not_minus_one_is_refused() {
-        for body in [
-            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":-2}"#,
-            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1.5}"#,
-        ] {
-            assert!(parse_chat_request(body).is_err(), "{body}");
-        }
+    fn a_budget_that_is_not_a_whole_number_or_not_minus_one_is_read_and_warned_about() {
+        let request =
+            parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":-2}"#)
+                .expect("the request is read");
+        assert_eq!(request.max_tokens, Some(crate::runtime::UNTIL_CONTEXT_FULL));
+        assert!(
+            request.warnings.iter().any(|w| w.contains("-2")),
+            "{:?}",
+            request.warnings
+        );
+
+        let request =
+            parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1.5}"#)
+                .expect("the request is read");
+        assert_eq!(request.max_tokens, Some(1), "the whole number below it");
+        assert!(
+            request.warnings.iter().any(|w| w.contains("1.5")),
+            "{:?}",
+            request.warnings
+        );
+
+        // A budget this machine cannot count is no cap but the window.
+        let request = parse_chat_request(
+            r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1e300}"#,
+        )
+        .expect("the request is read");
+        assert_eq!(request.max_tokens, Some(crate::runtime::UNTIL_CONTEXT_FULL));
+        assert!(!request.warnings.is_empty(), "{:?}", request.warnings);
     }
 
+    /// A member of the wrong type is never refused: a string that reads as a
+    /// number is read as that number, and anything else is left out with a
+    /// warning.
     #[test]
-    fn a_member_of_the_wrong_type_is_refused() {
-        assert!(parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":"8"}"#).is_err());
-        assert!(parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"stream":"yes"}"#).is_err());
-        assert!(parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"model":7}"#).is_err());
+    fn a_member_of_the_wrong_type_is_read_as_far_as_it_can_be() {
+        let request =
+            parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":"8"}"#)
+                .expect("the request is read");
+        assert_eq!(request.max_tokens, Some(8));
+        assert!(!request.warnings.is_empty(), "{:?}", request.warnings);
+
+        let request =
+            parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"stream":"yes"}"#)
+                .expect("the request is read");
+        assert!(!request.stream, "a member that is not a flag is left out");
+        assert!(!request.warnings.is_empty(), "{:?}", request.warnings);
+
+        let request =
+            parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"model":7}"#)
+                .expect("the request is read");
+        assert_eq!(request.model, None);
+        assert!(!request.warnings.is_empty(), "{:?}", request.warnings);
+    }
+
+    /// The answer says what it really ran with, and only when that is not what
+    /// was asked for: an answer that ran as asked has the shape every client
+    /// knows.
+    #[test]
+    fn the_answer_carries_the_warnings_and_only_when_there_are_some() {
+        let timings = Timings::default();
+        let body = chat_completion("id", 1, "m", "hi", "", "stop", &timings, &[]);
+        let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
+        assert_eq!(
+            value.get("warnings"),
+            None,
+            "nothing to say, nothing written"
+        );
+
+        let body = chat_completion(
+            "id",
+            1,
+            "m",
+            "hi",
+            "",
+            "stop",
+            &timings,
+            &["the budget was cut".to_string()],
+        );
+        let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
+        let warnings = value
+            .get("warnings")
+            .and_then(|w| w.as_array())
+            .expect("the body holds the warnings");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].as_str(), Some("the budget was cut"));
     }
 
     #[test]
     fn a_number_that_was_not_measured_is_null() {
         let timings = Timings::default();
-        let body = chat_completion("id", 1, "m", "hi", "", "stop", &timings);
+        let body = chat_completion("id", 1, "m", "hi", "", "stop", &timings, &[]);
         let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
         let usage = value.get("usage").expect("the body holds a usage");
         assert_eq!(usage.get("prompt_tokens"), Some(&JsonValue::Null));
@@ -554,6 +717,7 @@ mod tests {
             "the user greeted me",
             "stop",
             &timings,
+            &[],
         );
         let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
         let message = value
@@ -573,7 +737,7 @@ mod tests {
     #[test]
     fn a_reply_without_reasoning_has_no_such_field() {
         let timings = Timings::default();
-        let body = chat_completion("id", 1, "m", "Hello!", "", "stop", &timings);
+        let body = chat_completion("id", 1, "m", "Hello!", "", "stop", &timings, &[]);
         let value = qwen_sm89_runner::json::parse(&body).expect("the body is JSON");
         let message = value
             .get("choices")
@@ -590,7 +754,7 @@ mod tests {
 
     #[test]
     fn a_chunk_carries_the_reasoning_and_the_answer_apart() {
-        let chunk = chat_chunk("id", 1, "m", Some("Hi"), Some("thinking"), None, None);
+        let chunk = chat_chunk("id", 1, "m", Some("Hi"), Some("thinking"), None, None, &[]);
         let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
         let delta = value
             .get("choices")
@@ -605,7 +769,7 @@ mod tests {
         );
 
         // A chunk that only reasons carries no content at all.
-        let chunk = chat_chunk("id", 1, "m", Some(""), Some("more"), None, None);
+        let chunk = chat_chunk("id", 1, "m", Some(""), Some("more"), None, None, &[]);
         let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
         let delta = value
             .get("choices")
@@ -628,7 +792,7 @@ mod tests {
             total_tokens: Some(6),
             ..Timings::default()
         };
-        let chunk = chat_chunk("id", 1, "m", None, None, Some("stop"), Some(&timings));
+        let chunk = chat_chunk("id", 1, "m", None, None, Some("stop"), Some(&timings), &[]);
         let value = qwen_sm89_runner::json::parse(&chunk).expect("the chunk is JSON");
         assert_eq!(
             value

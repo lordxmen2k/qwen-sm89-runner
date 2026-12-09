@@ -116,55 +116,257 @@ pub struct LoadOptions {
     pub device: Option<BackendChoice>,
 }
 
+/// What a load really runs with, and what was changed to get there.
+///
+/// Nothing a caller sends is ever refused. A value this build cannot run is
+/// brought to the closest value it can run, and every change is a note: the
+/// caller is told what ran instead of being told what it may send.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Fitted {
+    /// The values the session runs with.
+    pub options: LoadOptions,
+    /// What was changed, one sentence each. Empty when nothing was.
+    pub notes: Vec<String>,
+}
+
 impl LoadOptions {
-    /// Why these options cannot be honoured, when they cannot.
+    /// The values a session can really run with.
     ///
-    /// The refusal is made before the model is resolved, opened or moved onto
-    /// a device, so a load that cannot run costs nothing and says why.
-    pub fn refusal(&self) -> Result<(), String> {
-        if let Some(context) = self.context {
+    /// Every value is kept when it can run. A value that cannot is brought to
+    /// the closest value that can, and the note says what ran in its place:
+    /// the context to the longest window the attention path of this build
+    /// holds, a budget of zero to one token, a temperature that cannot be
+    /// sampled to greedy, and a top-p that is not a share of the distribution
+    /// to the nearest share there is.
+    ///
+    /// Fitting is done once: options that were fitted are fitted again to
+    /// themselves, with no note, so a caller that fits for its own report and
+    /// a worker that fits again say the same thing once.
+    pub fn fitted(&self) -> Fitted {
+        let mut options = *self;
+        let mut notes: Vec<String> = Vec::new();
+
+        if let Some(context) = options.context {
             if context == 0 {
-                return Err("the context window must be at least 1 token".to_string());
-            }
-            if context > tuning::ATTENTION_POSITION_CAP {
-                return Err(format!(
-                    "the context window of {context} tokens is above the {} tokens this build \
-                     supports",
+                options.context = Some(1);
+                notes.push(
+                    "the context window of 0 tokens cannot hold a token: the session runs at 1 \
+                     token"
+                        .to_string(),
+                );
+            } else if context > tuning::ATTENTION_POSITION_CAP {
+                options.context = Some(tuning::ATTENTION_POSITION_CAP);
+                notes.push(format!(
+                    "the context window of {context} tokens is above the {} positions the \
+                     attention path of this build holds: the session runs at {} tokens",
+                    tuning::ATTENTION_POSITION_CAP,
                     tuning::ATTENTION_POSITION_CAP
                 ));
             }
         }
-        if self.max_tokens == Some(0) {
-            return Err("the number of tokens a call may produce must be at least 1".to_string());
+        if options.max_tokens == Some(0) {
+            options.max_tokens = Some(1);
+            notes.push(
+                "a reply of 0 tokens is not a reply: a call of this session may produce 1 token"
+                    .to_string(),
+            );
         }
-        // The prompt and the reply share the window, so a budget that is not
-        // below it can never be honoured beside a prompt.
-        if let (Some(context), Some(tokens)) = (self.context, self.max_tokens) {
-            if tokens != UNTIL_CONTEXT_FULL && tokens >= context {
-                return Err(format!(
-                    "a reply of {tokens} tokens is not below the context window of {context} \
-                     tokens: the prompt and the reply share the window"
-                ));
-            }
-        }
-        if let Some(temperature) = self.temperature {
+        if let Some(temperature) = options.temperature {
             if !temperature.is_finite() || temperature < 0.0 {
-                return Err(format!(
-                    "the temperature {temperature} cannot be sampled: it must be a number that \
-                     is not negative"
+                options.temperature = Some(0.0);
+                notes.push(format!(
+                    "the temperature {temperature} cannot be sampled: the session samples at 0, \
+                     which is greedy"
                 ));
             }
         }
-        if let Some(top_p) = self.top_p {
+        if let Some(top_p) = options.top_p {
             if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-                return Err(format!(
-                    "the top-p {top_p} is not a share of the distribution: it must be above 0 \
-                     and at most 1"
+                let used = if top_p.is_nan() {
+                    1.0
+                } else {
+                    top_p.clamp(f32::MIN_POSITIVE, 1.0)
+                };
+                options.top_p = Some(used);
+                notes.push(format!(
+                    "the top-p {top_p} is not a share of the distribution: the session samples \
+                     with {used}"
                 ));
             }
         }
-        Ok(())
+        Fitted { options, notes }
     }
+
+    /// What a call of a session loaded with these values really produces, when
+    /// that is not the budget that was asked for.
+    ///
+    /// The prompt and the reply share the window, so a budget that is not
+    /// below it can never be produced in full. The budget is kept as it was
+    /// asked for, and this says what a call will do with it.
+    pub fn budget_note(&self) -> Option<String> {
+        let (Some(context), Some(tokens)) = (self.context, self.max_tokens) else {
+            return None;
+        };
+        if tokens == UNTIL_CONTEXT_FULL || tokens < context {
+            return None;
+        }
+        Some(format!(
+            "a reply of {} is not below the context window of {}: the prompt and the reply \
+             share the window, so a call produces what the window has left after its prompt",
+            token_count(tokens),
+            token_count(context)
+        ))
+    }
+}
+
+/// A count of tokens, as a sentence reads it.
+fn token_count(count: usize) -> String {
+    if count == 1 {
+        "1 token".to_string()
+    } else {
+        format!("{count} tokens")
+    }
+}
+
+/// What a call really runs with, once the window of its session has had its
+/// say.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FittedCall {
+    /// The values the call runs with.
+    pub resolved: ResolvedParams,
+    /// The tokens of the prompt the call reads.
+    pub ids: Vec<u32>,
+    /// How many tokens the call may produce.
+    pub budget: usize,
+    /// What was changed, one sentence each. Empty when nothing was.
+    pub notes: Vec<String>,
+}
+
+/// The values a call can really run with, or `None` when the prompt produced
+/// no token and there is nothing to run.
+///
+/// Nothing a caller sends is refused. A window a call names is brought into
+/// the window its session was built at, a prompt longer than the window is cut
+/// in the middle so that its first and its last tokens are both still there,
+/// a budget above what the window has left is cut to what is left, and
+/// sampling that cannot be sampled is brought to values that can. A window of
+/// one token reads the last token of the prompt and leaves no room for a
+/// reply. Every change is a note.
+pub fn fit_call(
+    params: &CallParams,
+    session_ctx: usize,
+    options: &LoadOptions,
+    ids: Vec<u32>,
+) -> Option<FittedCall> {
+    if ids.is_empty() {
+        return None;
+    }
+    let mut notes: Vec<String> = Vec::new();
+    // A session is never built at a window of zero tokens, and this function
+    // is public: a caller that names one gets the smallest window that can
+    // hold a token, and the note says so.
+    if session_ctx == 0 {
+        notes.push(
+            "the window of the session is 0 tokens, which cannot hold a token: the call runs at \
+             1 token"
+                .to_string(),
+        );
+    }
+    let session_ctx = session_ctx.max(1);
+    let mut resolved = ResolvedParams::of(params, session_ctx, options);
+
+    if let Some(asked) = params.ctx {
+        if asked == 0 {
+            notes.push(format!(
+                "the context of the call was 0 tokens: it runs at the {session_ctx} tokens of \
+                 its session"
+            ));
+        } else if asked > session_ctx {
+            notes.push(format!(
+                "the context of {asked} tokens is above the {session_ctx} tokens its session was \
+                 built at: the call runs at {session_ctx} tokens"
+            ));
+        }
+    }
+    if !resolved.temperature.is_finite() || resolved.temperature < 0.0 {
+        notes.push(format!(
+            "the temperature {} cannot be sampled: the call samples at 0, which is greedy",
+            resolved.temperature
+        ));
+        resolved.temperature = 0.0;
+    }
+    if !resolved.top_p.is_finite() || resolved.top_p <= 0.0 || resolved.top_p > 1.0 {
+        let used = if resolved.top_p.is_nan() {
+            1.0
+        } else {
+            resolved.top_p.clamp(f32::MIN_POSITIVE, 1.0)
+        };
+        notes.push(format!(
+            "the top-p {} is not a share of the distribution: the call samples with {used}",
+            resolved.top_p
+        ));
+        resolved.top_p = used;
+    }
+
+    let ctx = resolved.ctx;
+    let mut ids = ids;
+    // The prompt and the reply share the window, so one token of the window is
+    // left for the reply. A window of one token holds the last token of the
+    // prompt and leaves nothing for a reply: a prompt cut to nothing would
+    // leave a call that samples from nothing.
+    let keep = if ctx > 1 { ctx - 1 } else { 1 };
+    if ids.len() > keep {
+        let whole = ids.len();
+        let dropped = whole - keep;
+        let head = keep / 2;
+        let tail = keep - head;
+        let mut trimmed = Vec::with_capacity(keep);
+        trimmed.extend_from_slice(&ids[..head]);
+        trimmed.extend_from_slice(&ids[whole - tail..]);
+        ids = trimmed;
+        let left = ctx - keep;
+        let from = if head == 0 { "the start" } else { "the middle" };
+        notes.push(format!(
+            "the prompt is {} and the context is {}: {} of {from} of the prompt were dropped so \
+             that it fits, which leaves {} of the window for the reply",
+            token_count(whole),
+            token_count(ctx),
+            token_count(dropped),
+            token_count(left)
+        ));
+    }
+
+    let remaining = ctx.saturating_sub(ids.len());
+    let budget = if resolved.max_tokens == UNTIL_CONTEXT_FULL {
+        remaining
+    } else {
+        resolved.max_tokens.min(remaining)
+    };
+    let mut said_budget = false;
+    if resolved.max_tokens != UNTIL_CONTEXT_FULL && resolved.max_tokens > remaining {
+        said_budget = true;
+        notes.push(format!(
+            "a reply of {} is above the {} the window has left after the prompt: the call may \
+             produce {}",
+            token_count(resolved.max_tokens),
+            token_count(remaining),
+            token_count(remaining)
+        ));
+    }
+    if budget == 0 && !said_budget {
+        notes.push(format!(
+            "the window of {} has no room for a reply after the prompt: the call produces no \
+             token",
+            token_count(ctx)
+        ));
+    }
+
+    Some(FittedCall {
+        resolved,
+        ids,
+        budget,
+        notes,
+    })
 }
 
 /// The parameters of one call.
@@ -186,14 +388,6 @@ pub struct CallParams {
     pub top_p: Option<f32>,
     /// How many tokens the call may produce.
     pub max_tokens: Option<usize>,
-    /// Whether the number of tokens may be cut down to what the context
-    /// allows.
-    ///
-    /// A caller that names a budget is refused when the budget does not fit,
-    /// so it can see what the session allows. The window of the product asks
-    /// for a budget that fits: a conversation that outgrows its context gets a
-    /// shorter reply instead of a refusal.
-    pub fit_to_context: bool,
     /// The seed of the sampler. A seed is drawn when this is `None`.
     pub seed: Option<u64>,
 }
@@ -220,10 +414,15 @@ impl ResolvedParams {
     ///
     /// A value the call names wins; a value it does not name is the one its
     /// session was asked for; a value nobody named is the default of the
-    /// runtime.
+    /// runtime. A context the call names is brought into the window the
+    /// session was built at, because the engine was built at that window and
+    /// no other window can run: [`fit_call`] says so in a note.
     pub fn of(params: &CallParams, session_ctx: usize, options: &LoadOptions) -> ResolvedParams {
         ResolvedParams {
-            ctx: params.ctx.unwrap_or(session_ctx),
+            ctx: params
+                .ctx
+                .filter(|ctx| *ctx > 0 && *ctx <= session_ctx)
+                .unwrap_or(session_ctx),
             temperature: params
                 .temperature
                 .or(options.temperature)
@@ -305,6 +504,9 @@ impl BackendPolicy {
 pub enum CallEvent {
     /// The call started: the prompt was tokenized and the call will run.
     Started { prompt_tokens: u32 },
+    /// Something about the call was brought to what the session can run: the
+    /// values the caller sent are never refused, and this says what ran.
+    Note { text: String },
     /// A token, as it was produced.
     Token { index: u32, text: String },
     /// The call finished, with the measurements it took.
@@ -313,7 +515,7 @@ pub enum CallEvent {
         timings: CallTimings,
         stop: StopReason,
     },
-    /// The call was refused before it ran: the request does not fit.
+    /// The call was refused before it ran: there is no prompt to run.
     Refused(String),
     /// The call failed while it ran.
     Failed(String),
@@ -1068,7 +1270,7 @@ struct CallResult {
 
 /// Why a call did not produce tokens.
 enum CallFailure {
-    /// The request does not fit: the prompt or the budget is too large.
+    /// There is no prompt to run: it produced no token.
     Refused(String),
     /// The engine failed while the call ran.
     Failed(String),
@@ -1195,17 +1397,17 @@ impl Worker {
             model_ref: spec.clone(),
         });
 
-        // What was asked for before the load is refused before anything is
-        // resolved, opened or moved onto a device: a load that cannot run
-        // costs nothing and says why.
-        if let Err(reason) = self.options.refusal() {
-            self.handle.emit(EventKind::ResolveRefused {
-                reason: reason.clone(),
-            });
-            // The trace already carries the reason, so the worker does not
-            // report it a second time.
-            return Err(LoadFailure::Reported(reason));
+        // What was asked for before the load is brought to what this build
+        // can run, and every change is a note in the trace: a value the user
+        // sent is never refused, and what ran in its place is said.
+        let fitted = self.options.fitted();
+        for note in &fitted.notes {
+            self.handle.emit(EventKind::Note { text: note.clone() });
         }
+        if let Some(text) = fitted.options.budget_note() {
+            self.handle.emit(EventKind::Note { text });
+        }
+        self.options = fitted.options;
 
         let resolution =
             download::describe(&spec).map_err(|e| LoadFailure::Unreported(e.to_string()))?;
@@ -1385,22 +1587,25 @@ impl Worker {
 
         // The candidates, the calibration of each of them and the choice.
         //
-        // A device the user asked for is refused before anything is measured:
-        // a run that offers no GPU cannot be made to use one, and a machine
-        // without a card has none to use.
+        // A device the user asked for that this run or this machine cannot
+        // give is not a refusal: the session runs on a device that is there,
+        // and the trace says which one and why.
         if let Some(device) = self.options.device {
-            if !self.policy.allows(device) {
-                return Err(LoadFailure::Unreported(format!(
-                    "this run was started with the CPU reference backend only, so the model \
-                     cannot be run on the {}",
+            let missing = if !self.policy.allows(device) {
+                Some(format!(
+                    "this run was started with the CPU reference backend only, so the {} cannot \
+                     be used",
                     device_name(device)
-                )));
-            }
-            if device == BackendChoice::Cuda && hardware.gpus.is_empty() {
-                return Err(LoadFailure::Unreported(
-                    "this machine has no NVIDIA card, so the model cannot be run on the GPU"
-                        .to_string(),
-                ));
+                ))
+            } else if device == BackendChoice::Cuda && hardware.gpus.is_empty() {
+                Some("this machine has no NVIDIA card, so the GPU cannot be used".to_string())
+            } else {
+                None
+            };
+            if let Some(reason) = missing {
+                self.handle.emit(EventKind::Note {
+                    text: format!("{reason}: the device the user asked for is not used"),
+                });
             }
         }
         if let Some(context) = self.options.context {
@@ -1431,7 +1636,21 @@ impl Worker {
         };
         list.retain(|candidate| self.policy.allows(candidate.backend));
         if let Some(device) = self.options.device {
-            list.retain(|candidate| candidate.backend == device);
+            let asked = list
+                .iter()
+                .filter(|candidate| candidate.backend == device)
+                .count();
+            if asked > 0 {
+                list.retain(|candidate| candidate.backend == device);
+            } else {
+                self.handle.emit(EventKind::Note {
+                    text: format!(
+                        "no candidate runs on the {}: the session runs on what this machine \
+                         offers",
+                        device_name(device)
+                    ),
+                });
+            }
         }
         self.handle.emit(EventKind::Note {
             text: format!("calibrating {} candidates", list.len()),
@@ -1696,42 +1915,28 @@ impl Worker {
         params: &CallParams,
         sink: Option<&Sender<CallEvent>>,
     ) -> Result<CallResult, CallFailure> {
-        let resolved = ResolvedParams::of(params, loaded.ctx, &loaded.options);
-        let ctx = resolved.ctx;
-        if ctx == 0 {
-            return Err(CallFailure::Refused(
-                "the context length must be at least 1".to_string(),
-            ));
-        }
         let ids = loaded
             .tok
             .encode(prompt)
             .map_err(|e| CallFailure::Failed(format!("the prompt could not be tokenized: {e}")))?;
-        if ids.is_empty() {
+        // Nothing a caller sends is refused: the values of the call are
+        // brought to what the session can run, and every change is a note in
+        // the trace and in the stream of the call.
+        let Some(fit) = fit_call(params, loaded.ctx, &loaded.options, ids) else {
             return Err(CallFailure::Refused(
                 "the prompt produced no tokens".to_string(),
             ));
+        };
+        for note in &fit.notes {
+            self.handle.emit(EventKind::Note { text: note.clone() });
+            if let Some(sink) = sink {
+                let _ = sink.send(CallEvent::Note { text: note.clone() });
+            }
         }
-        if ids.len() >= ctx {
-            return Err(CallFailure::Refused(format!(
-                "the prompt is {} tokens but the context is {ctx}; the remaining context is {} tokens",
-                ids.len(),
-                ctx - ids.len()
-            )));
-        }
-        let remaining = ctx - ids.len();
-        // No cap but the window is what the window is for: it is never refused,
-        // and the window is what bounds it.
-        let until_full = resolved.max_tokens == UNTIL_CONTEXT_FULL;
-        if !until_full && resolved.max_tokens > remaining && !params.fit_to_context {
-            // The limit is named, so the caller can see what the session
-            // allows.
-            return Err(CallFailure::Refused(format!(
-                "max_tokens {} is above the remaining context of {remaining} tokens",
-                resolved.max_tokens
-            )));
-        }
-        let budget = resolved.max_tokens.min(remaining);
+        let resolved = fit.resolved;
+        let ctx = resolved.ctx;
+        let budget = fit.budget;
+        let ids = fit.ids;
 
         // The count of the tokens of the prompt is known from here on, so the
         // trace says it now and not only when the call is over: whatever
@@ -2237,13 +2442,8 @@ fn describe(params: &CallParams, resolved: &ResolvedParams) -> String {
         format!("{} tokens", resolved.max_tokens)
     };
     format!(
-        "ctx {}, {sampling}, {budget}{}, seed {}",
+        "ctx {}, {sampling}, {budget}, seed {}",
         resolved.ctx,
-        if params.fit_to_context {
-            " or the context"
-        } else {
-            ""
-        },
         params
             .seed
             .map(|seed| seed.to_string())
@@ -2307,9 +2507,9 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::{
-        budget_from_number, budget_to_number, describe, waits_for_the_worker, CallDefaults,
-        CallParams, LoadOptions, ResolvedParams, SessionReport, StopReason, DEFAULT_MAX_TOKENS,
-        DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
+        budget_from_number, budget_to_number, describe, fit_call, waits_for_the_worker,
+        CallDefaults, CallParams, LoadOptions, ResolvedParams, SessionReport, StopReason,
+        DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
     };
     use super::{EventKind, Runtime, Session, BUSY};
     use crate::tuning::ATTENTION_POSITION_CAP;
@@ -2440,7 +2640,7 @@ mod tests {
             max_tokens: Some(UNTIL_CONTEXT_FULL),
             ..LoadOptions::default()
         };
-        assert!(options.refusal().is_ok());
+        assert!(options.fitted().notes.is_empty());
         let resolved = ResolvedParams::of(&CallParams::default(), 4096, &options);
         assert_eq!(resolved.max_tokens, UNTIL_CONTEXT_FULL);
     }
@@ -2469,16 +2669,15 @@ mod tests {
     }
 
     #[test]
-    fn a_call_whose_budget_may_be_cut_says_so_in_the_trace() {
+    fn a_call_describes_the_values_it_was_asked_for() {
         let params = CallParams {
             max_tokens: Some(512),
-            fit_to_context: true,
             ..CallParams::default()
         };
         let resolved = ResolvedParams::of(&params, 2048, &LoadOptions::default());
         assert_eq!(
             describe(&params, &resolved),
-            "ctx 2048, greedy, 512 tokens or the context, seed drawn"
+            "ctx 2048, greedy, 512 tokens, seed drawn"
         );
     }
 
@@ -2553,116 +2752,366 @@ mod tests {
         );
     }
 
+    /// A window of zero tokens cannot hold a token, so the load runs at one
+    /// token and says so. Nothing the user sends is ever refused.
     #[test]
-    fn a_context_of_zero_is_refused() {
-        let reason = LoadOptions {
+    fn a_context_of_zero_runs_at_one_token_and_says_so() {
+        let fitted = LoadOptions {
             context: Some(0),
             ..LoadOptions::default()
         }
-        .refusal()
-        .unwrap_err();
-        assert!(reason.contains("at least 1"), "{reason}");
+        .fitted();
+        assert_eq!(fitted.options.context, Some(1));
+        let note = fitted.notes.join(" ");
+        assert!(note.contains('0'), "{note}");
+        assert!(note.contains('1'), "{note}");
     }
 
+    /// A window above what the attention path of this build holds runs at the
+    /// longest window the build holds, and the note names both numbers.
     #[test]
-    fn a_context_above_the_ceiling_is_refused_with_the_ceiling() {
+    fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
         let context = ATTENTION_POSITION_CAP + 1;
-        let reason = LoadOptions {
+        let fitted = LoadOptions {
             context: Some(context),
             ..LoadOptions::default()
         }
-        .refusal()
-        .unwrap_err();
-        assert!(reason.contains(&context.to_string()), "{reason}");
+        .fitted();
+        assert_eq!(fitted.options.context, Some(ATTENTION_POSITION_CAP));
+        let note = fitted.notes.join(" ");
+        assert!(note.contains(&context.to_string()), "{note}");
         assert!(
-            reason.contains(&ATTENTION_POSITION_CAP.to_string()),
-            "the refusal names the ceiling: {reason}"
+            note.contains(&ATTENTION_POSITION_CAP.to_string()),
+            "the note names the ceiling: {note}"
         );
     }
 
     #[test]
-    fn a_budget_of_zero_is_refused() {
-        let reason = LoadOptions {
+    fn a_budget_of_zero_runs_at_one_token_and_says_so() {
+        let fitted = LoadOptions {
             max_tokens: Some(0),
             ..LoadOptions::default()
         }
-        .refusal()
-        .unwrap_err();
-        assert!(reason.contains("at least 1"), "{reason}");
+        .fitted();
+        assert_eq!(fitted.options.max_tokens, Some(1));
+        assert!(!fitted.notes.is_empty(), "{:?}", fitted.notes);
     }
 
     /// The prompt and the reply share the window, so a budget that is not
-    /// below it can never be honoured beside a prompt.
+    /// below it can never be produced in full. The budget the user asked for
+    /// is kept, and the note says what a call really produces.
     #[test]
-    fn a_reply_that_is_not_below_the_window_is_refused() {
-        let reason = LoadOptions {
+    fn a_reply_that_is_not_below_the_window_is_kept_and_says_what_a_call_produces() {
+        let asked = LoadOptions {
             context: Some(4096),
             max_tokens: Some(8192),
             ..LoadOptions::default()
-        }
-        .refusal()
-        .unwrap_err();
-        assert!(reason.contains("8192"), "{reason}");
-        assert!(reason.contains("4096"), "{reason}");
+        };
+        let fitted = asked.fitted();
+        assert_eq!(fitted.options.max_tokens, Some(8192), "the budget is kept");
+        assert!(
+            fitted.notes.is_empty(),
+            "nothing was changed, so nothing is reported as changed: {:?}",
+            fitted.notes
+        );
+        let note = asked.budget_note().expect("what a call produces is said");
+        assert!(note.contains("8192"), "{note}");
+        assert!(note.contains("4096"), "{note}");
 
-        // A budget that fits is allowed, and so is the one that has no cap
-        // but the window.
-        LoadOptions {
+        // A budget that fits says nothing, and neither does the one that has
+        // no cap but the window.
+        let fits = LoadOptions {
             context: Some(4096),
             max_tokens: Some(2048),
             ..LoadOptions::default()
-        }
-        .refusal()
-        .expect("a budget below the window is honoured");
-        LoadOptions {
+        };
+        assert!(fits.budget_note().is_none());
+        let no_cap = LoadOptions {
             context: Some(4096),
             max_tokens: Some(UNTIL_CONTEXT_FULL),
             ..LoadOptions::default()
-        }
-        .refusal()
-        .expect("no cap but the window is what the window is for");
+        };
+        assert!(no_cap.budget_note().is_none());
     }
 
     #[test]
-    fn a_temperature_that_cannot_be_sampled_is_refused() {
+    fn a_temperature_that_cannot_be_sampled_runs_greedy_and_says_so() {
         for temperature in [-0.1, f32::NAN, f32::INFINITY] {
-            let reason = LoadOptions {
+            let fitted = LoadOptions {
                 temperature: Some(temperature),
                 ..LoadOptions::default()
             }
-            .refusal()
-            .unwrap_err();
-            assert!(reason.contains("temperature"), "{temperature}: {reason}");
+            .fitted();
+            assert_eq!(fitted.options.temperature, Some(0.0), "{temperature}");
+            let note = fitted.notes.join(" ");
+            assert!(note.contains("temperature"), "{temperature}: {note}");
         }
     }
 
     #[test]
-    fn a_top_p_outside_the_distribution_is_refused() {
+    fn a_top_p_outside_the_distribution_is_brought_inside_it_and_says_so() {
         for top_p in [0.0, -0.5, 1.5, f32::NAN] {
-            let reason = LoadOptions {
+            let fitted = LoadOptions {
                 top_p: Some(top_p),
                 ..LoadOptions::default()
             }
-            .refusal()
-            .unwrap_err();
-            assert!(reason.contains("top-p"), "{top_p}: {reason}");
+            .fitted();
+            let used = fitted.options.top_p.expect("a top-p is used");
+            assert!(
+                used > 0.0 && used <= 1.0,
+                "{top_p} became {used}, which is not a share of the distribution"
+            );
+            let note = fitted.notes.join(" ");
+            assert!(note.contains("top-p"), "{top_p}: {note}");
         }
+        // The whole distribution stays the whole distribution.
+        let whole = LoadOptions {
+            top_p: Some(1.0),
+            ..LoadOptions::default()
+        }
+        .fitted();
+        assert_eq!(whole.options.top_p, Some(1.0));
+        assert!(whole.notes.is_empty(), "{:?}", whole.notes);
     }
 
     #[test]
-    fn the_options_a_run_starts_with_are_accepted() {
-        LoadOptions::default()
-            .refusal()
-            .expect("a load that was asked for nothing is a load");
-        LoadOptions {
+    fn the_options_a_run_starts_with_are_kept_as_they_are() {
+        let nothing = LoadOptions::default().fitted();
+        assert_eq!(nothing.options, LoadOptions::default());
+        assert!(nothing.notes.is_empty(), "{:?}", nothing.notes);
+
+        let edges = LoadOptions {
             context: Some(ATTENTION_POSITION_CAP),
             max_tokens: Some(1),
             temperature: Some(0.0),
             top_p: Some(1.0),
             device: None,
         }
-        .refusal()
-        .expect("the values at the edges of what is allowed are allowed");
+        .fitted();
+        assert_eq!(
+            edges.options.context,
+            Some(ATTENTION_POSITION_CAP),
+            "the values at the edges are the values that run"
+        );
+        assert!(edges.notes.is_empty(), "{:?}", edges.notes);
+    }
+
+    /// A load that was fitted is fitted again by the worker, so fitting has
+    /// to be a thing that is done once: the second pass says nothing.
+    #[test]
+    fn fitting_twice_says_nothing_the_first_time_did_not() {
+        let asked = LoadOptions {
+            context: Some(65_536),
+            max_tokens: Some(0),
+            temperature: Some(-1.0),
+            top_p: Some(4.0),
+            device: None,
+        };
+        let once = asked.fitted();
+        let twice = once.options.fitted();
+        assert_eq!(twice.options, once.options);
+        assert!(twice.notes.is_empty(), "{:?}", twice.notes);
+    }
+
+    /// A budget above what the window has left after the prompt is cut to
+    /// what is left, and the note names both numbers.
+    #[test]
+    fn a_call_that_asks_for_more_than_the_window_has_left_is_cut_to_what_is_left() {
+        let params = CallParams {
+            max_tokens: Some(4096),
+            ..CallParams::default()
+        };
+        let fit = fit_call(&params, 512, &LoadOptions::default(), vec![1, 2, 3]).expect("a call");
+        assert_eq!(fit.budget, 509);
+        assert_eq!(fit.ids, vec![1, 2, 3], "the prompt is not touched");
+        let note = fit.notes.join(" ");
+        assert!(note.contains("4096"), "{note}");
+        assert!(note.contains("509"), "{note}");
+    }
+
+    /// A budget that has no cap but the window is the window: it runs and
+    /// says nothing, because the window is what was asked for.
+    #[test]
+    fn a_call_with_no_cap_but_the_window_takes_what_the_window_has_left() {
+        let params = CallParams {
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..CallParams::default()
+        };
+        let fit = fit_call(&params, 512, &LoadOptions::default(), vec![1, 2, 3]).expect("a call");
+        assert_eq!(fit.budget, 509);
+        assert!(fit.notes.is_empty(), "{:?}", fit.notes);
+    }
+
+    /// A prompt longer than the window is cut in the middle, so the start of
+    /// the conversation and its last turn are both still there, and the note
+    /// says how many tokens were dropped.
+    #[test]
+    fn a_prompt_longer_than_the_window_is_cut_in_the_middle_and_says_so() {
+        let ids: Vec<u32> = (0..600).collect();
+        let fit =
+            fit_call(&CallParams::default(), 512, &LoadOptions::default(), ids).expect("a call");
+        assert_eq!(fit.ids.len(), 511, "one token of the window is left");
+        assert_eq!(fit.ids[0], 0, "the start of the prompt is kept");
+        assert_eq!(fit.ids[510], 599, "the end of the prompt is kept");
+        assert_eq!(fit.budget, 1);
+        let note = fit.notes.join(" ");
+        assert!(note.contains("600"), "{note}");
+        assert!(note.contains("512"), "{note}");
+    }
+
+    /// A window of one token cannot hold a prompt and a reply. The call still
+    /// runs: the last token of the prompt is read, and the notes say that the
+    /// window has no room for a reply. A prompt cut to nothing would leave a
+    /// call that samples from nothing.
+    #[test]
+    fn a_window_of_one_token_reads_the_last_token_of_the_prompt_and_has_no_room_for_a_reply() {
+        let ids: Vec<u32> = (0..5).collect();
+        let fit = fit_call(
+            &CallParams {
+                max_tokens: Some(UNTIL_CONTEXT_FULL),
+                ..CallParams::default()
+            },
+            1,
+            &LoadOptions::default(),
+            ids,
+        )
+        .expect("a call of a window of one token runs");
+        assert_eq!(fit.ids, vec![4], "the last token of the prompt is read");
+        assert_eq!(fit.budget, 0, "the window has no room for a reply");
+        let note = fit.notes.join(" ");
+        assert!(note.contains("5"), "{note}");
+        assert!(note.contains("no room"), "{note}");
+
+        // A prompt of one token is the whole window: nothing is dropped, and
+        // the note still says why the reply is empty.
+        let fit = fit_call(
+            &CallParams {
+                max_tokens: Some(UNTIL_CONTEXT_FULL),
+                ..CallParams::default()
+            },
+            1,
+            &LoadOptions::default(),
+            vec![7],
+        )
+        .expect("a call");
+        assert_eq!(fit.ids, vec![7], "the prompt is not touched");
+        assert_eq!(fit.budget, 0);
+        assert!(
+            fit.notes.iter().any(|note| note.contains("no room")),
+            "{:?}",
+            fit.notes
+        );
+    }
+
+    /// A session is never built at a window of zero tokens, and this function
+    /// is public: a caller that names one gets the smallest window that can
+    /// hold a token, with a note. Nothing panics.
+    #[test]
+    fn a_window_of_zero_tokens_is_brought_to_one_token() {
+        let fit = fit_call(
+            &CallParams::default(),
+            0,
+            &LoadOptions::default(),
+            vec![1, 2],
+        )
+        .expect("a call");
+        assert_eq!(fit.resolved.ctx, 1);
+        assert_eq!(fit.ids, vec![2], "the last token of the prompt is read");
+        assert_eq!(fit.budget, 0);
+        assert!(
+            fit.notes.iter().any(|note| note.contains("0 tokens")),
+            "{:?}",
+            fit.notes
+        );
+    }
+
+    /// A context a call names is brought into the window of its session: the
+    /// engine was built at that window, so nothing else can run.
+    #[test]
+    fn a_context_a_call_names_is_brought_into_the_window_of_its_session() {
+        let none = fit_call(
+            &CallParams::default(),
+            2048,
+            &LoadOptions::default(),
+            vec![1, 2],
+        )
+        .expect("a call");
+        assert_eq!(none.resolved.ctx, 2048);
+        assert!(none.notes.is_empty(), "{:?}", none.notes);
+
+        let zero = fit_call(
+            &CallParams {
+                ctx: Some(0),
+                ..CallParams::default()
+            },
+            2048,
+            &LoadOptions::default(),
+            vec![1, 2],
+        )
+        .expect("a call");
+        assert_eq!(zero.resolved.ctx, 2048, "a window of zero is the session");
+        assert!(!zero.notes.is_empty(), "{:?}", zero.notes);
+
+        let above = fit_call(
+            &CallParams {
+                ctx: Some(99_999),
+                ..CallParams::default()
+            },
+            2048,
+            &LoadOptions::default(),
+            vec![1, 2],
+        )
+        .expect("a call");
+        assert_eq!(above.resolved.ctx, 2048);
+        let note = above.notes.join(" ");
+        assert!(note.contains("99999"), "{note}");
+        assert!(note.contains("2048"), "{note}");
+
+        let inside = fit_call(
+            &CallParams {
+                ctx: Some(64),
+                max_tokens: Some(8),
+                ..CallParams::default()
+            },
+            2048,
+            &LoadOptions::default(),
+            vec![1, 2],
+        )
+        .expect("a call");
+        assert_eq!(
+            inside.resolved.ctx, 64,
+            "a window inside the session is kept"
+        );
+        assert!(inside.notes.is_empty(), "{:?}", inside.notes);
+    }
+
+    /// The sampling a call names is brought to values the sampler can take.
+    #[test]
+    fn sampling_a_call_names_that_cannot_be_sampled_is_brought_to_what_can() {
+        let params = CallParams {
+            temperature: Some(-1.0),
+            top_p: Some(2.0),
+            ..CallParams::default()
+        };
+        let fit = fit_call(&params, 512, &LoadOptions::default(), vec![1]).expect("a call");
+        assert_eq!(fit.resolved.temperature, 0.0);
+        assert_eq!(fit.resolved.top_p, 1.0);
+        let note = fit.notes.join(" ");
+        assert!(note.contains("temperature"), "{note}");
+        assert!(note.contains("top-p"), "{note}");
+    }
+
+    /// A prompt that produced no token is not a value: there is nothing to
+    /// run, and the call says so instead of answering with nothing.
+    #[test]
+    fn a_prompt_that_produced_no_token_is_not_a_call() {
+        assert!(fit_call(
+            &CallParams::default(),
+            512,
+            &LoadOptions::default(),
+            Vec::new()
+        )
+        .is_none());
     }
 
     #[test]

@@ -2,9 +2,12 @@
 //!
 //! The context window is a ladder of powers of two, shown in the K form, and
 //! it stops where the context the model was trained for stops. The budget of a
-//! reply is a ladder of its own, and it stops below the context window: the
-//! prompt and the reply share the window, so a reply as long as the window can
-//! never fit beside its prompt.
+//! reply is a ladder of its own.
+//!
+//! Every entry of both dropdowns can be picked, and any number can be typed in
+//! the field beside it: a value the user sends is never refused. What this
+//! build can really run is written beside the entry, so the choice is made with
+//! the numbers in view.
 //!
 //! Everything here is arithmetic on facts. The facts of a model are read from
 //! the header of its file alone, so no weight is ever touched to draw a
@@ -114,21 +117,15 @@ pub struct Choice {
     /// What is written beside the entry: the estimate of a context, or what
     /// the entry means.
     pub note: Option<String>,
-    /// Whether the entry may be picked.
-    pub enabled: bool,
-    /// Why the entry may not be picked, when it may not.
-    pub refusal: Option<String>,
 }
 
 impl Choice {
-    /// An entry that writes `value` and may be picked.
+    /// An entry that writes `value`.
     fn of(label: &str, value: Option<String>, note: Option<String>) -> Choice {
         Choice {
             label: label.to_string(),
             value,
             note,
-            enabled: true,
-            refusal: None,
         }
     }
 }
@@ -138,11 +135,10 @@ impl Choice {
 /// The ladder stops at the context the model was trained for, when it is
 /// known; a model that is not on the machine yet is offered the whole ladder,
 /// because nothing is known about it. Every entry can be picked: the length is
-/// the decision to try it, so nothing in this dropdown is ever greyed out. An
-/// entry above the `cap` of this build is offered with what this build supports
-/// written beside it, and a load that asks for more than that is refused with
-/// the reason. `room` is what the device has free: an entry whose cache does
-/// not fit it is warned about and still offered.
+/// the decision to try it. An entry above the `cap` of this build is offered
+/// with what this build runs written beside it. `room` is what the device has
+/// free: an entry whose cache does not fit it is warned about and still
+/// offered.
 pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choice> {
     let mut out = Vec::with_capacity(CONTEXT_LADDER.len() + 2);
     out.push(Choice::of(
@@ -158,12 +154,10 @@ pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choi
             .kv_bytes_per_token
             .map(|per_token| estimate(per_token.saturating_mul(context as u64), room));
         let note = if context > cap {
-            // The entry is offered and can be picked. What this build supports
-            // is written beside it, so the length is never a mystery, and the
-            // load refuses it with the same reason.
-            let limit = format!(
-                "this build supports {cap} positions, so {label} is refused when it is loaded"
-            );
+            // The entry is offered and can be picked. What this build runs is
+            // written beside it, so the window it gets is never a mystery.
+            let limit =
+                format!("this build holds {cap} positions, so {label} runs at {cap} tokens");
             Some(match estimate {
                 Some(estimate) => format!("{estimate} — {limit}"),
                 None => limit,
@@ -199,22 +193,25 @@ fn estimate(bytes: u64, room: Option<u64>) -> String {
 
 /// The entries of the budget dropdown.
 ///
-/// A budget must be below the context window, so an entry that is not is shown
-/// and cannot be picked, with the reason beside it. The entry that has no cap
-/// but the window is always offered: the window is what caps it.
+/// Every budget can be picked. The prompt and the reply share the window, so a
+/// budget that is not below it is cut to what the window has left after the
+/// prompt of a call, and the note beside the entry says so. The entry that has
+/// no cap but the window is always offered: the window is what caps it.
 pub fn budget_choices(context: Option<usize>) -> Vec<Choice> {
     let mut out = Vec::with_capacity(MAX_TOKEN_LADDER.len() + 1);
     for (tokens, label) in MAX_TOKEN_LADDER {
-        let mut choice = Choice::of(label, Some(tokens.to_string()), None);
-        if let Some(context) = context {
-            if tokens >= context {
-                choice.enabled = false;
-                choice.refusal = Some(format!(
-                    "a reply of {label} is not below the context window of {context} tokens"
-                ));
-            }
-        }
-        out.push(choice);
+        let note = context.filter(|context| tokens >= *context).map(|context| {
+            let window = if context == 1 {
+                "1 token".to_string()
+            } else {
+                format!("{context} tokens")
+            };
+            format!(
+                "a reply of {label} is not below the context window of {window}: a call produces \
+                 what the window has left after its prompt"
+            )
+        });
+        out.push(Choice::of(label, Some(tokens.to_string()), note));
     }
     out.push(Choice::of(
         UNTIL_FULL_LABEL,

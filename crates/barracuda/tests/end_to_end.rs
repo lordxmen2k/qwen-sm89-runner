@@ -214,9 +214,7 @@ fn a_second_call_while_the_first_one_runs_is_refused_as_busy() {
 }
 
 #[test]
-fn a_budget_that_fits_the_context_is_cut_down_instead_of_refused() {
-    // The window asks for a budget that fits; a caller that names its budget
-    // is refused. Both rules are checked here against the same session.
+fn a_budget_above_what_the_window_has_left_is_cut_down_and_said_so() {
     let dir = tempfile::tempdir().unwrap();
     let model = tiny_model(dir.path());
 
@@ -233,54 +231,36 @@ fn a_budget_that_fits_the_context_is_cut_down_instead_of_refused() {
     let ctx = 8usize;
 
     // A budget of the whole context is above what is left of it once the
-    // prompt is tokenized, so a caller that names it is refused.
+    // prompt is tokenized. The call is not refused: it runs with what is left,
+    // and the trace says so.
     let named = CallParams {
         ctx: Some(ctx),
         max_tokens: Some(ctx),
         ..CallParams::default()
     };
     let events = call_and_wait(&rt, handle.id(), "hi", named, 0);
-    let reason = events
-        .iter()
-        .find_map(|x| match &x.kind {
-            EventKind::CallFailed { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("a budget that does not fit is refused");
     assert!(
-        reason.contains("remaining context"),
-        "the refusal says what the session allows: {reason}"
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::CallFailed { .. })),
+        "a budget the window cannot give in full is not a failure: {events:?}"
     );
-
-    // The same budget, asked for as one that fits, is cut down to what is
-    // left: the call runs and the trace says the reply was cut off.
-    let fitted = CallParams {
-        ctx: Some(ctx),
-        max_tokens: Some(ctx),
-        fit_to_context: true,
-        ..CallParams::default()
-    };
-    let events = call_and_wait(&rt, handle.id(), "hi", fitted, 1);
-    let stop = events
-        .iter()
-        .filter_map(|x| match &x.kind {
-            EventKind::CallFinished { stop, .. } => Some(*stop),
-            _ => None,
-        })
-        .next_back()
-        .expect("the call that fits ran and finished");
+    let text = note(&events, "the window has left after the prompt")
+        .expect("the trace says the budget was cut to what the window has left");
+    assert!(
+        text.contains("8 tokens"),
+        "the note names the budget that was asked for: {text}"
+    );
+    let (prompt, tokens, stop) = last_call(&events);
+    assert_eq!(
+        prompt + tokens,
+        ctx as u32,
+        "the call filled the window it was given"
+    );
     assert_eq!(
         stop,
         trace::StopReason::Length,
         "the fixture carries no end-of-text token, so the reply was cut off"
-    );
-    let refused = events
-        .iter()
-        .filter(|x| matches!(x.kind, EventKind::CallFailed { .. }))
-        .count();
-    assert_eq!(
-        refused, 1,
-        "only the call that named a budget above the context was refused"
     );
 
     rt.shutdown();
@@ -652,7 +632,7 @@ fn a_context_set_before_the_load_is_the_context_of_the_session() {
 }
 
 #[test]
-fn a_context_above_the_ceiling_is_refused_before_the_model_is_opened() {
+fn a_context_above_the_ceiling_runs_at_the_ceiling_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let model = tiny_model(dir.path());
 
@@ -666,37 +646,51 @@ fn a_context_above_the_ceiling_is_refused_before_the_model_is_opened() {
     );
     let events = load_events(&rt, handle.id());
 
-    let reason = events
-        .iter()
-        .find_map(|x| match &x.kind {
-            EventKind::ResolveRefused { reason } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("a context above the ceiling is refused");
-    assert!(reason.contains("20000"), "{reason}");
-    assert!(
-        reason.contains("12288"),
-        "the refusal names the ceiling: {reason}"
-    );
+    let text = note(&events, "20000").expect("the trace says what was asked for and what ran");
+    assert!(text.contains("12288"), "the note names the ceiling: {text}");
     assert!(
         !events
             .iter()
-            .any(|x| matches!(x.kind, EventKind::OpenStarted { .. })),
-        "nothing was opened for a load that cannot run: {events:?}"
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "a context above the ceiling is not refused: {events:?}"
     );
-    assert!(
+    let ctx = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::EngineReady { ctx, .. } => Some(*ctx),
+            _ => None,
+        })
+        .expect("the engine is ready");
+    assert_eq!(
+        ctx, 12_288,
+        "the session runs at the window this build holds"
+    );
+    assert_eq!(
         rt.report(handle.id())
             .expect("the session is known")
-            .failure
-            .is_some(),
-        "the report carries the reason"
+            .context,
+        Some(12_288)
+    );
+    // The tuner measured at the ceiling and at no other context.
+    let chosen = events
+        .iter()
+        .find_map(|x| match &x.kind {
+            EventKind::TuneSelected { candidates, .. } => Some(candidates.clone()),
+            _ => None,
+        })
+        .expect("the trace carries the candidates");
+    assert!(
+        chosen
+            .iter()
+            .all(|candidate| candidate.name.contains("12288")),
+        "every candidate is at the window this build holds: {chosen:?}"
     );
 
     rt.shutdown();
 }
 
 #[test]
-fn a_context_of_zero_is_refused() {
+fn a_context_of_zero_runs_at_one_token_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let model = tiny_model(dir.path());
 
@@ -709,14 +703,28 @@ fn a_context_of_zero_is_refused() {
         },
     );
     let events = load_events(&rt, handle.id());
-    let reason = events
+    let text = note(&events, "0 tokens").expect("the trace says what ran in its place");
+    assert!(
+        text.contains("1 token"),
+        "the note names the window the session runs at: {text}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "a context of zero is not refused: {events:?}"
+    );
+    let ctx = events
         .iter()
         .find_map(|x| match &x.kind {
-            EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            EventKind::EngineReady { ctx, .. } => Some(*ctx),
             _ => None,
         })
-        .expect("a context of zero is refused");
-    assert!(reason.contains("at least 1"), "{reason}");
+        .expect("the engine is ready");
+    assert_eq!(
+        ctx, 1,
+        "the session runs at the smallest window that holds a token"
+    );
 
     rt.shutdown();
 }
@@ -816,7 +824,7 @@ fn a_call_that_names_its_budget_keeps_it_against_the_session() {
 }
 
 #[test]
-fn a_device_the_run_does_not_offer_is_refused() {
+fn a_device_the_run_does_not_offer_is_not_used_and_said_so() {
     let dir = tempfile::tempdir().unwrap();
     let model = tiny_model(dir.path());
 
@@ -830,15 +838,27 @@ fn a_device_the_run_does_not_offer_is_refused() {
         },
     );
     let events = load_events(&rt, handle.id());
-    let reason = events
+    let text = note(&events, "the device the user asked for is not used")
+        .expect("the trace says the device was not used");
+    assert!(text.contains("CPU reference"), "{text}");
+    assert!(text.contains("GPU"), "{text}");
+    assert!(
+        !events
+            .iter()
+            .any(|x| matches!(x.kind, EventKind::ResolveRefused { .. })),
+        "a device this run cannot give is not a refusal: {events:?}"
+    );
+    let backend = events
         .iter()
         .find_map(|x| match &x.kind {
-            EventKind::ResolveRefused { reason } => Some(reason.clone()),
+            EventKind::BackendChosen { backend } => Some(backend.clone()),
             _ => None,
         })
-        .expect("a device the run does not offer is refused");
-    assert!(reason.contains("CPU reference"), "{reason}");
-    assert!(reason.contains("GPU"), "{reason}");
+        .expect("the trace names the backend");
+    assert_eq!(
+        backend, "cpu reference",
+        "the session runs on what the run offers"
+    );
 
     rt.shutdown();
 }
@@ -973,8 +993,8 @@ fn a_call_that_names_no_cap_but_the_window_is_not_refused_for_its_budget() {
     );
     load_events(&rt, handle.id());
 
-    // A named budget above what is left of the window is refused; no cap but
-    // the window is what the window is for.
+    // No cap but the window is what the window is for: the call takes what the
+    // window has left after its prompt.
     let params = CallParams {
         max_tokens: Some(UNTIL_CONTEXT_FULL),
         ..CallParams::default()

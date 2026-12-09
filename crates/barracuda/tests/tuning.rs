@@ -160,18 +160,43 @@ fn a_context_the_caller_asked_for_is_the_only_one_offered() {
     assert_eq!(list[1].name, "cpu reference ctx 3000");
 }
 
-/// The ceiling of the attention path is a ceiling whatever the caller asks for.
+/// The ceiling of the attention path is a ceiling whatever the caller asks
+/// for: a longer window is offered at the ceiling, never above it and never
+/// as nothing at all.
 #[test]
-fn a_context_above_the_ceiling_is_never_offered() {
+fn a_context_above_the_ceiling_is_offered_at_the_ceiling() {
     let list = candidates_at(
         &machine(),
         balanced(),
         ATTENTION_POSITION_CAP + 1,
         &|_, _| fitting_plan(),
     );
+    assert_eq!(list.len(), 2, "one candidate per backend: {list:?}");
     assert!(
-        list.is_empty(),
-        "a context above the ceiling is not a candidate: {list:?}"
+        list.iter()
+            .all(|candidate| candidate.ctx == ATTENTION_POSITION_CAP),
+        "every candidate runs at the ceiling: {list:?}"
+    );
+    assert!(
+        list.iter()
+            .all(|candidate| candidate.ctx <= ATTENTION_POSITION_CAP),
+        "no candidate is above the ceiling: {list:?}"
+    );
+}
+
+/// A window of zero tokens cannot hold a token, so the shortest window that
+/// is offered is one token.
+#[test]
+fn a_context_of_zero_is_offered_at_one_token() {
+    let list = candidates_at(&machine(), balanced(), 0, &|_, _| fitting_plan());
+    assert_eq!(
+        list.len(),
+        2,
+        "one candidate per backend: a window of zero is offered, not dropped: {list:?}"
+    );
+    assert!(
+        list.iter().all(|candidate| candidate.ctx == 1),
+        "every candidate runs at one token: {list:?}"
     );
 }
 

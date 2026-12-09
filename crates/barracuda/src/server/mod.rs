@@ -711,28 +711,32 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
         ctx: None,
         // A value the request does not name is the value the session was
         // asked for before it was loaded, and the default of the runtime when
-        // the session was asked for nothing.
+        // the session was asked for nothing. A value the request names is
+        // never refused: the call runs with the closest value the session can
+        // take, and the answer says what ran.
         temperature: request.temperature,
         top_k: request.top_k,
         top_p: request.top_p,
         max_tokens: request.max_tokens,
-        // A client that names a budget is refused when the budget does not
-        // fit, so it can see what the session allows.
-        fit_to_context: false,
         seed: request.seed,
     };
+    let mut warnings = request.warnings.clone();
 
     let (sender, receiver) = channel();
     if let Err(e) = runtime.call_streaming(report.id, &prompt, params, sender) {
         return Outcome::Response(runtime_error(e));
     }
-    // The first event says that the call will run, or why it will not.
-    match receiver.recv() {
-        Ok(CallEvent::Started { .. }) => {}
-        Ok(CallEvent::Refused(reason)) => return bad_request(&reason),
-        Ok(CallEvent::Failed(reason)) => return failed(&reason),
-        Ok(CallEvent::Token { .. }) | Ok(CallEvent::Finished { .. }) => {}
-        Err(_) => return failed("the session produced no answer"),
+    // The first events say what the call will run with, and then that it will
+    // run, or why it will not.
+    loop {
+        match receiver.recv() {
+            Ok(CallEvent::Note { text }) => warnings.push(text),
+            Ok(CallEvent::Started { .. }) => break,
+            Ok(CallEvent::Refused(reason)) => return bad_request(&reason),
+            Ok(CallEvent::Failed(reason)) => return failed(&reason),
+            Ok(CallEvent::Token { .. }) | Ok(CallEvent::Finished { .. }) => break,
+            Err(_) => return failed("the session produced no answer"),
+        }
     }
 
     let (id, created) = answer_id(counter, "chatcmpl");
@@ -744,6 +748,7 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
             created,
             model,
             kind: StreamKind::Chat,
+            warnings,
         });
     }
 
@@ -751,6 +756,7 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     let (timings, stop) = loop {
         match receiver.recv() {
             Ok(CallEvent::Token { text: piece, .. }) => text.push_str(&piece),
+            Ok(CallEvent::Note { text: note }) => warnings.push(note),
             Ok(CallEvent::Finished { timings, stop, .. }) => {
                 break (chat::Timings::measured(&timings), stop)
             }
@@ -774,6 +780,7 @@ fn chat(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
             reasoning,
             stop.as_str(),
             &timings,
+            &warnings,
         ),
     ))
 }
@@ -805,27 +812,30 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
         ctx: None,
         // A value the request does not name is the value the session was
         // asked for before it was loaded, and the default of the runtime when
-        // the session was asked for nothing.
+        // the session was asked for nothing. A value the request names is
+        // never refused: the call runs with the closest value the session can
+        // take, and the answer says what ran.
         temperature: request.temperature,
         top_k: request.top_k,
         top_p: request.top_p,
         max_tokens: request.max_tokens,
-        // A client that names a budget is refused when the budget does not
-        // fit, so it can see what the session allows.
-        fit_to_context: false,
         seed: request.seed,
     };
+    let mut warnings = request.warnings.clone();
 
     let (sender, receiver) = channel();
     if let Err(e) = runtime.call_streaming(report.id, &request.prompt, params, sender) {
         return Outcome::Response(runtime_error(e));
     }
-    match receiver.recv() {
-        Ok(CallEvent::Started { .. }) => {}
-        Ok(CallEvent::Refused(reason)) => return bad_request(&reason),
-        Ok(CallEvent::Failed(reason)) => return failed(&reason),
-        Ok(CallEvent::Token { .. }) | Ok(CallEvent::Finished { .. }) => {}
-        Err(_) => return failed("the session produced no answer"),
+    loop {
+        match receiver.recv() {
+            Ok(CallEvent::Note { text }) => warnings.push(text),
+            Ok(CallEvent::Started { .. }) => break,
+            Ok(CallEvent::Refused(reason)) => return bad_request(&reason),
+            Ok(CallEvent::Failed(reason)) => return failed(&reason),
+            Ok(CallEvent::Token { .. }) | Ok(CallEvent::Finished { .. }) => break,
+            Err(_) => return failed("the session produced no answer"),
+        }
     }
 
     let (id, created) = answer_id(counter, "cmpl");
@@ -837,6 +847,7 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
             created,
             model,
             kind: StreamKind::Completion,
+            warnings,
         });
     }
 
@@ -844,6 +855,7 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     let (timings, stop) = loop {
         match receiver.recv() {
             Ok(CallEvent::Token { text: piece, .. }) => text.push_str(&piece),
+            Ok(CallEvent::Note { text: note }) => warnings.push(note),
             Ok(CallEvent::Finished { timings, stop, .. }) => {
                 break (chat::Timings::measured(&timings), stop)
             }
@@ -856,7 +868,15 @@ fn completion(runtime: &Runtime, counter: &AtomicU64, body: &str) -> Outcome {
     Outcome::Response(http::Response::json(
         200,
         "OK",
-        openai::completion(&id, created, &model, &text, stop.as_str(), &timings),
+        openai::completion(
+            &id,
+            created,
+            &model,
+            &text,
+            stop.as_str(),
+            &timings,
+            &warnings,
+        ),
     ))
 }
 
@@ -942,6 +962,10 @@ struct Stream {
     model: String,
     /// The shape of the chunks.
     kind: StreamKind,
+    /// What the call really ran with, when that is not what was asked for. It
+    /// is written with the last chunk, so a client that reads the whole stream
+    /// reads it.
+    warnings: Vec<String>,
 }
 
 impl Stream {
@@ -952,6 +976,7 @@ impl Stream {
         // what it answers never share a chunk, the way llama.cpp and vLLM
         // stream `reasoning_content` beside `content`.
         let mut split = chat::ThinkSplit::new();
+        let mut warnings = self.warnings.clone();
         loop {
             match self.receiver.recv() {
                 Ok(CallEvent::Token { text, .. }) => {
@@ -966,6 +991,7 @@ impl Stream {
                                 Some(&reasoning),
                                 None,
                                 None,
+                                &[],
                             )
                         }
                         StreamKind::Completion => openai::completion_chunk(
@@ -975,10 +1001,12 @@ impl Stream {
                             Some(&text),
                             None,
                             None,
+                            &[],
                         ),
                     };
                     write_event(out, &chunk)?;
                 }
+                Ok(CallEvent::Note { text }) => warnings.push(text),
                 Ok(CallEvent::Finished { timings, stop, .. }) => {
                     let measured = chat::Timings::measured(&timings);
                     let chunk = match self.kind {
@@ -996,6 +1024,7 @@ impl Stream {
                                     Some(&reasoning),
                                     None,
                                     None,
+                                    &[],
                                 );
                                 write_event(out, &tail)?;
                             }
@@ -1007,6 +1036,7 @@ impl Stream {
                                 None,
                                 Some(stop.as_str()),
                                 Some(&measured),
+                                &warnings,
                             )
                         }
                         StreamKind::Completion => openai::completion_chunk(
@@ -1016,6 +1046,7 @@ impl Stream {
                             None,
                             Some(stop.as_str()),
                             Some(&measured),
+                            &warnings,
                         ),
                     };
                     write_event(out, &chunk)?;

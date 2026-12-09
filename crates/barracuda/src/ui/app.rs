@@ -96,11 +96,12 @@ pub(crate) const DEFAULT_DEVICE_TEXT: &str = "auto";
 /// The budget is the one the session was asked for before it was loaded, and
 /// the budget of the window when the session was asked for none. The sampling
 /// is left to the session, so a session that was asked for a temperature runs
-/// its calls of the window at that temperature.
+/// its calls of the window at that temperature. The window of the session
+/// bounds the budget: a call is never refused for a value, and the runtime
+/// says what it really produced.
 fn window_params(session_max_tokens: Option<usize>) -> CallParams {
     CallParams {
         max_tokens: Some(session_max_tokens.unwrap_or(WINDOW_MAX_TOKENS)),
-        fit_to_context: true,
         ..CallParams::default()
     }
 }
@@ -108,75 +109,126 @@ fn window_params(session_max_tokens: Option<usize>) -> CallParams {
 /// The context window a field asks for.
 ///
 /// `auto` and an empty field are the choice of the tuner, which is the
-/// default: a field that was emptied is not a mistake.
-fn parse_context(text: &str) -> Result<Option<usize>, String> {
+/// default: a field that was emptied is not a mistake. A text that is not a
+/// whole number of tokens is not a value either: the tuner chooses, and the
+/// note says so. Nothing a field holds ever stops a load.
+fn parse_context(text: &str) -> (Option<usize>, Option<String>) {
     let text = text.trim();
     if text.is_empty() || text.eq_ignore_ascii_case(DEFAULT_CONTEXT_TEXT) {
-        return Ok(None);
+        return (None, None);
     }
-    text.parse::<usize>().map(Some).map_err(|_| {
-        format!("the context window {text:?} is not a whole number of tokens, and not \"auto\"")
-    })
+    match text.parse::<usize>() {
+        Ok(context) => (Some(context), None),
+        Err(_) => (
+            None,
+            Some(format!(
+                "the context window {text:?} is not a whole number of tokens, and not \"auto\": \
+                 the tuner chooses the window"
+            )),
+        ),
+    }
 }
 
 /// The tokens a call may produce that a field asks for.
 ///
 /// The number is a count of tokens, and -1 is the one budget that is not a
 /// count: no cap but the context window. An empty field is the budget the
-/// product asks for when nothing was asked for.
-fn parse_max_tokens(text: &str) -> Result<Option<usize>, String> {
+/// product asks for when nothing was asked for. A text that is not a count is
+/// not a value: the budget of the product is used, and the note says so.
+fn parse_max_tokens(text: &str) -> (Option<usize>, Option<String>) {
     let text = text.trim();
     if text.is_empty() {
-        return Ok(Some(choices::DEFAULT_BUDGET as usize));
+        return (Some(choices::DEFAULT_BUDGET as usize), None);
     }
-    let number = text
-        .parse::<i64>()
-        .map_err(|_| format!("the number of tokens {text:?} is not a whole number of tokens"))?;
-    crate::runtime::budget_from_number(number)
-        .map(Some)
-        .ok_or_else(|| {
-            format!(
-                "the number of tokens {text:?} is not a budget: -1 is the only budget that is \
-                 not a count"
-            )
-        })
+    match text.parse::<i64>() {
+        Ok(number) => match crate::runtime::budget_from_number(number) {
+            Some(budget) => (Some(budget), None),
+            None => (
+                Some(crate::runtime::UNTIL_CONTEXT_FULL),
+                Some(format!(
+                    "the number of tokens {text:?} is not a count of tokens, and -1 is the only \
+                     budget that is not a count: a call produces what the context window has \
+                     left after its prompt"
+                )),
+            ),
+        },
+        Err(_) => (
+            Some(choices::DEFAULT_BUDGET as usize),
+            Some(format!(
+                "the number of tokens {text:?} is not a whole number of tokens: the budget of \
+                 the product is used"
+            )),
+        ),
+    }
 }
 
-/// The temperature a field asks for. An empty field is greedy.
-fn parse_temperature(text: &str) -> Result<Option<f32>, String> {
+/// The temperature a field asks for. An empty field is greedy, and a text that
+/// is not a number is greedy too, with a note that says so.
+fn parse_temperature(text: &str) -> (Option<f32>, Option<String>) {
     let text = text.trim();
     if text.is_empty() {
-        return Ok(Some(0.0));
+        return (Some(0.0), None);
     }
-    text.parse::<f32>()
-        .map(Some)
-        .map_err(|_| format!("the temperature {text:?} is not a number"))
+    match text.parse::<f32>() {
+        Ok(temperature) => (Some(temperature), None),
+        Err(_) => (
+            Some(0.0),
+            Some(format!(
+                "the temperature {text:?} is not a number: 0 is used, which is greedy"
+            )),
+        ),
+    }
 }
 
-/// The top-p a field asks for. An empty field is the whole distribution.
-fn parse_top_p(text: &str) -> Result<Option<f32>, String> {
+/// The top-p a field asks for. An empty field is the whole distribution, and a
+/// text that is not a number is the whole distribution too, with a note.
+fn parse_top_p(text: &str) -> (Option<f32>, Option<String>) {
     let text = text.trim();
     if text.is_empty() {
-        return Ok(Some(1.0));
+        return (Some(1.0), None);
     }
-    text.parse::<f32>()
-        .map(Some)
-        .map_err(|_| format!("the top-p {text:?} is not a number"))
+    match text.parse::<f32>() {
+        Ok(top_p) => (Some(top_p), None),
+        Err(_) => (
+            Some(1.0),
+            Some(format!(
+                "the top-p {text:?} is not a number: the whole distribution is used"
+            )),
+        ),
+    }
 }
 
 /// The device a field asks for. `auto` and an empty field are the choice of
-/// the tuner.
-fn parse_device(text: &str) -> Result<Option<BackendChoice>, String> {
+/// the tuner, and a text that names no device is left to the tuner as well,
+/// with a note that says so.
+fn parse_device(text: &str) -> (Option<BackendChoice>, Option<String>) {
     let text = text.trim();
     if text.is_empty() || text.eq_ignore_ascii_case(DEFAULT_DEVICE_TEXT) {
-        return Ok(None);
+        return (None, None);
     }
     match text.to_ascii_lowercase().as_str() {
-        "gpu" => Ok(Some(BackendChoice::Cuda)),
-        "cpu" => Ok(Some(BackendChoice::CpuRef)),
-        other => Err(format!(
-            "the device {other:?} is not a device; the devices are auto, gpu and cpu"
-        )),
+        "gpu" => (Some(BackendChoice::Cuda), None),
+        "cpu" => (Some(BackendChoice::CpuRef), None),
+        other => (
+            None,
+            Some(format!(
+                "the device {other:?} is not a device; the devices are auto, gpu and cpu: the \
+                 tuner chooses"
+            )),
+        ),
+    }
+}
+
+/// What a field asks for, or what was kept for it.
+///
+/// A field whose text is not a value keeps what was kept for it: a text that
+/// cannot be read is not written over a value that can. A field that is a
+/// value is kept as the value it holds.
+fn kept_or<T>(read: (Option<T>, Option<String>), kept: Option<T>) -> Option<T> {
+    if read.1.is_some() {
+        kept
+    } else {
+        read.0
     }
 }
 
@@ -294,22 +346,17 @@ fn ladder_row(
                         .value
                         .as_deref()
                         .is_some_and(|value| text.trim() == value);
-                    ui.add_enabled_ui(choice.enabled, |ui| {
-                        ui.horizontal(|ui| {
-                            let picked = ui.selectable_label(selected, choice.label.as_str());
-                            if let Some(note) = &choice.note {
-                                ui.label(egui::RichText::new(note).color(palette.dim).small());
+                    ui.horizontal(|ui| {
+                        let picked = ui.selectable_label(selected, choice.label.as_str());
+                        if let Some(note) = &choice.note {
+                            ui.label(egui::RichText::new(note).color(palette.dim).small());
+                        }
+                        if picked.clicked() {
+                            if let Some(value) = &choice.value {
+                                *text = value.clone();
+                                state.picked = true;
                             }
-                            if let Some(refusal) = &choice.refusal {
-                                ui.label(egui::RichText::new(refusal).color(palette.error).small());
-                            }
-                            if picked.clicked() {
-                                if let Some(value) = &choice.value {
-                                    *text = value.clone();
-                                    state.picked = true;
-                                }
-                            }
-                        });
+                        }
                     });
                 }
             });
@@ -523,6 +570,9 @@ struct ChatState {
     turn: Option<Turn>,
     /// The numbers of the call that is running, while one is.
     live: Option<LiveCall>,
+    /// What the calls of this session really ran with, when that is not what
+    /// was asked for. One sentence each, oldest first.
+    notes: Vec<String>,
 }
 
 /// The turn that is running.
@@ -855,22 +905,24 @@ impl BarracudaApp {
     /// Loads a model. Every load has a trace of its own, and therefore a tab
     /// of its own.
     ///
-    /// The values of the section are read first: a value the product cannot
-    /// honour stops the load before anything is started, and the window says
-    /// why. The values that are used are kept for the next run of the model.
+    /// No value of the section stops a load: what was typed is what the
+    /// session is asked for, and the values this build cannot run are brought
+    /// to the closest values it can. The window says what ran in place of
+    /// what was asked for, and the typed values stay in the fields and in the
+    /// settings.
     fn load(&mut self, spec: &str) {
         let spec = spec.trim();
         if spec.is_empty() {
             self.notice = Some("the model reference is empty".to_string());
             return;
         }
-        let options = match self.load_options() {
-            Ok(options) => options,
-            Err(reason) => {
-                self.notice = Some(reason);
-                return;
-            }
-        };
+        let (typed, mut notes) = self.load_options();
+        let fitted = typed.fitted();
+        notes.extend(fitted.notes.iter().cloned());
+        if let Some(text) = fitted.options.budget_note() {
+            notes.push(text);
+        }
+        let options = fitted.options;
         let handle = self.runtime.load_with_options(spec, options);
         self.ensure_tab(handle.id());
         if let Some(index) = self.index_of(handle.id()) {
@@ -882,14 +934,18 @@ impl BarracudaApp {
         self.last_load = Some((spec.to_string(), options, handle.id()));
         self.arm_recovery();
         self.remember_model(spec);
-        self.remember_load_settings(spec, options);
+        self.remember_load_settings(spec, typed);
         // The session was loaded with the values of the calls, so they are
         // the values that were applied.
         self.applied_calls = Some(self.call_fields());
         // The values are written now and not only when the window closes: a
         // run that ends any other way still starts the next one with them.
         self.save_settings();
-        self.notice = None;
+        self.notice = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        };
     }
 
     /// Downloads a model. A download has a trace of its own, and therefore a
@@ -1024,33 +1080,60 @@ impl BarracudaApp {
         }
     }
 
-    /// What the fields of the section ask for of the next load.
+    /// What the fields of the section ask for of the next load, and what was
+    /// made of what was typed.
     ///
-    /// A field the product cannot honour is refused with the reason, so the
-    /// load is never started with a value that would be thrown away.
-    fn load_options(&self) -> Result<LoadOptions, String> {
-        let options = LoadOptions {
-            context: parse_context(&self.context_input)?,
-            max_tokens: parse_max_tokens(&self.max_tokens_input)?,
-            temperature: parse_temperature(&self.temperature_input)?,
-            top_p: parse_top_p(&self.top_p_input)?,
-            device: parse_device(&self.device_input)?,
-        };
-        options.refusal()?;
-        Ok(options)
+    /// The values are the values that were typed: a text that is not a value
+    /// is left to the tuner or to the default of the product, and the note
+    /// says so. Nothing here stops a load.
+    fn load_options(&self) -> (LoadOptions, Vec<String>) {
+        let (context, context_note) = parse_context(&self.context_input);
+        let (max_tokens, max_tokens_note) = parse_max_tokens(&self.max_tokens_input);
+        let (temperature, temperature_note) = parse_temperature(&self.temperature_input);
+        let (top_p, top_p_note) = parse_top_p(&self.top_p_input);
+        let (device, device_note) = parse_device(&self.device_input);
+        let notes = [
+            context_note,
+            max_tokens_note,
+            temperature_note,
+            top_p_note,
+            device_note,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (
+            LoadOptions {
+                context,
+                max_tokens,
+                temperature,
+                top_p,
+                device,
+            },
+            notes,
+        )
     }
 
     /// The values the calls of the sessions that are loaded take when they
-    /// name nothing.
+    /// name nothing, and what was made of what was typed.
     ///
     /// The budget and the sampling are values of the calls, so they are read
     /// from the fields and not from a load.
-    fn call_defaults(&self) -> Result<CallDefaults, String> {
-        Ok(CallDefaults {
-            max_tokens: parse_max_tokens(&self.max_tokens_input)?,
-            temperature: parse_temperature(&self.temperature_input)?,
-            top_p: parse_top_p(&self.top_p_input)?,
-        })
+    fn call_defaults(&self) -> (CallDefaults, Vec<String>) {
+        let (max_tokens, max_tokens_note) = parse_max_tokens(&self.max_tokens_input);
+        let (temperature, temperature_note) = parse_temperature(&self.temperature_input);
+        let (top_p, top_p_note) = parse_top_p(&self.top_p_input);
+        (
+            CallDefaults {
+                max_tokens,
+                temperature,
+                top_p,
+            },
+            [max_tokens_note, temperature_note, top_p_note]
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
     }
 
     /// The three fields of the calls, as they are typed.
@@ -1067,28 +1150,13 @@ impl BarracudaApp {
     /// A session keeps the context and the device it was loaded with; the
     /// budget and the sampling change at once, from the next call on. What the
     /// fields hold is kept for the next run of the model, so the values are
-    /// not typed again.
+    /// not typed again. The values are given as they were typed: a budget the
+    /// window of a session cannot hold in full is cut by the call, which says
+    /// what it really produced.
     fn apply_call_defaults(&mut self) {
-        let defaults = match self.call_defaults() {
-            Ok(defaults) => defaults,
-            Err(reason) => {
-                self.notice = Some(reason);
-                return;
-            }
-        };
+        let (defaults, notes) = self.call_defaults();
         for report in self.runtime.reports() {
             if report.ready {
-                // A session keeps the window it was loaded with, so a budget the
-                // fields allow for the window that was asked for is brought
-                // below the window this session really runs at: a call is never
-                // refused for a value its own session could not hold.
-                let defaults = match (report.context, defaults.max_tokens) {
-                    (Some(context), Some(tokens)) => CallDefaults {
-                        max_tokens: Some(clamp_tokens_to_context(tokens, context)),
-                        ..defaults
-                    },
-                    _ => defaults,
-                };
                 if let Err(e) = self.runtime.set_call_defaults(report.id, defaults) {
                     self.notice = Some(e.to_string());
                 }
@@ -1097,10 +1165,12 @@ impl BarracudaApp {
         self.applied_calls = Some(self.call_fields());
         let spec = self.model_input.trim().to_string();
         if !spec.is_empty() {
-            if let Ok(options) = self.load_options() {
-                self.remember_load_settings(&spec, options);
-                self.save_settings();
-            }
+            let (typed, _) = self.load_options();
+            self.remember_load_settings(&spec, typed);
+            self.save_settings();
+        }
+        if !notes.is_empty() {
+            self.notice = Some(notes.join("; "));
         }
     }
 
@@ -1313,7 +1383,7 @@ impl BarracudaApp {
     /// that was not gets the context and the budget of its own file: the
     /// longest option the model was trained for up to 8K, and 8192 tokens when
     /// its vocabulary holds the tokens of a thought and 2048 when it does not.
-    /// Either way the budget is brought below the context the fields ask for.
+    /// A value the user typed is never written over by this.
     fn apply_facts(&mut self, facts: Facts, model: &str) {
         self.facts = facts;
         let remembered = crate::persist::model_settings(&self.settings, model);
@@ -1326,26 +1396,7 @@ impl BarracudaApp {
             self.context_input = context.to_string();
             self.max_tokens_input = budget.to_string();
         }
-        self.clamp_budget_to_context();
         self.note_load_fields();
-    }
-
-    /// Brings the budget below the context the fields ask for.
-    ///
-    /// The prompt and the reply share the window, so a budget that is not
-    /// below the context is cut down to the longest budget of the ladder that
-    /// is. A budget of -1 stays -1: the window is what caps it.
-    fn clamp_budget_to_context(&mut self) {
-        let Ok(Some(context)) = parse_context(&self.context_input) else {
-            return;
-        };
-        let Ok(budget) = self.max_tokens_input.trim().parse::<i64>() else {
-            return;
-        };
-        let clamped = choices::clamp_budget(budget, context);
-        if clamped != budget {
-            self.max_tokens_input = clamped.to_string();
-        }
     }
 
     /// The window the entries of the budget dropdown are measured against.
@@ -1356,7 +1407,7 @@ impl BarracudaApp {
     /// built with. When the field leaves the window to the tuner, the window of
     /// a session that is ready is the one that is known.
     fn budget_context(&self) -> Option<usize> {
-        let asked = parse_context(&self.context_input).ok().flatten();
+        let asked = parse_context(&self.context_input).0;
         let running = self
             .runtime
             .reports()
@@ -1418,29 +1469,41 @@ impl BarracudaApp {
     /// product starts with it.
     ///
     /// A field that is not a value yet keeps what was kept for it: a text that
-    /// cannot be read is not written over a value that can. A value the load
-    /// would refuse is kept all the same -- the fields are the user's, and the
-    /// refusal belongs to the load, which says why.
+    /// cannot be read is not written over a value that can. Every value is
+    /// kept as it was typed -- the fields are the user's, and what a load
+    /// really runs with is said by the load.
     fn remember_load_fields(&mut self) {
         let spec = self.model_input.trim().to_string();
         if spec.is_empty() {
             return;
         }
         let kept = crate::persist::model_settings(&self.settings, &spec).cloned();
-        let context = parse_context(&self.context_input)
-            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.context));
-        let max_tokens = parse_max_tokens(&self.max_tokens_input)
-            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.max_tokens));
-        let temperature = parse_temperature(&self.temperature_input)
-            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.temperature));
-        let top_p = parse_top_p(&self.top_p_input)
-            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.top_p));
-        let device = match parse_device(&self.device_input) {
-            Ok(device) => device.map(|device| match device {
-                BackendChoice::Cuda => "gpu".to_string(),
-                BackendChoice::CpuRef => "cpu".to_string(),
-            }),
-            Err(_) => kept.as_ref().and_then(|entry| entry.device.clone()),
+        let context = kept_or(
+            parse_context(&self.context_input),
+            kept.as_ref().and_then(|entry| entry.context),
+        );
+        let max_tokens = kept_or(
+            parse_max_tokens(&self.max_tokens_input),
+            kept.as_ref().and_then(|entry| entry.max_tokens),
+        );
+        let temperature = kept_or(
+            parse_temperature(&self.temperature_input),
+            kept.as_ref().and_then(|entry| entry.temperature),
+        );
+        let top_p = kept_or(
+            parse_top_p(&self.top_p_input),
+            kept.as_ref().and_then(|entry| entry.top_p),
+        );
+        // The device is kept as the word the settings hold, so a text that
+        // names no device keeps the word that was kept for it.
+        let (device, device_note) = parse_device(&self.device_input);
+        let device = if device_note.is_some() {
+            kept.as_ref().and_then(|entry| entry.device.clone())
+        } else {
+            device.map(|device| match device {
+                crate::tuning::BackendChoice::Cuda => "gpu".to_string(),
+                crate::tuning::BackendChoice::CpuRef => "cpu".to_string(),
+            })
         };
         crate::persist::remember_model_settings(
             &mut self.settings,
@@ -1853,6 +1916,19 @@ impl BarracudaApp {
         }
         if ended_any {
             drop_busy_notice(&mut self.notice);
+        }
+        // What a call really ran with is said in the bar, the way a load says
+        // what it ran with: a note nobody can read is a note that was not
+        // worth writing.
+        let mut notes: Vec<String> = self
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| std::mem::take(&mut tab.chat.notes))
+            .collect();
+        notes.extend(std::mem::take(&mut self.client.chat.notes));
+        if !notes.is_empty() {
+            self.notice = Some(notes.join("; "));
+            changed = true;
         }
         changed
     }
@@ -2607,8 +2683,10 @@ impl BarracudaApp {
             );
         }
         if context_picked {
-            // A shorter window brings the budget below it at once.
-            self.clamp_budget_to_context();
+            // A window that was picked never rewrites the budget beside it:
+            // the fields are the user's, and a call that cannot produce the
+            // whole budget says what it produced.
+            self.note_load_fields();
         }
 
         // What the fields hold is kept the moment it changes, so a window that
@@ -2632,7 +2710,7 @@ impl BarracudaApp {
         // The context of a session that is ready is the context it was loaded
         // with, so a different one is a reload away.
         let ready = self.runtime.ready_report();
-        let asked = parse_context(&self.context_input).ok().flatten();
+        let asked = parse_context(&self.context_input).0;
         if let Some(report) = &ready {
             if asked != report.context {
                 let running = report
@@ -3127,6 +3205,7 @@ impl ChatState {
             input: String::new(),
             turn: None,
             live: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -3148,6 +3227,12 @@ fn apply_local(chat: &mut ChatState, event: CallEvent) -> bool {
                 tokens: 0,
                 started: SystemTime::now(),
             });
+            false
+        }
+        CallEvent::Note { text } => {
+            // A note says what the call really ran with; it is shown with the
+            // conversation, and it never ends the turn.
+            chat.notes.push(text);
             false
         }
         CallEvent::Token { text, .. } => {
@@ -3345,23 +3430,15 @@ fn budget_window(asked: Option<usize>, running: Option<usize>) -> Option<usize> 
     asked.or(running)
 }
 
-/// The budget a session that runs at `context` may really take: the one the
-/// fields hold, brought below the window of that session by the rule of the
-/// dropdown. A budget that has no cap but the window stays what it is.
-fn clamp_tokens_to_context(tokens: usize, context: usize) -> usize {
-    let clamped = choices::clamp_budget(crate::runtime::budget_to_number(tokens), context);
-    crate::runtime::budget_from_number(clamped).unwrap_or(tokens)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        budget_window, clamp_tokens_to_context, client_request, drain_one, drop_busy_notice,
-        dropdown_label, library_height, model_field_width, parse_context, parse_device,
-        parse_max_tokens, parse_temperature, parse_top_p, startup_model, watched_path,
-        window_params, write_log, BarracudaApp, ChatState, ClientTurn, Turn, DEFAULT_WINDOW,
-        DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES,
-        TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        budget_window, client_request, drain_one, drop_busy_notice, dropdown_label, library_height,
+        model_field_width, parse_context, parse_device, parse_max_tokens, parse_temperature,
+        parse_top_p, startup_model, watched_path, window_params, write_log, BarracudaApp,
+        ChatState, ClientTurn, Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT,
+        MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME,
+        WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::choices::{self, Facts};
@@ -3992,47 +4069,50 @@ mod tests {
     fn the_defaults_of_the_fields_are_the_ones_the_ladders_name() {
         let params = window_params(None);
         assert_eq!(params.max_tokens, Some(512));
-        assert!(params.fit_to_context);
         assert_eq!(
             params.temperature, None,
             "greedy is the default of the runtime"
         );
         assert_eq!(params.top_p, None);
         assert_eq!(params.ctx, None);
-        assert_eq!(parse_context("auto").unwrap(), None);
-        assert_eq!(parse_max_tokens("2048").unwrap(), Some(2048));
-        assert_eq!(parse_temperature("0").unwrap(), Some(0.0));
-        assert_eq!(parse_top_p("1").unwrap(), Some(1.0));
-        assert_eq!(parse_device("auto").unwrap(), None);
+        assert_eq!(parse_context("auto").0, None);
+        assert_eq!(parse_max_tokens("2048").0, Some(2048));
+        assert_eq!(parse_temperature("0").0, Some(0.0));
+        assert_eq!(parse_top_p("1").0, Some(1.0));
+        assert_eq!(parse_device("auto").0, None);
     }
 
     /// A field the user emptied falls back to its default instead of failing:
     /// a default is always set.
     #[test]
     fn a_field_that_is_emptied_falls_back_to_its_default() {
-        assert_eq!(parse_context("").unwrap(), None);
-        assert_eq!(parse_max_tokens("").unwrap(), Some(2048));
-        assert_eq!(parse_temperature("").unwrap(), Some(0.0));
-        assert_eq!(parse_top_p("").unwrap(), Some(1.0));
-        assert_eq!(parse_device("").unwrap(), None);
+        assert_eq!(parse_context("").0, None);
+        assert_eq!(parse_max_tokens("").0, Some(2048));
+        assert_eq!(parse_temperature("").0, Some(0.0));
+        assert_eq!(parse_top_p("").0, Some(1.0));
+        assert_eq!(parse_device("").0, None);
         // The word for the choice of the tuner is read in any case.
-        assert_eq!(parse_context("AUTO").unwrap(), None);
-        assert_eq!(parse_device("Auto").unwrap(), None);
+        assert_eq!(parse_context("AUTO").0, None);
+        assert_eq!(parse_device("Auto").0, None);
     }
 
     /// The last entry of the budget dropdown is -1: no cap but the window.
     #[test]
     fn a_budget_of_minus_one_is_no_cap_but_the_context_window() {
         assert_eq!(
-            parse_max_tokens("-1").unwrap(),
+            parse_max_tokens("-1").0,
             Some(crate::runtime::UNTIL_CONTEXT_FULL)
         );
         assert_eq!(
-            parse_max_tokens(" -1 ").unwrap(),
+            parse_max_tokens(" -1 ").0,
             Some(crate::runtime::UNTIL_CONTEXT_FULL)
         );
-        // Only -1 is a budget that is not a count.
-        assert!(parse_max_tokens("-2").is_err());
+        // A number that is not a count is read as no cap but the window, and
+        // the note says so: nothing the user types is refused.
+        let (budget, note) = parse_max_tokens("-2");
+        assert_eq!(budget, Some(crate::runtime::UNTIL_CONTEXT_FULL));
+        let note = note.expect("the note says what was typed");
+        assert!(note.contains("-2"), "{note}");
     }
 
     /// A model whose header says what it was trained for and what a token of
@@ -4078,7 +4158,7 @@ mod tests {
         assert_eq!(app.max_tokens_input, "4096");
         assert!(
             parse_context(&app.context_input)
-                .expect("the field is a number")
+                .0
                 .is_some_and(|context| context <= crate::tuning::ATTENTION_POSITION_CAP),
             "the default window is one this build can load"
         );
@@ -4114,30 +4194,37 @@ mod tests {
     }
 
     /// The prompt and the reply share the window, so a budget that is not
-    /// below the context is brought below it when the context shrinks.
+    /// below the context is never rewritten in the field: the fields are the
+    /// user's, and the call says what it really produced.
     #[test]
-    fn the_budget_is_brought_below_the_context_when_the_context_shrinks() {
+    fn a_budget_that_is_not_below_the_context_is_never_rewritten() {
         let (_runtime, mut app) = window();
         app.context_input = "4096".to_string();
         app.max_tokens_input = "8192".to_string();
-        app.clamp_budget_to_context();
-        assert_eq!(app.max_tokens_input, "2048");
 
-        // No cap but the window stays what it is.
-        app.max_tokens_input = "-1".to_string();
-        app.clamp_budget_to_context();
-        assert_eq!(app.max_tokens_input, "-1");
-
-        // A budget that fits is left alone.
-        app.max_tokens_input = "512".to_string();
-        app.clamp_budget_to_context();
-        assert_eq!(app.max_tokens_input, "512");
-
-        // Nothing is known about the context, so nothing is clamped.
-        app.context_input = "auto".to_string();
-        app.max_tokens_input = "8192".to_string();
-        app.clamp_budget_to_context();
+        // The window picks a budget at once, and the field keeps what it
+        // held.
+        app.note_load_fields();
         assert_eq!(app.max_tokens_input, "8192");
+        let (options, notes) = app.load_options();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(options.max_tokens, Some(8192));
+        assert!(
+            options
+                .budget_note()
+                .is_some_and(|note| note.contains("8192") && note.contains("4096")),
+            "what a call produces is said"
+        );
+
+        // No cap but the window stays what it is, and a budget that fits is
+        // left alone.
+        app.max_tokens_input = "-1".to_string();
+        assert_eq!(
+            parse_max_tokens(&app.max_tokens_input).0,
+            Some(UNTIL_CONTEXT_FULL)
+        );
+        app.max_tokens_input = "512".to_string();
+        assert_eq!(parse_max_tokens(&app.max_tokens_input).0, Some(512));
     }
 
     /// What the fields of the section hold is written the moment it changes,
@@ -4172,10 +4259,10 @@ mod tests {
         assert_eq!(reopened.device_input, "cpu");
     }
 
-    /// A value the load would refuse is kept all the same: the fields are the
-    /// user's, and the refusal belongs to the load, which says why.
+    /// A value this build cannot run is kept all the same: the fields are the
+    /// user's, and what ran in its place belongs to the load, which says so.
     #[test]
-    fn a_value_the_load_refuses_is_kept_all_the_same() {
+    fn a_value_this_build_cannot_run_is_kept_all_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let (_runtime, mut app) = window_in(dir.path(), Settings::default());
         app.context_input = "32768".to_string();
@@ -4188,9 +4275,17 @@ mod tests {
             .expect("the model has an entry");
         assert_eq!(entry.context, Some(32_768));
         assert_eq!(entry.max_tokens, Some(16_384));
-        assert!(
-            app.load_options().is_err(),
-            "a window this build cannot load is still refused by the load"
+        let (typed, notes) = app.load_options();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            typed.context,
+            Some(32_768),
+            "the typed value is what is asked for"
+        );
+        assert_eq!(
+            typed.fitted().options.context,
+            Some(crate::tuning::ATTENTION_POSITION_CAP),
+            "the load runs at the window this build holds"
         );
     }
 
@@ -4703,14 +4798,16 @@ mod tests {
         runtime.shutdown();
     }
 
-    /// A pair the fields hold that cannot be honoured is refused by the load,
-    /// with both numbers in the reason.
+    /// A pair the fields hold that this build cannot run is never refused: the
+    /// values are kept, and what a call produces is said.
     #[test]
-    fn a_load_refuses_a_budget_that_is_not_below_its_context() {
+    fn a_budget_that_is_not_below_its_context_is_kept_and_says_what_a_call_produces() {
         let (_runtime, mut app) = window();
         app.context_input = "4096".to_string();
         app.max_tokens_input = "8192".to_string();
-        let reason = app.load_options().expect_err("the pair is refused");
+        let (options, notes) = app.load_options();
+        assert!(notes.is_empty(), "{notes:?}");
+        let reason = options.budget_note().expect("what a call produces is said");
         assert!(reason.contains("8192"), "{reason}");
         assert!(reason.contains("4096"), "{reason}");
     }
@@ -4724,7 +4821,8 @@ mod tests {
         app.temperature_input = "0.7".to_string();
         app.top_p_input = "0.9".to_string();
 
-        let defaults = app.call_defaults().expect("the fields are read");
+        let (defaults, notes) = app.call_defaults();
+        assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(
             defaults.max_tokens,
             Some(crate::runtime::UNTIL_CONTEXT_FULL)
@@ -4733,99 +4831,110 @@ mod tests {
         assert_eq!(defaults.top_p, Some(0.9));
     }
 
+    /// A field that is not a number is not a value: the product falls back to
+    /// what it asks for when nothing was asked for, and says what was typed.
     #[test]
-    fn a_field_that_is_not_a_number_is_refused_with_what_was_typed() {
-        for (text, reason) in [
-            ("lots", parse_context("lots").unwrap_err()),
-            ("many", parse_max_tokens("many").unwrap_err()),
-            ("warm", parse_temperature("warm").unwrap_err()),
-            ("most", parse_top_p("most").unwrap_err()),
-            ("tpu", parse_device("tpu").unwrap_err()),
+    fn a_field_that_is_not_a_number_falls_back_and_names_what_was_typed() {
+        for (text, note) in [
+            ("lots", parse_context("lots").1),
+            ("many", parse_max_tokens("many").1),
+            ("warm", parse_temperature("warm").1),
+            ("most", parse_top_p("most").1),
+            ("tpu", parse_device("tpu").1),
         ] {
-            assert!(
-                reason.contains(text),
-                "the refusal names what was typed: {reason}"
-            );
+            let note = note.expect("the note says what was typed");
+            assert!(note.contains(text), "the note names it: {note}");
         }
+        // The fallbacks are the values of the product.
+        assert_eq!(parse_context("lots").0, None, "the tuner chooses");
+        assert_eq!(
+            parse_max_tokens("many").0,
+            Some(choices::DEFAULT_BUDGET as usize)
+        );
+        assert_eq!(parse_temperature("warm").0, Some(0.0));
+        assert_eq!(parse_top_p("most").0, Some(1.0));
+        assert_eq!(parse_device("tpu").0, None);
     }
 
-    /// Every entry of a dropdown can be picked, and every value it writes is
-    /// answered by the product: one this build can load is accepted, and one it
-    /// cannot is refused with a reason that names the limit. A threshold must
-    /// never keep a value out of a dropdown.
+    /// Every entry of a dropdown can be picked, and every value it writes runs:
+    /// a value this build cannot run is brought to the closest value it can,
+    /// and the note says what ran. Nothing is ever refused.
     #[test]
-    fn every_value_a_dropdown_offers_can_be_picked_and_is_answered() {
+    fn every_value_a_dropdown_offers_can_be_picked_and_runs() {
         let facts = Facts::unknown();
         let cap = crate::tuning::ATTENTION_POSITION_CAP;
-        let mut refused = 0;
+        let mut brought_down = 0;
         for choice in choices::context_choices(&facts, None, cap) {
-            assert!(choice.enabled, "{choice:?} cannot be picked");
             let Some(value) = choice.value.as_deref() else {
                 continue;
             };
-            let context = parse_context(value).expect("the choice is read");
-            let options = LoadOptions {
+            let (context, note) = parse_context(value);
+            assert!(note.is_none(), "{choice:?} is not a value: {note:?}");
+            let fitted = LoadOptions {
                 context,
                 ..LoadOptions::default()
-            };
-            match options.refusal() {
-                Ok(()) => assert!(
-                    context.is_none_or(|context| context <= cap),
-                    "{choice:?} is above what this build supports and was accepted"
-                ),
-                Err(reason) => {
-                    refused += 1;
+            }
+            .fitted();
+            match context {
+                Some(context) if context > cap => {
+                    brought_down += 1;
+                    assert_eq!(fitted.options.context, Some(cap), "{choice:?}");
                     assert!(
-                        reason.contains(&cap.to_string()),
-                        "{choice:?} is refused without naming the cap: {reason}"
+                        fitted.notes.join(" ").contains(&cap.to_string()),
+                        "{choice:?} is brought down without naming the ceiling"
                     );
                 }
+                _ => assert!(fitted.notes.is_empty(), "{choice:?}: {:?}", fitted.notes),
             }
         }
         assert!(
-            refused > 0,
-            "the ladder reaches above what this build supports, so the refusals were never seen"
+            brought_down > 0,
+            "the ladder reaches above what this build holds, so nothing was brought down"
         );
         for choice in choices::budget_choices(None) {
             let value = choice.value.as_deref().expect("the choice has a value");
-            let options = LoadOptions {
-                max_tokens: parse_max_tokens(value).expect("the choice is read"),
+            let (max_tokens, note) = parse_max_tokens(value);
+            assert!(note.is_none(), "{choice:?}: {note:?}");
+            let fitted = LoadOptions {
+                max_tokens,
                 ..LoadOptions::default()
-            };
-            options
-                .refusal()
-                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+            }
+            .fitted();
+            assert!(fitted.notes.is_empty(), "{choice:?}: {:?}", fitted.notes);
         }
         for choice in TEMPERATURE_CHOICES {
-            let options = LoadOptions {
-                temperature: parse_temperature(choice).expect("the choice is read"),
+            let (temperature, note) = parse_temperature(choice);
+            assert!(note.is_none(), "{choice:?}: {note:?}");
+            let fitted = LoadOptions {
+                temperature,
                 ..LoadOptions::default()
-            };
-            options
-                .refusal()
-                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+            }
+            .fitted();
+            assert!(fitted.notes.is_empty(), "{choice:?}: {:?}", fitted.notes);
         }
         for choice in TOP_P_CHOICES {
-            let options = LoadOptions {
-                top_p: parse_top_p(choice).expect("the choice is read"),
+            let (top_p, note) = parse_top_p(choice);
+            assert!(note.is_none(), "{choice:?}: {note:?}");
+            let fitted = LoadOptions {
+                top_p,
                 ..LoadOptions::default()
-            };
-            options
-                .refusal()
-                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+            }
+            .fitted();
+            assert!(fitted.notes.is_empty(), "{choice:?}: {:?}", fitted.notes);
         }
         for choice in DEVICE_CHOICES {
-            parse_device(choice).unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+            let (_, note) = parse_device(choice);
+            assert!(note.is_none(), "{choice:?}: {note:?}");
         }
         // A value the user types is honoured the same way.
         let typed = LoadOptions {
-            context: parse_context("3000").unwrap(),
-            max_tokens: parse_max_tokens("17").unwrap(),
-            temperature: parse_temperature("0.35").unwrap(),
-            top_p: parse_top_p("0.85").unwrap(),
-            device: parse_device("gpu").unwrap(),
+            context: parse_context("3000").0,
+            max_tokens: parse_max_tokens("17").0,
+            temperature: parse_temperature("0.35").0,
+            top_p: parse_top_p("0.85").0,
+            device: parse_device("gpu").0,
         };
-        typed.refusal().expect("a typed value is honoured");
+        assert!(typed.fitted().notes.is_empty(), "a typed value is honoured");
     }
 
     #[test]
@@ -4837,7 +4946,8 @@ mod tests {
         app.top_p_input = "0.9".to_string();
         app.device_input = "CPU".to_string();
 
-        let options = app.load_options().expect("the fields are read");
+        let (options, notes) = app.load_options();
+        assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(options.context, Some(4096));
         assert_eq!(options.max_tokens, Some(128));
         assert_eq!(options.temperature, Some(0.7));
@@ -4845,19 +4955,41 @@ mod tests {
         assert_eq!(options.device, Some(BackendChoice::CpuRef));
     }
 
-    /// A value the product cannot honour stops the load before anything is
-    /// started: the window says why, and no session exists.
+    /// A value the build cannot run never stops a load: the session is
+    /// started, it runs at the closest value the build can, and the window
+    /// says what ran in place of what was asked for. The typed value stays in
+    /// the field and in the settings.
     #[test]
-    fn a_load_with_a_value_the_product_cannot_honour_is_not_started() {
-        let (runtime, mut app) = window();
+    fn a_load_with_a_value_the_build_cannot_run_is_started_and_says_what_ran() {
+        // The load saves the settings, so the window of this test keeps its
+        // settings in a directory of its own and never writes over the
+        // settings of the product.
+        let dir = tempfile::tempdir().expect("the directory is there");
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
         app.context_input = "999999".to_string();
         app.load("owner/name:file.gguf");
 
-        let notice = app.notice.clone().expect("the window says why");
+        let notice = app.notice.clone().expect("the window says what ran");
         assert!(notice.contains("999999"), "{notice}");
         assert!(
-            runtime.reports().is_empty(),
-            "no session was started for a load that cannot run"
+            notice.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
+            "{notice}"
+        );
+        assert_eq!(
+            runtime.reports().len(),
+            1,
+            "the load was started all the same"
+        );
+        assert_eq!(
+            app.context_input, "999999",
+            "the typed value stays in the field"
+        );
+        let entry = crate::persist::model_settings(&app.settings, "owner/name:file.gguf")
+            .expect("the load is remembered");
+        assert_eq!(
+            entry.context,
+            Some(999_999),
+            "the typed value stays in the settings"
         );
     }
 
@@ -4869,7 +5001,7 @@ mod tests {
         app.temperature_input = "0.7".to_string();
         app.top_p_input = "0.9".to_string();
         app.device_input = "gpu".to_string();
-        let options = app.load_options().expect("the fields are read");
+        let (options, _) = app.load_options();
         // A load keeps the model and what it was asked for.
         app.remember_model("owner/name:file.gguf");
         app.remember_load_settings("owner/name:file.gguf", options);
@@ -5642,26 +5774,56 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_is_ready_gets_a_budget_below_its_own_window() {
+    fn a_session_that_is_ready_is_given_the_budget_the_fields_hold() {
         // The fields ask for 16K of budget beside a window of 32K, and the
-        // session that is ready runs at 8K: it is given the longest budget of
-        // the ladder that is below its own window, so no call of it is refused
-        // for a value it could not hold.
-        assert_eq!(clamp_tokens_to_context(16_384, 8_192), 4_096);
+        // session that is ready runs at 8K: it is given the budget that was
+        // asked for, and a call of it produces what its own window has left
+        // and says so. Nothing is refused and nothing is rewritten.
+        let fit = crate::runtime::fit_call(
+            &CallParams {
+                max_tokens: Some(16_384),
+                ..CallParams::default()
+            },
+            8_192,
+            &LoadOptions::default(),
+            vec![1, 2, 3],
+        )
+        .expect("a call");
+        assert_eq!(fit.budget, 8_189);
+        assert!(!fit.notes.is_empty(), "{:?}", fit.notes);
         // A budget that fits the window of the session is kept.
-        assert_eq!(clamp_tokens_to_context(2_048, 8_192), 2_048);
+        let fit = crate::runtime::fit_call(
+            &CallParams {
+                max_tokens: Some(2_048),
+                ..CallParams::default()
+            },
+            8_192,
+            &LoadOptions::default(),
+            vec![1, 2, 3],
+        )
+        .expect("a call");
+        assert_eq!(fit.budget, 2_048);
+        assert!(fit.notes.is_empty(), "{:?}", fit.notes);
         // A budget with no cap but the window stays what it is.
-        assert_eq!(
-            clamp_tokens_to_context(UNTIL_CONTEXT_FULL, 8_192),
-            UNTIL_CONTEXT_FULL
-        );
+        let fit = crate::runtime::fit_call(
+            &CallParams {
+                max_tokens: Some(UNTIL_CONTEXT_FULL),
+                ..CallParams::default()
+            },
+            8_192,
+            &LoadOptions::default(),
+            vec![1, 2, 3],
+        )
+        .expect("a call");
+        assert_eq!(fit.budget, 8_189);
+        assert!(fit.notes.is_empty(), "{:?}", fit.notes);
     }
 
     /// The window the fields ask for may be longer than the window of a session
     /// that is already loaded, and the budget the fields hold may be above that
-    /// session. The session is given a budget its own window can hold.
+    /// session. The session is given the budget that was asked for.
     #[test]
-    fn a_session_that_is_ready_is_given_a_budget_its_own_window_can_hold() {
+    fn a_session_that_is_ready_is_given_the_budget_that_was_asked_for() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("tiny.gguf");
         std::fs::write(&model, testutil::qwen3_fixture_seeded_with_tokenizer(7)).unwrap();
@@ -5697,9 +5859,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let applied = applied.expect("the session was given a budget");
-        assert!(
-            applied < context,
-            "the session runs at {context} tokens and was given a budget of {applied}"
+        assert_eq!(
+            applied, 16_384,
+            "the session is given the budget the fields hold; a call cuts it to what its \
+             window has left"
         );
         runtime.close(id).ok();
     }

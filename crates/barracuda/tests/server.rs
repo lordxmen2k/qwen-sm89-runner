@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use barracuda::runtime::{BackendPolicy, Runtime};
+use barracuda::runtime::{BackendPolicy, LoadOptions, Runtime};
 use barracuda::server::{Endpoint, Server};
 use qwen_sm89_runner::json::{parse, JsonValue};
 
@@ -550,15 +550,25 @@ fn a_port_that_is_taken_is_refused_and_never_moved_silently() {
 }
 
 #[test]
-fn a_budget_above_the_remaining_context_is_refused_with_the_reason() {
-    // The endpoint never cuts a client's budget down in silence: a client that
-    // names a budget the session cannot give is refused, and the refusal says
-    // what the session allows.
+fn a_budget_above_the_remaining_context_is_cut_down_and_the_answer_says_so() {
+    // The endpoint never refuses a budget a client names: a budget the session
+    // cannot give in full is cut to what the window has left after the prompt,
+    // and the answer carries a warning that says so.
     let dir = tempfile::tempdir().expect("the directory is there");
-    let (runtime, id) = loaded_runtime(dir.path());
+    let model = tiny_model(dir.path());
+    let runtime = Arc::new(Runtime::with_policy(BackendPolicy::CpuReference));
+    // A short window keeps the reply of the CPU reference backend short.
+    let handle = runtime.load_with_options(
+        &model.to_string_lossy(),
+        LoadOptions {
+            context: Some(64),
+            ..LoadOptions::default()
+        },
+    );
+    wait_ready(&runtime, handle.id());
     let server = start(Arc::clone(&runtime), &dir.path().join("endpoint.txt"));
     let ctx = runtime
-        .report(id)
+        .report(handle.id())
         .and_then(|report| report.context)
         .expect("the session knows the context it runs at");
 
@@ -573,14 +583,26 @@ fn a_budget_above_the_remaining_context_is_refused_with_the_reason() {
         "/v1/chat/completions",
         Some(&body),
     );
-    assert_eq!(status, 400);
+    assert_eq!(status, 200, "the call ran: {answer}");
     let value = parse(&answer).expect("the body is JSON");
-    let message = member(&value, &["error", "message"])
-        .and_then(|message| message.as_str())
-        .expect("the error names the reason");
+    let warnings = member(&value, &["warnings"])
+        .and_then(|warnings| warnings.as_array())
+        .expect("the answer carries the warnings");
+    let text = warnings
+        .iter()
+        .filter_map(|warning| warning.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        message.contains("remaining context"),
-        "the refusal says what the session allows: {message}"
+        text.contains("the window has left after the prompt"),
+        "the warning says what the call produced: {text}"
+    );
+    let used = member(&value, &["usage", "completion_tokens"])
+        .and_then(|tokens| tokens.as_f64())
+        .expect("the body holds the tokens of the reply");
+    assert!(
+        used < ctx as f64,
+        "the reply was cut to what the window had left: {used} of {ctx}"
     );
     runtime.shutdown();
 }

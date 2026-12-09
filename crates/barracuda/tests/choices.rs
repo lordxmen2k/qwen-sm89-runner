@@ -109,7 +109,7 @@ fn a_model_of_a_million_tokens_of_context_goes_to_1m() {
     let mut model = facts();
     model.native_context = Some(1_048_576);
     let choices = context_choices(&model, None, usize::MAX);
-    assert!(entry(&choices, "1M").enabled);
+    assert_eq!(entry(&choices, "1M").value.as_deref(), Some("1048576"));
     assert_eq!(
         labels(&choices),
         vec![
@@ -122,32 +122,35 @@ fn a_model_of_a_million_tokens_of_context_goes_to_1m() {
 fn a_model_whose_context_is_not_known_yet_is_offered_the_whole_ladder() {
     let choices = context_choices(&Facts::unknown(), None, usize::MAX);
     assert_eq!(choices.len(), CONTEXT_LADDER.len() + 2);
-    assert!(entry(&choices, "1M").enabled);
+    assert_eq!(entry(&choices, "1M").value.as_deref(), Some("1048576"));
 }
 
 #[test]
 fn an_option_above_what_this_build_supports_can_still_be_picked() {
-    // This build supports 12288 positions. 16K and above are still offered and
-    // can be picked: the length is the decision to try it, so nothing in this
-    // dropdown is greyed out. What the build supports is written beside them,
-    // and the load refuses them with the reason.
+    // This build holds 12288 positions. 16K and above are still offered and can
+    // be picked: the length is the decision to try it, so nothing in this
+    // dropdown can be greyed out. What the build runs is written beside them,
+    // and a load that is asked for one runs at the window this build holds.
     let mut model = facts();
     model.native_context = Some(1_048_576);
     let choices = context_choices(&model, None, 12_288);
-    assert!(entry(&choices, "8K").enabled);
     let above = entry(&choices, "16K");
-    assert!(above.enabled, "{above:?}");
-    assert!(above.refusal.is_none(), "{above:?}");
+    assert_eq!(
+        above.value.as_deref(),
+        Some("16384"),
+        "the entry writes the length that was picked: {above:?}"
+    );
     let note = above
         .note
         .clone()
-        .expect("what this build supports is written beside it");
+        .expect("what this build runs is written beside it");
     assert!(note.contains("12288"), "{note}");
     // The option this build can load says nothing about the cap.
     let note = entry(&choices, "8K").note.clone().expect("the estimate");
     assert!(!note.contains("positions"), "{note}");
-    // Nothing in the dropdown is greyed out.
-    assert!(choices.iter().all(|choice| choice.enabled), "{choices:?}");
+    // Every entry of the ladder is there, and an entry is a label, a value and
+    // a note: there is nothing in it that could grey it out.
+    assert_eq!(choices.len(), CONTEXT_LADDER.len() + 2, "{choices:?}");
 }
 
 #[test]
@@ -166,7 +169,11 @@ fn an_option_that_does_not_fit_is_warned_about_and_still_offered() {
     // 32 MiB of cache at 8K against 16 MiB of room.
     let choices = context_choices(&facts(), Some(16 * 1024 * 1024), usize::MAX);
     let eight = entry(&choices, "8K");
-    assert!(eight.enabled, "asking for it is the decision to try it");
+    assert_eq!(
+        eight.value.as_deref(),
+        Some("8192"),
+        "asking for it is the decision to try it: {eight:?}"
+    );
     let note = eight.note.clone().expect("the estimate");
     assert!(note.contains("more than"), "{note}");
     // The option that does fit is not warned about.
@@ -183,27 +190,40 @@ fn an_estimate_is_never_shown_when_the_cost_of_a_token_is_not_known() {
 }
 
 #[test]
-fn a_budget_must_be_below_the_context_window() {
+fn a_budget_that_is_not_below_the_window_is_offered_with_what_a_call_produces() {
     let budgets = budget_choices(Some(4096));
-    assert!(entry(&budgets, "2K").enabled);
-    let too_long = entry(&budgets, "4K");
-    assert!(!too_long.enabled);
-    assert!(
-        too_long
-            .refusal
-            .as_deref()
-            .is_some_and(|reason| reason.contains("4096")),
-        "{too_long:?}"
+    assert_eq!(
+        entry(&budgets, "2K").note,
+        None,
+        "a budget below the window says nothing"
     );
-    // No cap but the window is always allowed: it is the window that caps it.
-    assert!(entry(&budgets, UNTIL_FULL_LABEL).enabled);
+    let too_long = entry(&budgets, "4K");
+    assert_eq!(
+        too_long.value.as_deref(),
+        Some("4096"),
+        "the budget can be picked: {too_long:?}"
+    );
+    let note = too_long
+        .note
+        .clone()
+        .expect("what a call produces is written beside it");
+    assert!(note.contains("4096"), "{note}");
+    assert!(note.contains("left after its prompt"), "{note}");
+    // No cap but the window is always offered: it is the window that caps it.
+    assert_eq!(
+        entry(&budgets, UNTIL_FULL_LABEL).value.as_deref(),
+        Some("-1")
+    );
 }
 
 #[test]
 fn every_budget_is_offered_when_the_context_is_not_known() {
     let budgets = budget_choices(None);
-    assert!(budgets.iter().all(|choice| choice.enabled));
     assert_eq!(budgets.len(), MAX_TOKEN_LADDER.len() + 1);
+    assert!(
+        budgets.iter().all(|choice| choice.value.is_some()),
+        "every entry writes a budget: {budgets:?}"
+    );
 }
 
 #[test]

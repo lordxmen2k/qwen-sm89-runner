@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::hardware::Hardware;
 
 /// The ceiling of the CUDA attention path, as recorded in the slice-1 plan
-/// notes. A candidate above it is never offered.
+/// notes. A candidate above it is offered at the ceiling, never above it.
 pub const ATTENTION_POSITION_CAP: usize = 12_288;
 
 /// A mebibyte, for the notes that speak in mebibytes.
@@ -126,7 +126,7 @@ pub fn budget(hw: &Hardware, backend: BackendChoice, reserve: OsReserve) -> usiz
 ///
 /// The CUDA backend comes first, at every context length of the ladder, and
 /// the CPU reference backend follows at the same context lengths. A context
-/// above [`ATTENTION_POSITION_CAP`] is never produced. The `fits` of a
+/// above [`ATTENTION_POSITION_CAP`] is produced at the ceiling. The `fits` of a
 /// candidate is the answer of the planner for that context on the device the
 /// candidate runs on; the budget is what [`budget`] says for that device.
 pub fn candidates(
@@ -142,7 +142,7 @@ pub fn candidates(
 /// The context the user set before the load is the context the tuner measures:
 /// the candidates are the backends at that context and at no other, so a
 /// measurement is never taken for a configuration the session will not run.
-/// A context above [`ATTENTION_POSITION_CAP`] produces nothing.
+/// A context above [`ATTENTION_POSITION_CAP`] is offered at the ceiling.
 pub fn candidates_at(
     hw: &Hardware,
     reserve: OsReserve,
@@ -169,10 +169,9 @@ fn candidates_over(
     for backend in backends {
         let budget_bytes = budget(hw, *backend, reserve) as u64;
         for ctx in ladder {
-            if *ctx > ATTENTION_POSITION_CAP {
-                continue;
-            }
-            let ctx = (*ctx).min(ATTENTION_POSITION_CAP);
+            // A context above the ceiling is offered at the ceiling: a window
+            // this build cannot build is not a reason to offer nothing.
+            let ctx = (*ctx).clamp(1, ATTENTION_POSITION_CAP);
             let plan = plan_for(*backend, ctx);
             let fits = plan.as_ref().map(|plan| plan.fits).unwrap_or(false);
             let fixed_bytes = plan

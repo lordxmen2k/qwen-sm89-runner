@@ -163,41 +163,46 @@ pub fn retries_of(settings: &Settings) -> crate::recovery::Retries {
         .unwrap_or(crate::recovery::Retries::Off)
 }
 
-/// What the settings ask of the load of a model.
+/// What the settings ask of the load of a model, brought to what this build
+/// can run.
 ///
 /// The settings of the user are what every load of the model is made with,
-/// whatever starts it: the window, the budget, the sampling and the device.
-/// A model the settings say nothing about is loaded with nothing asked for,
+/// whatever starts it: the window, the budget, the sampling and the device. A
+/// model the settings say nothing about is loaded with nothing asked for,
 /// which leaves the choice to the tuner.
 ///
-/// A pair the settings hold that cannot be honoured is refused with the
-/// reason, and never quietly replaced by something the user did not ask for:
-/// a load that runs with other values is a load that ignored the settings.
-pub fn load_options(settings: &Settings, model: &str) -> Result<LoadOptions, String> {
+/// Nothing the settings hold stops a load. A value this build cannot run is
+/// brought to the closest value it can, and every change is a note: the caller
+/// is told what ran instead of being told what it may ask for.
+pub fn load_options(settings: &Settings, model: &str) -> crate::runtime::Fitted {
     let Some(entry) = model_settings(settings, model) else {
-        return Ok(LoadOptions::default());
+        return LoadOptions::default().fitted();
     };
-    let device = match entry.device.as_deref() {
-        None => None,
-        Some("gpu") => Some(BackendChoice::Cuda),
-        Some("cpu") => Some(BackendChoice::CpuRef),
-        Some(other) => {
-            return Err(format!(
-                "the device {other:?} the settings name for {model} is not a device; the \
-                 devices are {}",
+    let (device, device_note) = match entry.device.as_deref() {
+        None => (None, None),
+        Some("gpu") => (Some(BackendChoice::Cuda), None),
+        Some("cpu") => (Some(BackendChoice::CpuRef), None),
+        Some(other) => (
+            None,
+            Some(format!(
+                "the device {other:?} the settings name for {model} is not a device; the devices \
+                 are {}: the tuner chooses",
                 MODEL_DEVICES.join(", ")
-            ))
-        }
+            )),
+        ),
     };
-    let options = LoadOptions {
+    let mut fitted = LoadOptions {
         context: entry.context,
         max_tokens: entry.max_tokens,
         temperature: entry.temperature,
         top_p: entry.top_p,
         device,
-    };
-    options.refusal()?;
-    Ok(options)
+    }
+    .fitted();
+    if let Some(note) = device_note {
+        fitted.notes.insert(0, note);
+    }
+    fitted
 }
 
 /// Keeps what was asked for of a load, so the next run of the model starts
@@ -1305,8 +1310,9 @@ mod tests {
             Some("gpu".to_string()),
         );
 
-        let options =
-            load_options(&settings, "owner/name:model.gguf").expect("the settings are honoured");
+        let fitted = load_options(&settings, "owner/name:model.gguf");
+        assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
+        let options = fitted.options;
         assert_eq!(options.context, Some(8192));
         assert_eq!(options.max_tokens, Some(2048));
         assert_eq!(options.temperature, Some(0.7));
@@ -1323,8 +1329,7 @@ mod tests {
             None,
             Some("cpu".to_string()),
         );
-        let options =
-            load_options(&settings, "owner/name:model.gguf").expect("the settings are honoured");
+        let options = load_options(&settings, "owner/name:model.gguf").options;
         assert_eq!(options.device, Some(crate::tuning::BackendChoice::CpuRef));
         assert_eq!(
             options.context, None,
@@ -1337,16 +1342,18 @@ mod tests {
     #[test]
     fn a_model_the_settings_say_nothing_about_is_loaded_with_nothing_asked_for() {
         let settings = Settings::default();
-        let options = load_options(&settings, "owner/name:model.gguf").expect("a load");
-        assert_eq!(options, crate::runtime::LoadOptions::default());
+        let fitted = load_options(&settings, "owner/name:model.gguf");
+        assert_eq!(fitted.options, crate::runtime::LoadOptions::default());
+        assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
     }
 
-    /// Settings that cannot be honoured are refused with the reason, and the
-    /// load never runs with something the user did not ask for.
+    /// Settings this build cannot run are never refused: the load runs with
+    /// the closest values it can, and every change is a note.
     #[test]
-    fn settings_that_cannot_be_honoured_are_refused_with_the_reason() {
+    fn settings_this_build_cannot_run_are_brought_to_what_it_can_and_say_so() {
         let mut settings = Settings::default();
-        // A window above the positions this build supports.
+        // A window above the positions this build holds, and a reply that is
+        // not below the window it shares with the prompt.
         remember_model_settings(
             &mut settings,
             "owner/name:model.gguf",
@@ -1356,14 +1363,26 @@ mod tests {
             None,
             None,
         );
-        let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
-        assert!(reason.contains("32768"), "{reason}");
+        let fitted = load_options(&settings, "owner/name:model.gguf");
+        assert_eq!(
+            fitted.options.context,
+            Some(crate::tuning::ATTENTION_POSITION_CAP),
+            "the session runs at the longest window this build holds"
+        );
+        assert_eq!(
+            fitted.options.max_tokens,
+            Some(16_384),
+            "the budget the user asked for is kept"
+        );
+        let note = fitted.notes.join(" ");
+        assert!(note.contains("32768"), "{note}");
         assert!(
-            reason.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
-            "the refusal names what this build supports: {reason}"
+            note.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
+            "the note names what this build holds: {note}"
         );
 
-        // A reply that is not below the window it shares with the prompt.
+        // A reply that is not below the window is kept, and the note says what
+        // a call produces.
         remember_model_settings(
             &mut settings,
             "owner/name:model.gguf",
@@ -1373,15 +1392,21 @@ mod tests {
             None,
             None,
         );
-        let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
-        assert!(reason.contains("8192"), "{reason}");
-        assert!(reason.contains("4096"), "{reason}");
+        let fitted = load_options(&settings, "owner/name:model.gguf");
+        assert_eq!(fitted.options.max_tokens, Some(8192));
+        assert!(fitted.notes.is_empty(), "{:?}", fitted.notes);
+        let note = fitted
+            .options
+            .budget_note()
+            .expect("what a call produces is said");
+        assert!(note.contains("8192"), "{note}");
+        assert!(note.contains("4096"), "{note}");
     }
 
-    /// A device the settings name that is not a device is refused: a file
-    /// that says something the product cannot do is not a file to guess at.
+    /// A device the settings name that is not a device is not a refusal: the
+    /// tuner chooses, and the note says so.
     #[test]
-    fn a_device_that_is_not_a_device_is_refused() {
+    fn a_device_that_is_not_a_device_is_left_to_the_tuner_and_says_so() {
         let mut settings = Settings::default();
         remember_model_settings(
             &mut settings,
@@ -1392,8 +1417,10 @@ mod tests {
             None,
             Some("tpu".to_string()),
         );
-        let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
-        assert!(reason.contains("tpu"), "{reason}");
+        let fitted = load_options(&settings, "owner/name:model.gguf");
+        assert_eq!(fitted.options.device, None);
+        let note = fitted.notes.join(" ");
+        assert!(note.contains("tpu"), "{note}");
     }
 
     /// The window loads nothing when it opens unless the settings ask it to,

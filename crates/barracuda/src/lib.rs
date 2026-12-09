@@ -183,9 +183,9 @@ pub fn run_version() -> Result<(), BarracudaError> {
 /// that is the environment variable `BARRACUDA_PORT`.
 ///
 /// The settings the user saved for the model are what the load is made with:
-/// the window, the budget, the sampling and the device. Settings that cannot
-/// be honoured stop the endpoint and say why — a load that ran with other
-/// values would be a load that ignored them.
+/// the window, the budget, the sampling and the device. Nothing the settings
+/// hold stops the endpoint: a value this build cannot run is brought to the
+/// closest value it can, and what ran in its place is printed.
 ///
 /// The session is watched the way the window watches one: a worker that ends
 /// without a word is marked as a failed session, and a session that failed is
@@ -202,8 +202,14 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     }
 
     let model = persist::model_to_run(&settings);
-    let options = persist::load_options(&settings, &model)
-        .map_err(|reason| BarracudaError::Message(format!("{model}: {reason}")))?;
+    let fitted = persist::load_options(&settings, &model);
+    for note in &fitted.notes {
+        eprintln!("barracuda: {note}");
+    }
+    if let Some(text) = fitted.options.budget_note() {
+        eprintln!("barracuda: {text}");
+    }
+    let options = fitted.options;
     // The endpoint takes no flag: it runs in the mode the settings name, and
     // with what the user asked the system to keep.
     let runtime = Arc::new(runtime::Runtime::with_reserve(
