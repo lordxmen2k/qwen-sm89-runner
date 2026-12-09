@@ -23,7 +23,7 @@ pub mod openai;
 
 use std::io::{BufReader, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -147,6 +147,103 @@ impl Endpoint {
         };
         Ok(Endpoint { bind, port })
     }
+
+    /// The endpoint a text names, when it names one.
+    ///
+    /// `127.0.0.1:8080` is an address and a port, `[::1]:8080` is an IPv6
+    /// address and a port, and `8080` alone is a port on the loopback address.
+    /// A port of 0 is refused: it is a port the operating system chooses, and
+    /// an endpoint that changes on every run is what this setting exists to
+    /// stop.
+    pub fn parse(text: &str) -> Result<Endpoint, ServerError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ServerError::Configuration(
+                "the endpoint is empty: write an address and a port, such as 127.0.0.1:8080"
+                    .to_string(),
+            ));
+        }
+
+        // A text that is only digits is a port on the loopback address.
+        if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(Endpoint {
+                bind: DEFAULT_BIND.to_string(),
+                port: Some(port_of(text)?),
+            });
+        }
+
+        // An IPv6 address is written in brackets, so that the port after it
+        // can be told from the colons of the address.
+        let (bind, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (bind, rest) = rest.split_once(']').ok_or_else(|| {
+                ServerError::Configuration(format!(
+                    "{text:?} is not an endpoint: an IPv6 address is written in brackets, \
+                     as [::1]:8080"
+                ))
+            })?;
+            let port = rest.strip_prefix(':').ok_or_else(|| {
+                ServerError::Configuration(format!("{text:?} names no port after the address"))
+            })?;
+            (bind, port)
+        } else {
+            text.rsplit_once(':').ok_or_else(|| {
+                ServerError::Configuration(format!(
+                    "{text:?} names no port: write an address and a port, such as 127.0.0.1:8080"
+                ))
+            })?
+        };
+
+        let address: IpAddr = bind.trim().parse().map_err(|_| {
+            ServerError::Configuration(format!("{bind:?} is not an address the endpoint can bind"))
+        })?;
+        Ok(Endpoint {
+            bind: address.to_string(),
+            port: Some(port_of(port.trim())?),
+        })
+    }
+
+    /// The endpoint as it is typed: the address and the port it binds.
+    pub fn text(&self) -> String {
+        let bind = if self.bind.contains(':') && !self.bind.starts_with('[') {
+            format!("[{}]", self.bind)
+        } else {
+            self.bind.clone()
+        };
+        match self.port {
+            Some(port) => format!("{bind}:{port}"),
+            None => bind,
+        }
+    }
+}
+
+/// The port a text names, when it names one that can be bound.
+fn port_of(text: &str) -> Result<u16, ServerError> {
+    let port: u16 = text.parse().map_err(|_| {
+        ServerError::Configuration(format!(
+            "{text:?} is not a port number: a port is a whole number from 1 to 65535"
+        ))
+    })?;
+    if port == 0 {
+        return Err(ServerError::Configuration(
+            "the port 0 is refused: it is a port the operating system chooses, and the \
+             endpoint would change on every run"
+                .to_string(),
+        ));
+    }
+    Ok(port)
+}
+
+/// The endpoint the product listens on.
+///
+/// The endpoint the settings keep wins: it is what the user chose, and an
+/// endpoint that changes on every run is what it exists to stop. Without it
+/// the environment is read, and without that the operating system chooses a
+/// free port.
+pub fn endpoint_of(saved: Option<&str>) -> Result<Endpoint, ServerError> {
+    match saved.map(str::trim) {
+        Some(text) if !text.is_empty() => Endpoint::parse(text),
+        _ => Endpoint::from_env(),
+    }
 }
 
 /// The endpoint of the product.
@@ -264,6 +361,30 @@ impl Server {
     /// The runtime the endpoint serves.
     pub fn runtime(&self) -> &Arc<Runtime> {
         &self.runtime
+    }
+
+    /// The file the base URL of this endpoint is written to, when it writes
+    /// one. An endpoint that replaces another keeps the file of the endpoint
+    /// it replaces, so a client that reads that file keeps reading the right
+    /// address.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Writes the base URL of this endpoint to its file again.
+    ///
+    /// An endpoint that replaces another writes its own file when it starts,
+    /// and the one it replaces removes that file when it is dropped. The
+    /// endpoint that is running writes it once more, so the file names the
+    /// endpoint that serves and never the one that is gone.
+    pub fn write_file(&self) -> Result<(), ServerError> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        persist::write_endpoint_file(file, &self.base_url()).map_err(|e| ServerError::File {
+            path: file.to_string_lossy().into_owned(),
+            reason: e.message.clone(),
+        })
     }
 }
 

@@ -32,6 +32,12 @@ pub struct Settings {
     pub hidden_models: Vec<String>,
     /// Where the models are kept, when the user chose a directory.
     pub models_dir: Option<PathBuf>,
+    /// The endpoint the product listens on, when the user chose one.
+    ///
+    /// It is the address and the port the user typed, such as
+    /// `127.0.0.1:8080`. Without it the environment is read, and without that
+    /// the operating system chooses a free port on every run.
+    pub endpoint: Option<String>,
     /// The size of the window, when the product remembers it.
     pub window: Option<WindowGeometry>,
     /// The last calibration, when the product measured one.
@@ -93,6 +99,7 @@ impl Default for Settings {
             last_models: Vec::new(),
             hidden_models: Vec::new(),
             models_dir: None,
+            endpoint: None,
             window: None,
             calibration: None,
             run_mode: RunMode::Balanced.as_str().to_string(),
@@ -360,6 +367,13 @@ impl Settings {
                     None => JsonValue::Null,
                 },
             ),
+            (
+                "endpoint".to_string(),
+                match &self.endpoint {
+                    Some(endpoint) => JsonValue::String(endpoint.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
             ("window".to_string(), window),
             ("calibration".to_string(), calibration),
             (
@@ -446,6 +460,7 @@ impl Settings {
             Some(text) => Some(PathBuf::from(text)),
             None => None,
         };
+        let endpoint = optional_string(value, "endpoint")?;
         let window = match optional_member(value, "window")? {
             Some(JsonValue::Object(_)) => {
                 let members = value.get("window").unwrap_or(&JsonValue::Null);
@@ -526,6 +541,7 @@ impl Settings {
             last_models,
             hidden_models,
             models_dir,
+            endpoint,
             window,
             calibration,
             run_mode,

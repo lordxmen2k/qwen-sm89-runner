@@ -51,9 +51,11 @@ pub fn run_gui() -> Result<(), BarracudaError> {
     );
 
     // The endpoint of the product starts with the window, on a thread of its
-    // own: the window never waits for it.
+    // own: the window never waits for it. The endpoint the settings keep wins
+    // over the environment, so the address a client was given keeps working
+    // from one run to the next.
     let runtime = Arc::new(runtime::Runtime::new());
-    let endpoint = server::Endpoint::from_env();
+    let endpoint = server::endpoint_of(startup.settings.endpoint.as_deref());
     let (server, server_problem) = match endpoint {
         Ok(endpoint) => match server::Server::start(Arc::clone(&runtime), endpoint) {
             Ok(server) => (Some(server), None),
@@ -193,7 +195,7 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     runtime.set_models_dir(download::models_dir_of(settings.models_dir.as_deref()));
     runtime.load(&model);
 
-    let endpoint = server::Endpoint::from_env()
+    let endpoint = server::endpoint_of(settings.endpoint.as_deref())
         .map_err(|e| BarracudaError::Message(e.to_string()))?;
     let server = server::Server::start(Arc::clone(&runtime), endpoint)
         .map_err(|e| BarracudaError::Message(e.to_string()))?;

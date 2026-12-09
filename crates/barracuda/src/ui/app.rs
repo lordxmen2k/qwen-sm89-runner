@@ -567,6 +567,8 @@ pub struct BarracudaApp {
     model_input: String,
     /// The folder the models are kept in, as it is typed.
     models_dir_input: String,
+    /// The endpoint of the product, as it is typed.
+    endpoint_input: String,
     /// The models the dropdown offers.
     library: Vec<Entry>,
     /// The paths of the models whose sessions were seen, so the list is read
@@ -677,6 +679,12 @@ impl BarracudaApp {
         let models_dir = crate::download::models_dir_of(settings.models_dir.as_deref());
         runtime.set_models_dir(models_dir.clone());
         let models_dir_input = models_dir.to_string_lossy().into_owned();
+        // The field of the endpoint shows the endpoint that serves, so the
+        // address a client reaches is the address that is in the field.
+        let endpoint_input = match &server {
+            Some(server) => server.local_addr().to_string(),
+            None => settings.endpoint.clone().unwrap_or_default(),
+        };
         let library = library::entries(&settings.last_models, &settings.hidden_models, &models_dir);
         // The window holds no address of its own: it talks to the endpoint of
         // the product, at the address that endpoint really bound. When the
@@ -718,6 +726,7 @@ impl BarracudaApp {
             tabs: Vec::new(),
             model_input,
             models_dir_input,
+            endpoint_input,
             library,
             loaded_paths: Vec::new(),
             context_input,
@@ -897,6 +906,126 @@ impl BarracudaApp {
         self.save_settings();
         self.notice =
             Some("the model was taken out of the list; its file stays on disk".to_string());
+    }
+
+    /// Makes the endpoint that was typed the endpoint of the product.
+    ///
+    /// The endpoint that serves is replaced at once, so the address the user
+    /// typed is the address a client reaches from the next request on; the
+    /// endpoint that was replaced stops listening. A text that is not an
+    /// endpoint, and a port that cannot be bound, leave the endpoint that
+    /// serves alone and say why.
+    pub fn apply_endpoint(&mut self, text: &str) {
+        let endpoint = match server::Endpoint::parse(text) {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let started =
+            server::Server::start_at(Arc::clone(&self.runtime), endpoint, self.endpoint_file());
+        let new = match started {
+            Ok(new) => new,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        // The endpoint that served is dropped here: it stops listening and it
+        // removes the file of the endpoint, which the new one wrote a moment
+        // ago. The new one writes it again, so the file names what serves.
+        let old = self.server.replace(new);
+        drop(old);
+        self.server_problem = None;
+        if let Some(server) = &self.server {
+            if let Err(e) = server.write_file() {
+                self.notice = Some(e.to_string());
+            }
+        }
+        self.point_client_at_the_endpoint();
+        self.settings.endpoint = Some(text.trim().to_string());
+        self.endpoint_input = self
+            .server
+            .as_ref()
+            .map(|server| server.local_addr().to_string())
+            .unwrap_or_else(|| text.trim().to_string());
+        self.save_settings();
+        self.notice = Some(format!(
+            "the endpoint listens at {}",
+            self.base_url().unwrap_or_else(|| "no address".to_string())
+        ));
+    }
+
+    /// Goes back to an endpoint the operating system chooses a port for.
+    pub fn use_default_endpoint(&mut self) {
+        let endpoint = server::Endpoint {
+            bind: server::DEFAULT_BIND.to_string(),
+            port: None,
+        };
+        let started =
+            server::Server::start_at(Arc::clone(&self.runtime), endpoint, self.endpoint_file());
+        let new = match started {
+            Ok(new) => new,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let old = self.server.replace(new);
+        drop(old);
+        self.server_problem = None;
+        if let Some(server) = &self.server {
+            if let Err(e) = server.write_file() {
+                self.notice = Some(e.to_string());
+            }
+        }
+        self.point_client_at_the_endpoint();
+        self.settings.endpoint = None;
+        self.endpoint_input = self
+            .server
+            .as_ref()
+            .map(|server| server.local_addr().to_string())
+            .unwrap_or_default();
+        self.save_settings();
+        self.notice = Some(format!(
+            "the endpoint listens at {}",
+            self.base_url().unwrap_or_else(|| "no address".to_string())
+        ));
+    }
+
+    /// The file the base URL of the endpoint is written to.
+    ///
+    /// An endpoint that replaces another keeps the file of the one it
+    /// replaces, so a client that reads that file keeps reading the address of
+    /// the endpoint that serves.
+    fn endpoint_file(&self) -> PathBuf {
+        self.server
+            .as_ref()
+            .and_then(|server| server.file().map(Path::to_path_buf))
+            .unwrap_or_else(crate::persist::default_endpoint_file)
+    }
+
+    /// Points the client of the window at the endpoint that serves.
+    ///
+    /// What the endpoint said about itself was said by the endpoint that is
+    /// gone, so it is dropped: the panel asks again.
+    fn point_client_at_the_endpoint(&mut self) {
+        let (endpoint, problem) = match &self.server {
+            Some(server) => match endpoint_client::Endpoint::parse(&server.client_base_url()) {
+                Ok(endpoint) => (Some(endpoint), None),
+                Err(e) => (None, Some(e.to_string())),
+            },
+            None => (
+                None,
+                Some("the endpoint of the product is not running".to_string()),
+            ),
+        };
+        self.client.endpoint = endpoint;
+        self.client.problem = problem;
+        self.client.health = None;
+        self.client.models = Vec::new();
+        self.client.probe = None;
     }
 
     /// Makes the folder that was typed the folder the models are kept in.
@@ -1419,8 +1548,29 @@ impl BarracudaApp {
     }
 
     /// The URL of the endpoint of the product, when it is running.
-    fn base_url(&self) -> Option<String> {
+    pub fn base_url(&self) -> Option<String> {
         self.server.as_ref().map(|server| server.base_url())
+    }
+
+    /// The settings of the product, as they are kept.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// The address the client of the window talks to, when the product serves
+    /// an endpoint.
+    pub fn client_endpoint(&self) -> Option<&endpoint_client::Endpoint> {
+        self.client.endpoint.as_ref()
+    }
+
+    /// Why the client of the window has no endpoint, when it has none.
+    pub fn client_problem(&self) -> Option<&str> {
+        self.client.problem.as_deref()
+    }
+
+    /// The last thing the window said, when it said something.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// The state of the session that is ready, as the pill of the top bar
@@ -1770,6 +1920,45 @@ impl BarracudaApp {
         }
         if default {
             self.use_default_models_dir();
+        }
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Endpoint").color(palette.dim));
+        ui.label(
+            egui::RichText::new(
+                "Where the product listens. An address and a port, such as 127.0.0.1:8080, \
+                 stays the same on every run; a port alone is a port on this machine.",
+            )
+            .color(palette.dim)
+            .small(),
+        );
+        let width = ui.available_width();
+        ui.add(egui::TextEdit::singleline(&mut self.endpoint_input).desired_width(width));
+        let mut apply_endpoint: Option<String> = None;
+        let mut free_port = false;
+        // The two labels do not fit on one line of the sidebar, so the row
+        // wraps and the second button keeps its whole label.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Use this endpoint")
+                .on_hover_text("Listen at the address that is typed, from now on")
+                .clicked()
+            {
+                apply_endpoint = Some(self.endpoint_input.clone());
+            }
+            if ui
+                .button("Free port")
+                .on_hover_text("Let the system choose the port on every run")
+                .clicked()
+            {
+                free_port = true;
+            }
+        });
+        if let Some(text) = apply_endpoint {
+            self.apply_endpoint(&text);
+        }
+        if free_port {
+            self.use_default_endpoint();
         }
     }
 
@@ -2594,8 +2783,8 @@ mod tests {
         client_request, drain_one, drop_busy_notice, library_height, model_field_width,
         parse_context, parse_device, parse_max_tokens, parse_temperature, parse_top_p,
         startup_model, watched_path, window_params, write_log, BarracudaApp, ChatState, ClientTurn,
-        Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, TEMPERATURE_CHOICES,
-        TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, SIDEBAR_WIDTH,
+        TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::choices::{self, Facts};
@@ -3878,6 +4067,42 @@ mod tests {
         assert!(
             library_height(10_000) <= library_height(30) + 1.0,
             "a library of a thousand models scrolls instead of growing without end"
+        );
+    }
+
+    /// A control that reaches past the side of the sidebar is cut off, and a
+    /// label that is cut off is a control the user cannot read.
+    #[test]
+    fn the_settings_section_stays_inside_the_sidebar() {
+        let (_runtime, mut app) = window();
+        let palette = crate::ui::theme::palette(app.theme);
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, app.theme);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1024.0));
+
+        let mut room = 0.0_f32;
+        let mut used = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("side")
+                    .exact_width(SIDEBAR_WIDTH)
+                    .show(ctx, |ui| {
+                        room = ui.max_rect().right();
+                        app.settings_section(ui, palette);
+                        used = ui.min_rect();
+                    });
+            },
+        );
+
+        assert!(
+            used.right() <= room + 1.0,
+            "the settings reach x = {} and the sidebar ends at x = {}",
+            used.right(),
+            room
         );
     }
 }

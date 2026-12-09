@@ -200,6 +200,7 @@ fn the_settings_file_holds_one_key_per_line_and_no_secret() {
         "last_models",
         "hidden_models",
         "models_dir",
+        "endpoint",
         "window",
         "calibration",
         "run_mode",
@@ -695,4 +696,42 @@ fn a_hidden_model_that_is_not_a_string_is_reported() {
             "the models taken out of the list are a list of references: {text}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// The endpoint the product listens on.
+// ---------------------------------------------------------------------
+
+#[test]
+fn the_endpoint_survives_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let s = Settings {
+        endpoint: Some("127.0.0.1:8080".to_string()),
+        ..Settings::default()
+    };
+    s.save(&path).unwrap();
+
+    let back = Settings::load(&path).unwrap();
+    assert_eq!(back, s);
+    assert_eq!(back.endpoint.as_deref(), Some("127.0.0.1:8080"));
+}
+
+#[test]
+fn no_endpoint_in_the_file_is_no_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, "{\n  \"theme\": \"Dark\"\n}\n").unwrap();
+
+    let back = Settings::load(&path).unwrap();
+    assert_eq!(back.endpoint, None);
+}
+
+#[test]
+fn an_endpoint_that_is_not_a_string_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, "{\n  \"endpoint\": 8080\n}\n").unwrap();
+
+    assert!(Settings::load(&path).is_err());
 }
