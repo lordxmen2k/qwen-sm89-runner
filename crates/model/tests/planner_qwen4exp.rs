@@ -141,3 +141,40 @@ fn a_model_that_needs_more_than_the_device_has_does_not_fit() {
         "no context fits in a megabyte"
     );
 }
+
+/// The cache in system memory is linear in the context, so the largest window
+/// a machine can hold is a number and not an estimate: a caller that asks for
+/// a window the machine cannot hold is told the longest one it can.
+#[test]
+fn the_largest_window_the_memory_of_the_machine_can_hold_is_exact() {
+    let (_keep, model) = open(&qwen4exp_fixture_seeded(11));
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).unwrap();
+    let map = validate(&model, &cfg).unwrap();
+
+    let per_token = model::qwen4exp_host_bytes_per_token(&cfg);
+    let fixed = model::qwen4exp_host_fixed_bytes(&cfg);
+    assert!(per_token > 0, "a token costs something");
+
+    // What the plan reports is the two parts, at every context.
+    for ctx in [1usize, 512, 4096, 1_048_576] {
+        let plan = plan_qwen4exp(&model, &cfg, &map, ctx, 8 * GIB).unwrap();
+        assert_eq!(plan.host_bytes, fixed + per_token * ctx, "at {ctx}");
+    }
+
+    // A budget holds the window it is asked for, and not one token more.
+    let budget = fixed + per_token * 4096;
+    assert_eq!(model::qwen4exp_max_ctx_in_host(&cfg, budget), 4096);
+    assert_eq!(
+        model::qwen4exp_max_ctx_in_host(&cfg, budget + per_token - 1),
+        4096,
+        "a budget that is one byte short of a token holds the window below it"
+    );
+    assert_eq!(
+        model::qwen4exp_max_ctx_in_host(&cfg, budget + per_token),
+        4097
+    );
+
+    // A budget that does not hold the fixed part holds no token at all.
+    assert_eq!(model::qwen4exp_max_ctx_in_host(&cfg, fixed), 0);
+    assert_eq!(model::qwen4exp_max_ctx_in_host(&cfg, 0), 0);
+}

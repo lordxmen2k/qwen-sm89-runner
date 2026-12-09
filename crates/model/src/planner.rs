@@ -422,7 +422,21 @@ fn qwen4exp_cache_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
 /// The bytes the engine keeps in system memory beside the device: the keys, the
 /// values and the raw indexer keys of every attention layer, the window of the
 /// n-gram embedding and the tokens that window reads.
+///
+/// The cache is linear in the context, so this is the fixed part plus what one
+/// token costs times the context, and the two parts are the functions a caller
+/// needs to know the largest window a machine can hold.
 fn qwen4exp_host_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
+    qwen4exp_host_fixed_bytes(cfg).saturating_add(qwen4exp_host_bytes_per_token(cfg) * ctx)
+}
+
+/// The bytes of system memory one more token of context costs a qwen4exp
+/// engine.
+///
+/// Every attention layer keeps a row of keys, a row of values and a raw
+/// indexer key for the token, and the sequence itself keeps the token, which
+/// the window of the n-gram embedding reads. All of it is 32-bit.
+pub fn qwen4exp_host_bytes_per_token(cfg: &Qwen4ExpConfig) -> usize {
     let head_dim = cfg.key_length;
     let per_cell = 2 * cfg.head_count_kv * head_dim + cfg.indexer_dim;
     let mut attention_layers = 0usize;
@@ -431,14 +445,30 @@ fn qwen4exp_host_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
             attention_layers += 1;
         }
     }
-    let cache = attention_layers * ctx * per_cell;
+    // The tokens are 32-bit, not floats, and there is one of them per cell.
+    (attention_layers * per_cell + 1) * 4
+}
+
+/// The bytes of system memory a qwen4exp engine holds whatever the context is:
+/// the window of the n-gram embedding.
+pub fn qwen4exp_host_fixed_bytes(cfg: &Qwen4ExpConfig) -> usize {
     let window = if cfg.ple_layer.is_some() {
         cfg.ple_conv_kernel.saturating_sub(1) * cfg.ple_ngram * cfg.hc_dim()
     } else {
         0
     };
-    // The tokens are 32-bit, not floats.
-    (cache + window) * 4 + ctx * 4
+    window * 4
+}
+
+/// The largest context whose cache in system memory fits `budget` bytes.
+///
+/// The cache is linear in the context, so this is exact and not an estimate.
+/// A budget that does not hold the fixed part leaves a window of no token at
+/// all, which is reported as zero: a caller that has to run something runs at
+/// one token, and says so.
+pub fn qwen4exp_max_ctx_in_host(cfg: &Qwen4ExpConfig, budget: usize) -> usize {
+    budget.saturating_sub(qwen4exp_host_fixed_bytes(cfg))
+        / qwen4exp_host_bytes_per_token(cfg).max(1)
 }
 
 /// The memory a qwen4exp model needs at `ctx` on a device with `available`
