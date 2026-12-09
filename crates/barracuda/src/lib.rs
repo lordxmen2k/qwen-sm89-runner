@@ -17,6 +17,7 @@ pub mod error;
 pub mod hardware;
 pub mod library;
 pub mod persist;
+pub mod recovery;
 pub mod resources;
 pub mod runtime;
 pub mod server;
@@ -25,8 +26,16 @@ pub mod ui;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::BarracudaError;
+use crate::recovery::{Retries, Supervisor, Tick};
+
+/// How often the endpoint looks at the session it serves.
+///
+/// The wait before a reload is counted in seconds, so a quarter of a second is
+/// often enough to start one on time and it costs nothing.
+const SERVE_TICK: Duration = Duration::from_millis(250);
 
 /// Opens the desktop application.
 ///
@@ -177,6 +186,11 @@ pub fn run_version() -> Result<(), BarracudaError> {
 /// the window, the budget, the sampling and the device. Settings that cannot
 /// be honoured stop the endpoint and say why — a load that ran with other
 /// values would be a load that ignored them.
+///
+/// The session is watched the way the window watches one: a worker that ends
+/// without a word is marked as a failed session, and a session that failed is
+/// loaded again when the settings ask for it, with the same waits and the same
+/// refusals. The endpoint keeps serving whatever it has; a reload is printed.
 pub fn run_serve() -> Result<(), BarracudaError> {
     let settings_path = persist::default_settings_path();
     let (settings, problem) = match persist::Settings::load(&settings_path) {
@@ -200,7 +214,7 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     // looked for where the user keeps the models, and one that is missing is
     // downloaded there.
     runtime.set_models_dir(download::models_dir_of(settings.models_dir.as_deref()));
-    runtime.load_with_options(&model, options);
+    let session = runtime.load_with_options(&model, options).id();
 
     let endpoint = server::endpoint_of(settings.endpoint.as_deref())
         .map_err(|e| BarracudaError::Message(e.to_string()))?;
@@ -211,11 +225,113 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     println!("{}", server.base_url());
     println!("barracuda: serving {model} at {}", server.base_url());
 
-    // The endpoint runs until the process is interrupted.
-    let (keep_alive, wait) = std::sync::mpsc::channel::<()>();
-    let _ = wait.recv();
-    drop(keep_alive);
+    // The endpoint runs until the process is interrupted, and the session it
+    // serves is watched the whole time.
+    let retries = persist::retries_of(&settings);
+    let mut supervisor = match retries {
+        Retries::Off => None,
+        _ => Some(Supervisor::new(model.clone(), options, retries, session)),
+    };
+    loop {
+        std::thread::sleep(SERVE_TICK);
+        // A worker that ended without a word leaves a session that reads as a
+        // load that is still running for ever: it is marked here, so the trace
+        // says why the endpoint has no model.
+        runtime.note_dead_workers();
+        if let Some(line) = serve_tick(&mut supervisor, &runtime, &model) {
+            println!("{line}");
+        }
+    }
+}
 
-    runtime.shutdown();
-    Ok(())
+/// One look at the session the endpoint serves.
+///
+/// It returns the line the endpoint prints, when it prints one: a reload is
+/// announced, and so is the end of the recovery. A supervisor that stopped is
+/// dropped: nothing is loaded again on its own any more.
+fn serve_tick(
+    supervisor: &mut Option<Supervisor>,
+    runtime: &runtime::Runtime,
+    model: &str,
+) -> Option<String> {
+    let tick = match supervisor {
+        Some(supervisor) => supervisor.tick(runtime),
+        None => return None,
+    };
+    match tick {
+        Tick::Idle => None,
+        Tick::Reloaded { attempt, .. } => Some(format!(
+            "barracuda: the session failed, so {model} was loaded again (attempt {attempt})"
+        )),
+        Tick::Stopped(stop) => {
+            *supervisor = None;
+            Some(format!("barracuda: {}", stop.reason()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{serve_tick, Retries, Supervisor};
+    use crate::runtime::{LoadOptions, Runtime};
+
+    /// A model reference that names a file of this machine that is not there:
+    /// a load of it fails at once, without a network.
+    fn missing_model() -> String {
+        std::env::temp_dir()
+            .join("barracuda-serve-recovery-missing-model.gguf")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The endpoint loads a failed model again and says so, and it says why
+    /// when it stops.
+    #[test]
+    fn the_endpoint_loads_a_failed_model_again_and_says_when_it_stops() {
+        let runtime = Runtime::new();
+        let model = missing_model();
+        let id = runtime.registry().start_trace(&model).id();
+        runtime.session_whose_worker_ended(id, &model, |_| {});
+        let mut supervisor = Some(Supervisor::new(
+            model.clone(),
+            LoadOptions::default(),
+            Retries::Times(1),
+            id,
+        ));
+
+        // The wait of the first attempt is not over: nothing is said.
+        assert_eq!(serve_tick(&mut supervisor, &runtime, &model), None);
+
+        // The wait is over: the model is loaded again, and the endpoint says
+        // it. The reload of a file that is not there fails at once, so the
+        // next look is the end of the recovery.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut said = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Some(line) = serve_tick(&mut supervisor, &runtime, &model) {
+                said.push(line);
+                if supervisor.is_none() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(said.len(), 2, "one reload and one end: {said:?}");
+        assert!(said[0].contains("loaded again"), "{}", said[0]);
+        assert!(said[0].contains("attempt 1"), "{}", said[0]);
+        assert!(said[1].contains("not loaded again"), "{}", said[1]);
+        assert!(supervisor.is_none(), "nothing is watched any more");
+        runtime.shutdown();
+    }
+
+    /// An endpoint whose settings ask for no recovery watches nothing and
+    /// says nothing.
+    #[test]
+    fn an_endpoint_that_was_not_asked_to_recover_says_nothing() {
+        let runtime = Runtime::new();
+        let mut supervisor: Option<Supervisor> = None;
+
+        assert_eq!(serve_tick(&mut supervisor, &runtime, "a model"), None);
+    }
 }

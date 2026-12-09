@@ -1532,6 +1532,7 @@ mod tests {
                 total_ms: 8191.5,
             }),
             last_stop: Some(trace::StopReason::Length),
+            engine_failures: 0,
             detection: Some(model::detect::Detection {
                 architecture: Some("qwen3".into()),
                 kind: model::detect::ModelKind::Dense,
@@ -1590,6 +1591,7 @@ mod tests {
             generated_tokens: 0,
             last_call: None,
             last_stop: None,
+            engine_failures: 0,
             context: None,
             device_bytes: None,
             backend: None,

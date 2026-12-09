@@ -31,6 +31,7 @@ use crate::endpoint_client;
 use crate::hardware::Hardware;
 use crate::library::{self, Entry};
 use crate::persist::{Settings, WindowGeometry};
+use crate::recovery::{Retries, Supervisor, Tick};
 use crate::resources::{ResourceSample, ResourceWatcher};
 use crate::runtime::{
     CallDefaults, CallEvent, CallParams, Closed, LoadOptions, Runtime, RuntimeError, SessionReport,
@@ -335,6 +336,33 @@ const DOWNLOAD_HINT: &str = "owner/name:file.gguf or a Hugging Face link";
 /// The height of one row of the dropdown of the models.
 const LIBRARY_ROW_HEIGHT: f32 = 30.0;
 
+/// The choices of the dropdown of the recovery.
+///
+/// The numbers are the ones an unattended run asks for: a few tries, and no
+/// cap for a run nobody watches.
+const RECOVER_CHOICES: [Retries; 6] = [
+    Retries::Off,
+    Retries::Times(1),
+    Retries::Times(2),
+    Retries::Times(3),
+    Retries::Times(5),
+    Retries::Always,
+];
+
+/// The width of the dropdown of the recovery.
+const RECOVER_WIDTH: f32 = 150.0;
+
+/// The width the window of the options wraps its text at.
+///
+/// The window is not resizable: a sentence that is not wrapped would make it
+/// as wide as the sentence is long.
+const OPTIONS_WIDTH: f32 = 340.0;
+
+/// What the dropdown of the recovery shows.
+fn recover_label(retries: Retries) -> String {
+    format!("Recover: {}", retries.describe())
+}
+
 /// How many rows of the dropdown of the models are shown before it scrolls.
 ///
 /// Every model of an ordinary folder is shown at once. A folder of hundreds of
@@ -633,6 +661,13 @@ pub struct BarracudaApp {
     started: bool,
     /// Whether the About window is open.
     about_open: bool,
+    /// Whether the window of the options of a run is open.
+    ///
+    /// The options of a run -- what the window does when it opens, and what
+    /// happens when a session fails -- are in a window of their own: the row
+    /// of the model is full at the size the window opens with, and a control
+    /// there would take the field a model reference is typed in away.
+    options_open: bool,
     /// The last thing that went wrong, shown to the user.
     notice: Option<String>,
     /// The size of the window, as it was last painted.
@@ -646,6 +681,13 @@ pub struct BarracudaApp {
     sample: Option<ResourceSample>,
     /// Whether the thread that wakes the window for new events was started.
     notifier: bool,
+    /// The session whose failure is watched, when the settings ask for the
+    /// model to be loaded again.
+    recovery: Option<Supervisor>,
+    /// The last load the user asked for: the reference, what it was asked for
+    /// and the session it started. A change of the number of retries arms the
+    /// recovery of that session, and a load of another model replaces it.
+    last_load: Option<(String, LoadOptions, TraceId)>,
 }
 
 impl BarracudaApp {
@@ -795,12 +837,15 @@ impl BarracudaApp {
             // The About panel is opened by the button of the top bar: a
             // window that opens on every start covers the work.
             about_open: false,
+            options_open: false,
             notice: None,
             window: None,
             resources: None,
             watched: None,
             sample: None,
             notifier: false,
+            recovery: None,
+            last_load: None,
         };
         app.tabs.push(Tab::new(TabKind::Endpoints, TraceId(0)));
         app.tabs.push(Tab::new(TabKind::Client, TraceId(0)));
@@ -831,6 +876,11 @@ impl BarracudaApp {
         if let Some(index) = self.index_of(handle.id()) {
             self.selected = index;
         }
+        // A load the user asked for ends the watch of the session that was
+        // loaded before: the user is in charge of what runs now.
+        self.recovery = None;
+        self.last_load = Some((spec.to_string(), options, handle.id()));
+        self.arm_recovery();
         self.remember_model(spec);
         self.remember_load_settings(spec, options);
         // The session was loaded with the values of the calls, so they are
@@ -949,8 +999,16 @@ impl BarracudaApp {
     /// device; the trace stays, so the log of the session can still be read and
     /// its row can still be deleted.
     fn unload_model(&mut self) {
+        // The user took the model out: nothing is loaded again on its own, and
+        // a reload that was waiting is dropped.
+        let watched = self.recovery.take().is_some();
+        self.last_load = None;
         let Some(id) = self.loaded_session() else {
-            self.notice = Some("no model is loaded".to_string());
+            self.notice = Some(if watched {
+                "no model is loaded, and the model will not be loaded again".to_string()
+            } else {
+                "no model is loaded".to_string()
+            });
             return;
         };
         match self.runtime.unload(id) {
@@ -1488,6 +1546,74 @@ impl BarracudaApp {
         self.save_settings();
     }
 
+    /// How many times a model may be loaded again when its session fails.
+    fn recover_retries(&self) -> Retries {
+        crate::persist::retries_of(&self.settings)
+    }
+
+    /// Sets how many times a model may be loaded again when its session fails.
+    ///
+    /// The choice is written at once and it takes effect at once: a session
+    /// that is watched keeps its attempts and gets the new budget, and a
+    /// session that was not watched is watched from now on.
+    fn set_recover_retries(&mut self, retries: Retries) {
+        self.settings.recover_retries = retries.to_number();
+        self.save_settings();
+        self.arm_recovery();
+    }
+
+    /// Watches the session of the last load, with the budget the settings
+    /// hold.
+    ///
+    /// Nothing is watched when the settings ask for no recovery, and nothing
+    /// is watched when no load was asked for. A session that is watched keeps
+    /// its count of attempts: only the budget changes.
+    fn arm_recovery(&mut self) {
+        let retries = self.recover_retries();
+        if retries == Retries::Off {
+            self.recovery = None;
+            return;
+        }
+        if let Some(supervisor) = &mut self.recovery {
+            supervisor.set_retries(retries);
+            return;
+        }
+        let Some((spec, options, id)) = self.last_load.clone() else {
+            return;
+        };
+        if self.runtime.report(id).is_none() {
+            return;
+        }
+        self.recovery = Some(Supervisor::new(spec, options, retries, id));
+    }
+
+    /// Looks at the session that is watched and loads its model again when it
+    /// failed.
+    fn tick_recovery(&mut self) {
+        self.tick_recovery_at(std::time::Instant::now());
+    }
+
+    /// The tick of the recovery, at a moment the caller names.
+    fn tick_recovery_at(&mut self, now: std::time::Instant) {
+        let tick = match &mut self.recovery {
+            Some(supervisor) => supervisor.tick_at(&self.runtime, now),
+            None => return,
+        };
+        match tick {
+            Tick::Idle => {}
+            Tick::Reloaded { attempt, session } => {
+                self.ensure_tab(session);
+                self.notice = Some(format!(
+                    "the session failed, so the model was loaded again (attempt {attempt})"
+                ));
+            }
+            Tick::Stopped(stop) => {
+                self.notice = Some(stop.reason());
+                self.recovery = None;
+            }
+        }
+    }
+
     /// Keeps the model that is ready as the model that ran last, so a run that
     /// starts on its own starts with it.
     fn note_running_model(&mut self) {
@@ -1876,6 +2002,7 @@ impl BarracudaApp {
         let mut remove: Option<String> = None;
         let mut theme = self.theme;
         let mut about_open = self.about_open;
+        let mut options_open = self.options_open;
         let mut run_open = self.run_open;
         let palette = theme::palette(self.theme);
         let (state, state_colour) = self.state_pill();
@@ -1920,6 +2047,20 @@ impl BarracudaApp {
                     }
                     if ui.button("Run").clicked() {
                         run_open = true;
+                    }
+                    // The options of a run are in a window of their own: the
+                    // row of the model is full at the size the window opens
+                    // with, and a control there would take the field a model
+                    // reference is typed in away.
+                    if ui
+                        .button("Options")
+                        .on_hover_text(
+                            "What the window does when it opens, and what happens when a session \
+                             fails",
+                        )
+                        .clicked()
+                    {
+                        options_open = true;
                     }
                     egui::ComboBox::from_id_salt("theme")
                         .selected_text(theme.name())
@@ -1972,20 +2113,6 @@ impl BarracudaApp {
                 }
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
-                }
-                // The choice of loading a model when the window opens, so a
-                // run that nobody watches still starts with the model that ran
-                // last and with the settings that were saved for it.
-                let mut run_on_start = self.settings.run_on_start;
-                if ui
-                    .checkbox(&mut run_on_start, "Run on start")
-                    .on_hover_text(
-                        "Load the model that ran last, with its saved settings, when the window \
-                         opens",
-                    )
-                    .changed()
-                {
-                    self.set_run_on_start(run_on_start);
                 }
                 // A call that is running is stopped, and a model that is in
                 // memory is taken out of it. The two buttons are enabled by
@@ -2067,6 +2194,7 @@ impl BarracudaApp {
 
         self.theme = theme;
         self.about_open = about_open;
+        self.options_open = options_open;
         self.run_open = run_open;
 
         // The load is issued outside the panel, so that the runtime is not
@@ -2089,6 +2217,79 @@ impl BarracudaApp {
         if let Some(reference) = remove {
             self.delete_model(&reference);
         }
+    }
+
+    /// The window of the options of a run: what the window does when it opens
+    /// and what happens when a session fails.
+    ///
+    /// The two choices are written the moment they change, so a window that is
+    /// closed -- or that ends any other way -- starts the next run the way the
+    /// user left it. They are in a window of their own because the row of the
+    /// model is full at the size the window opens with.
+    fn options_window(&mut self, ctx: &egui::Context) {
+        if !self.options_open {
+            return;
+        }
+        let palette = theme::palette(self.theme);
+        let mut open = self.options_open;
+
+        egui::Window::new("Options")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width(OPTIONS_WIDTH);
+                ui.label(egui::RichText::new("Start").strong());
+                let mut run_on_start = self.settings.run_on_start;
+                if ui
+                    .checkbox(&mut run_on_start, "Run on start")
+                    .on_hover_text(
+                        "Load the model that ran last, with its saved settings, when the window \
+                         opens",
+                    )
+                    .changed()
+                {
+                    self.set_run_on_start(run_on_start);
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Load the model that ran last, with the settings that were saved for \
+                             it, when the window opens. With it off the window loads nothing and \
+                             the model is loaded by hand.",
+                        )
+                        .color(palette.dim),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Recovery").strong());
+                let mut retries = self.recover_retries();
+                let before = retries;
+                egui::ComboBox::from_id_salt("recover")
+                    .width(RECOVER_WIDTH)
+                    .selected_text(recover_label(retries))
+                    .show_ui(ui, |ui| {
+                        for choice in RECOVER_CHOICES {
+                            ui.selectable_value(&mut retries, choice, recover_label(choice));
+                        }
+                    });
+                if retries != before {
+                    self.set_recover_retries(retries);
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Load the model again when its session fails, after a wait that \
+                             doubles from two seconds to a minute. A model or a setting that was \
+                             refused is never loaded again, and taking the model out ends it.",
+                        )
+                        .color(palette.dim),
+                    )
+                    .wrap(),
+                );
+            });
+
+        self.options_open = open;
     }
 
     /// The Run window: the mode and what the operating system keeps.
@@ -3082,6 +3283,11 @@ impl eframe::App for BarracudaApp {
         }
 
         let changed = self.poll();
+        // A worker that ended without a word leaves a session that reads as a
+        // load that is still running for ever: it is marked here, so the
+        // window shows the failure whether or not the model is loaded again.
+        self.runtime.note_dead_workers();
+        self.tick_recovery();
         // The machine is measured for the stats panel, whether or not a trace
         // has anything new: what the model uses must be visible at all times.
         let measured = self.poll_resources();
@@ -3094,6 +3300,7 @@ impl eframe::App for BarracudaApp {
         self.side_panel(ctx);
         self.central_panel(ctx);
         self.run_window(ctx);
+        self.options_window(ctx);
         let base_url = self.base_url();
         let mut about_open = self.about_open;
         about::window(ctx, &mut about_open, base_url);
@@ -3160,6 +3367,7 @@ mod tests {
     use crate::choices::{self, Facts};
     use crate::endpoint_client;
     use crate::persist::Settings;
+    use crate::recovery::Retries;
     use crate::runtime::{
         CallEvent, CallParams, LoadOptions, Runtime, SessionReport, StopReason, UNTIL_CONTEXT_FULL,
     };
@@ -3169,6 +3377,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
     use std::sync::Arc;
+    use trace::TraceId;
 
     #[test]
     fn the_smallest_window_leaves_room_for_every_row_of_a_trace() {
@@ -3738,6 +3947,7 @@ mod tests {
             generated_tokens: 0,
             last_call: None,
             last_stop: None,
+            engine_failures: 0,
             detection: None,
         }
     }
@@ -4242,6 +4452,255 @@ mod tests {
             },
             |ctx| app.top_panel(ctx),
         );
+    }
+
+    /// The window of the options paints, with the choice of running on start
+    /// and the number of retries in it.
+    #[test]
+    fn the_window_of_the_options_paints() {
+        let (_runtime, mut app) = window();
+        app.options_open = true;
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, app.theme);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 1024.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.options_window(ctx),
+        );
+        // Painting the window changes nothing: the choices are written when
+        // they are made, and not by a frame.
+        assert!(!app.settings.run_on_start);
+        assert_eq!(app.recover_retries(), Retries::Off);
+        assert!(app.options_open, "the window stays open");
+    }
+
+    /// A model reference that names a file of this machine that is not there.
+    /// A load of it fails at once, without a network.
+    fn missing_model(dir: &std::path::Path) -> String {
+        dir.join("missing-model.gguf")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A session whose worker ended without a word, watched by the window.
+    fn watched_dead_session(runtime: &Arc<Runtime>, app: &mut BarracudaApp, spec: &str) -> TraceId {
+        let id = runtime.registry().start_trace(spec).id();
+        runtime.session_whose_worker_ended(id, spec, |_| {});
+        app.last_load = Some((spec.to_string(), LoadOptions::default(), id));
+        app.arm_recovery();
+        id
+    }
+
+    /// The window watches the session it loads when the settings ask for the
+    /// model to be loaded again, and watches nothing when they do not.
+    #[test]
+    fn a_window_watches_the_session_it_loads_only_when_it_was_asked_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = missing_model(dir.path());
+
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.load(&spec);
+        assert!(
+            app.recovery.is_none(),
+            "nothing is watched while the settings ask for no recovery"
+        );
+        runtime.shutdown();
+
+        let settings = Settings {
+            recover_retries: 2,
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        app.load(&spec);
+        let watched = app
+            .recovery
+            .as_ref()
+            .expect("the session of the load is watched")
+            .session();
+        assert!(
+            runtime.report(watched).is_some(),
+            "the session that was loaded is the one that is watched"
+        );
+        assert_eq!(app.recover_retries(), Retries::Times(2));
+        runtime.shutdown();
+    }
+
+    /// A session whose worker ended without a word is loaded again by the
+    /// window: the new session has a tab of its own and the window says so.
+    #[test]
+    fn a_window_loads_a_failed_model_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            recover_retries: 2,
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let spec = missing_model(dir.path());
+        let id = watched_dead_session(&runtime, &mut app, &spec);
+
+        let now = std::time::Instant::now();
+        app.tick_recovery_at(now);
+        assert!(
+            app.recovery.as_ref().is_some_and(|s| s.session() == id),
+            "nothing is loaded again before the wait is over"
+        );
+
+        app.tick_recovery_at(now + std::time::Duration::from_secs(2));
+
+        let watched = app
+            .recovery
+            .as_ref()
+            .expect("the window watches the new session")
+            .session();
+        assert_ne!(watched, id, "a new session holds the model");
+        assert!(
+            app.index_of(watched).is_some(),
+            "the session that was loaded again has a tab of its own"
+        );
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("loaded again"), "{notice}");
+        assert!(notice.contains("attempt 1"), "{notice}");
+        runtime.shutdown();
+    }
+
+    /// A model that is not there is refused before anything is opened, so the
+    /// window stops instead of loading it again and again.
+    #[test]
+    fn a_window_stops_when_the_model_cannot_be_loaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            recover_retries: 5,
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let spec = missing_model(dir.path());
+        watched_dead_session(&runtime, &mut app, &spec);
+
+        let now = std::time::Instant::now();
+        app.tick_recovery_at(now);
+        app.tick_recovery_at(now + std::time::Duration::from_secs(2));
+        let watched = app
+            .recovery
+            .as_ref()
+            .expect("the window watches the new session")
+            .session();
+
+        // The load of a file that is not there fails at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while runtime
+            .report(watched)
+            .and_then(|report| report.failure)
+            .is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        app.tick_recovery_at(std::time::Instant::now());
+
+        assert!(
+            app.recovery.is_none(),
+            "the window stopped watching: a model that is not there is not loaded again"
+        );
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("not loaded again"), "{notice}");
+        runtime.shutdown();
+    }
+
+    /// The number of retries is written the moment it changes, and it takes
+    /// effect at once: a session that was not watched is watched, and a
+    /// session that was watched is left when the number goes to none.
+    #[test]
+    fn the_number_of_retries_is_kept_the_moment_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = missing_model(dir.path());
+        let (runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.load(&spec);
+        assert!(app.recovery.is_none());
+
+        app.set_recover_retries(Retries::Times(3));
+
+        assert!(
+            app.recovery.is_some(),
+            "the session of the last load is watched from now on"
+        );
+        let written = Settings::load(&app.settings_path).expect("the settings are read");
+        assert_eq!(written.recover_retries, 3);
+
+        app.set_recover_retries(Retries::Off);
+
+        assert!(app.recovery.is_none(), "no recovery, nothing is watched");
+        assert_eq!(app.settings.recover_retries, 0);
+        runtime.shutdown();
+    }
+
+    /// A load the user asks for replaces the watch: the session that is
+    /// watched is the one that was loaded last, never the one before it.
+    #[test]
+    fn a_load_the_user_asks_for_replaces_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            recover_retries: 2,
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        app.load(&missing_model(dir.path()));
+        let first = app
+            .recovery
+            .as_ref()
+            .expect("the first load is watched")
+            .session();
+
+        let second_spec = dir
+            .path()
+            .join("other-missing-model.gguf")
+            .to_string_lossy()
+            .into_owned();
+        app.load(&second_spec);
+
+        let second = app
+            .recovery
+            .as_ref()
+            .expect("the second load is watched")
+            .session();
+        assert_ne!(
+            second, first,
+            "the session of the first load is not watched"
+        );
+        assert_eq!(
+            second,
+            app.last_load.as_ref().map(|load| load.2).unwrap(),
+            "the session of the last load is the one that is watched"
+        );
+        runtime.shutdown();
+    }
+
+    /// The user taking the model out ends the recovery: nothing is loaded
+    /// again on its own, and a reload that was waiting is dropped.
+    #[test]
+    fn taking_the_model_out_ends_the_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            recover_retries: 2,
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let spec = missing_model(dir.path());
+        watched_dead_session(&runtime, &mut app, &spec);
+        assert!(app.recovery.is_some());
+
+        app.unload_model();
+
+        assert!(app.recovery.is_none(), "the user ended it");
+        assert!(app.last_load.is_none());
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("not be loaded again"), "{notice}");
+        runtime.shutdown();
     }
 
     /// A pair the fields hold that cannot be honoured is refused by the load,

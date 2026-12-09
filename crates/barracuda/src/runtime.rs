@@ -388,6 +388,11 @@ pub struct SessionReport {
     pub last_call: Option<CallTimings>,
     /// Why the last call ended, when it ran.
     pub last_stop: Option<StopReason>,
+    /// How many calls of this session ended because the engine failed.
+    ///
+    /// A call that was refused -- a request that does not fit -- is not one of
+    /// them: the session is healthy and the request was the problem.
+    pub engine_failures: u64,
     /// What the detector found in the model file: the architecture, the kind
     /// of model, the facts around it, and whether this build can run it.
     pub detection: Option<Detection>,
@@ -417,6 +422,7 @@ impl SessionReport {
             generated_tokens: 0,
             last_call: None,
             last_stop: None,
+            engine_failures: 0,
             detection: None,
         }
     }
@@ -906,6 +912,65 @@ impl Runtime {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Marks the sessions whose worker ended without saying why.
+    ///
+    /// A worker that panics takes its thread with it and writes nothing, so
+    /// such a session reads as a load that is still running for ever, and the
+    /// endpoint answers that no model is loaded. The session is marked failed
+    /// with the reason, and its state is set back to idle: a worker that is
+    /// gone is not running anything, so the session can be unloaded and what
+    /// it held can be released.
+    ///
+    /// A session that is ready, that already failed, or that stopped at the
+    /// acquisition is left alone: those workers ended on purpose.
+    ///
+    /// The ids that were marked are returned, newest first.
+    pub fn note_dead_workers(&self) -> Vec<TraceId> {
+        let mut dead: Vec<(TraceId, String)> = Vec::new();
+        {
+            let sessions = self.lock();
+            for (id, session) in sessions.iter() {
+                let finished = session
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.is_finished());
+                if !finished {
+                    continue;
+                }
+                let report = self.report_of(session);
+                if report.ready || report.failure.is_some() || report.acquired {
+                    continue;
+                }
+                dead.push((*id, report.model_ref.clone()));
+            }
+        }
+        let mut marked = Vec::with_capacity(dead.len());
+        for (id, model_ref) in dead {
+            let sessions = self.lock();
+            let Some(session) = sessions.get(&id) else {
+                continue;
+            };
+            let reason = "the worker of this session ended without saying why";
+            match session.report.lock() {
+                Ok(mut report) => {
+                    report.failure = Some(reason.to_string());
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().failure = Some(reason.to_string());
+                }
+            }
+            session.state.store(IDLE, Ordering::SeqCst);
+            if let Some(handle) = self.registry.handle(id) {
+                handle.emit(EventKind::Note {
+                    text: format!("{model_ref}: {reason}"),
+                });
+            }
+            marked.push(id);
+        }
+        marked.sort_by(|a, b| b.cmp(a));
+        marked
     }
 
     /// Stops every worker and waits for it.
@@ -1610,6 +1675,10 @@ impl Worker {
                         call_id,
                         reason: reason.clone(),
                     });
+                    // The engine failed while the call ran: the session may
+                    // not be usable any more, and the count is what tells a
+                    // reader of the report that it was not the request.
+                    self.record(|report| report.engine_failures += 1);
                     if let Some(sink) = sink {
                         let _ = sink.send(CallEvent::Failed(reason.clone()));
                     }
@@ -2198,6 +2267,43 @@ fn draw_seed() -> u64 {
         .unwrap_or(0)
 }
 
+/// The seam the tests of the recovery policy build a dead session with.
+///
+/// It is not part of the product: a session whose worker ended without saying
+/// why cannot be made by loading a model, so a test that wants one has to be
+/// given one.
+#[cfg(test)]
+impl Runtime {
+    /// A session whose worker has already ended, and that said nothing about
+    /// it. The state is the one of a call that was running when the worker
+    /// went away, which is the case that matters: such a session could not be
+    /// unloaded before.
+    pub(crate) fn session_whose_worker_ended(
+        &self,
+        id: TraceId,
+        model_ref: &str,
+        shape: impl FnOnce(&mut SessionReport),
+    ) {
+        let thread = std::thread::spawn(|| {});
+        while !thread.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut report = SessionReport::new(id, model_ref);
+        shape(&mut report);
+        let (sender, _receiver) = channel();
+        self.lock().insert(
+            id,
+            Session {
+                sender,
+                state: Arc::new(AtomicU8::new(BUSY)),
+                stop: Arc::new(AtomicBool::new(false)),
+                thread: Some(thread),
+                report: Arc::new(Mutex::new(report)),
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2205,8 +2311,105 @@ mod tests {
         CallParams, LoadOptions, ResolvedParams, SessionReport, StopReason, DEFAULT_MAX_TOKENS,
         DEFAULT_TEMPERATURE, DEFAULT_TOP_K, DEFAULT_TOP_P, UNTIL_CONTEXT_FULL,
     };
+    use super::{EventKind, Runtime, Session, BUSY};
     use crate::tuning::ATTENTION_POSITION_CAP;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
     use trace::TraceId;
+
+    /// A worker that ends without a word leaves a session that reads as a
+    /// load that is still running for ever. It is marked failed, and its state
+    /// is idle so what it held can be released.
+    #[test]
+    fn a_worker_that_ends_without_a_word_is_a_failed_session() {
+        let runtime = Runtime::new();
+        let handle = runtime.registry().start_trace("owner/name:model.gguf");
+        let id = handle.id();
+        runtime.session_whose_worker_ended(id, "owner/name:model.gguf", |_| {});
+
+        let marked = runtime.note_dead_workers();
+
+        assert_eq!(marked, vec![id]);
+        let report = runtime.report(id).expect("the session is known");
+        assert!(
+            report.failure.is_some(),
+            "the session says why it is not running"
+        );
+        assert!(
+            !runtime.busy(id),
+            "a worker that is gone is not running anything"
+        );
+        let events = runtime.registry().events_since(id, 0);
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Note { text } if text.contains("ended without saying why")
+            )),
+            "the trace says it too: {events:?}"
+        );
+    }
+
+    /// A session that is ready, that already failed, or that stopped at the
+    /// acquisition ended on purpose: it is left alone.
+    #[test]
+    fn a_session_that_ended_on_purpose_is_left_alone() {
+        let runtime = Runtime::new();
+        let ready = runtime.registry().start_trace("ready").id();
+        runtime.session_whose_worker_ended(ready, "ready", |report| report.ready = true);
+        let failed = runtime.registry().start_trace("failed").id();
+        runtime.session_whose_worker_ended(failed, "failed", |report| {
+            report.failure = Some("the load was refused".to_string())
+        });
+        let acquired = runtime.registry().start_trace("acquired").id();
+        runtime.session_whose_worker_ended(acquired, "acquired", |report| report.acquired = true);
+
+        let marked = runtime.note_dead_workers();
+
+        assert!(marked.is_empty(), "nothing was marked: {marked:?}");
+        assert!(runtime.report(ready).expect("ready").failure.is_none());
+        assert!(runtime
+            .report(acquired)
+            .expect("acquired")
+            .failure
+            .is_none());
+    }
+
+    /// A session whose worker is still alive is left alone.
+    #[test]
+    fn a_session_whose_worker_is_alive_is_left_alone() {
+        let runtime = Runtime::new();
+        let handle = runtime.registry().start_trace("owner/name:model.gguf");
+        let id = handle.id();
+        let (sender, receiver) = channel::<super::Command>();
+        // A worker that waits for a command and never gets one: it ends when
+        // the sender is dropped at the end of the test.
+        let thread = std::thread::spawn(move || {
+            let _ = receiver.recv();
+        });
+        runtime.lock().insert(
+            id,
+            Session {
+                sender,
+                state: Arc::new(AtomicU8::new(BUSY)),
+                stop: Arc::new(AtomicBool::new(false)),
+                thread: Some(thread),
+                report: Arc::new(Mutex::new(SessionReport::new(id, "owner/name:model.gguf"))),
+            },
+        );
+
+        let marked = runtime.note_dead_workers();
+
+        assert!(marked.is_empty(), "nothing was marked: {marked:?}");
+        assert!(
+            runtime
+                .report(id)
+                .expect("the session is known")
+                .failure
+                .is_none(),
+            "a worker that is alive is not a failure"
+        );
+    }
 
     #[test]
     fn the_number_of_a_budget_is_the_one_llama_cpp_writes() {

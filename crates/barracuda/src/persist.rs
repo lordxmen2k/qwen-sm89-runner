@@ -61,6 +61,13 @@ pub struct Settings {
     /// The model that ran last, so a run that starts on its own starts with
     /// the model the user was really running.
     pub last_running_model: Option<String>,
+    /// How many times a model may be loaded again when its session fails.
+    ///
+    /// It is written the way a budget is: `0` is no recovery at all, `-1` is
+    /// no cap, and any other number is that many retries. A number that is
+    /// not a number of retries is read as `0`, and the window shows what is
+    /// in force.
+    pub recover_retries: i64,
 }
 
 /// How many models keep the settings of their last load.
@@ -119,6 +126,7 @@ impl Default for Settings {
             model_settings: Vec::new(),
             run_on_start: false,
             last_running_model: None,
+            recover_retries: 0,
         }
     }
 }
@@ -144,6 +152,15 @@ pub fn model_to_run(settings: &Settings) -> String {
         .last_running_model
         .clone()
         .unwrap_or_else(|| startup_model(settings))
+}
+
+/// How many times a model may be loaded again when its session fails.
+///
+/// A number the settings hold that is not a number of retries is read as no
+/// recovery at all: the product never guesses a budget the user did not write.
+pub fn retries_of(settings: &Settings) -> crate::recovery::Retries {
+    crate::recovery::Retries::from_number(settings.recover_retries)
+        .unwrap_or(crate::recovery::Retries::Off)
 }
 
 /// What the settings ask of the load of a model.
@@ -524,6 +541,10 @@ impl Settings {
                     None => JsonValue::Null,
                 },
             ),
+            (
+                "recover_retries".to_string(),
+                JsonValue::Number(self.recover_retries as f64),
+            ),
         ])
     }
 
@@ -613,6 +634,7 @@ impl Settings {
         let model_settings = model_settings_from_json(value, path)?;
         let run_on_start = optional_bool(value, "run_on_start")?.unwrap_or(false);
         let last_running_model = optional_string(value, "last_running_model")?;
+        let recover_retries = optional_whole(value, "recover_retries", path)?.unwrap_or(0);
 
         Ok(Settings {
             theme,
@@ -628,6 +650,7 @@ impl Settings {
             model_settings,
             run_on_start,
             last_running_model,
+            recover_retries,
         })
     }
 }
@@ -760,6 +783,25 @@ fn optional_float(value: &JsonValue, key: &str, path: &Path) -> Result<Option<f3
         )));
     }
     Ok(Some(number as f32))
+}
+
+/// A member that is a whole number, negative or not, when it is there.
+///
+/// A number that is not whole, or that this product cannot hold, is refused:
+/// a setting that says something else is never quietly turned into another.
+fn optional_whole(value: &JsonValue, key: &str, path: &Path) -> Result<Option<i64>, PersistError> {
+    let Some(number) = optional_number(value, key)? else {
+        return Ok(None);
+    };
+    // Every whole number a double holds exactly.
+    const LARGEST: f64 = 9_007_199_254_740_992.0;
+    if !number.is_finite() || number.fract() != 0.0 || number.abs() > LARGEST {
+        return Err(PersistError::new(format!(
+            "{}: the setting {key:?} is not a whole number",
+            path.display()
+        )));
+    }
+    Ok(Some(number as i64))
 }
 
 /// A member that is a whole number of bytes, when it is there.
@@ -1413,6 +1455,61 @@ mod tests {
 
         assert!(!read.run_on_start);
         assert_eq!(read.last_running_model, None);
+        assert_eq!(read.recover_retries, 0, "no recovery is the default");
+    }
+
+    /// The number of retries is written and read back, and it is read as the
+    /// policy the product knows.
+    #[test]
+    fn the_number_of_retries_is_written_and_read_back() {
+        use crate::recovery::Retries;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            recover_retries: 3,
+            ..Settings::default()
+        };
+
+        settings.save(&path).expect("the settings are written");
+
+        let read = Settings::load(&path).expect("the settings are read");
+        assert_eq!(read.recover_retries, 3);
+        assert_eq!(retries_of(&read), Retries::Times(3));
+
+        // The two ends of the range: nothing at all, and no cap.
+        assert_eq!(retries_of(&Settings::default()), Retries::Off);
+        assert_eq!(
+            retries_of(&Settings {
+                recover_retries: -1,
+                ..Settings::default()
+            }),
+            Retries::Always
+        );
+        // A number that is not a number of retries is read as no recovery.
+        assert_eq!(
+            retries_of(&Settings {
+                recover_retries: -7,
+                ..Settings::default()
+            }),
+            Retries::Off
+        );
+    }
+
+    /// A number of retries that is not a whole number is refused: the file is
+    /// reported, not quietly read as something the user did not write.
+    #[test]
+    fn a_number_of_retries_that_is_not_whole_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\n  \"recover_retries\": 2.5\n}").unwrap();
+
+        let reason = Settings::load(&path)
+            .expect_err("the file is not read")
+            .to_string();
+
+        assert!(reason.contains("recover_retries"), "{reason}");
+        assert!(reason.contains("whole number"), "{reason}");
     }
 
     #[test]

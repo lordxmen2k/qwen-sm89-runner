@@ -792,6 +792,7 @@ fn session_with_one_call() -> SessionReport {
             total_ms: 8191.5,
         }),
         last_stop: Some(StopReason::Length),
+        engine_failures: 0,
         detection: None,
     }
 }
