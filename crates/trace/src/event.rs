@@ -110,6 +110,18 @@ pub enum EventKind {
     DownloadStarted { url: String, total_bytes: Option<u64> },
     DownloadProgress { received_bytes: u64, total_bytes: Option<u64> },
     DownloadFinished { path: String, bytes: u64, digest_checked: bool },
+    /// The model the trace was asked for is on this machine, and the trace
+    /// stops there: no model was opened.
+    ///
+    /// `transferred` tells a transfer that was made from a file that was
+    /// already here, so a reader of a trace never sees a download that did not
+    /// happen.
+    AcquisitionFinished {
+        path: String,
+        bytes: u64,
+        transferred: bool,
+        digest_checked: bool,
+    },
     OpenStarted { path: String },
     /// What the detector found in the model file.
     ///

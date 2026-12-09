@@ -172,8 +172,7 @@ fn shard_number(stem: &str) -> Option<u32> {
 /// this machine is shown by the reference itself, because the path alone
 /// would not say where it comes from.
 ///
-/// The extension is left out of a name: the reference field beside the
-/// dropdown already carries it, and a row that repeats it says nothing.
+/// The extension is left out of a name: a row that repeats it says nothing.
 fn label_of(reference: &str, path: Option<&Path>, on_disk: bool, dir: &Path) -> String {
     if !on_disk {
         return reference.to_string();

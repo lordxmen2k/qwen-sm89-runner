@@ -352,6 +352,11 @@ pub struct SessionReport {
     pub ready: bool,
     /// Why the load failed, when it failed.
     pub failure: Option<String>,
+    /// Whether the session stopped at the acquisition: the model is on this
+    /// machine and nothing was opened. A download is such a session, and it is
+    /// over when the model is there, so it must not read as a load that is
+    /// still running.
+    pub acquired: bool,
     /// When the session started.
     pub started_at: Option<SystemTime>,
     /// When the engine became ready.
@@ -388,6 +393,7 @@ impl SessionReport {
             device_bytes: None,
             ready: false,
             failure: None,
+            acquired: false,
             started_at: Some(SystemTime::now()),
             ready_at: None,
             calibration: None,
@@ -551,6 +557,7 @@ impl Runtime {
             models_dir: self.models_dir(),
             spec: spec.to_string(),
             options,
+            download_only: false,
         };
         match std::thread::Builder::new()
             .name("barracuda-session".to_string())
@@ -582,6 +589,54 @@ impl Runtime {
     /// the result.
     pub fn call(&self, id: TraceId, prompt: &str, params: CallParams) -> Result<(), RuntimeError> {
         self.queue(id, prompt, params, None)
+    }
+
+    /// Starts a download of a model reference and returns its trace.
+    ///
+    /// The worker fetches the model when it is not on this machine and stops
+    /// there: nothing is opened, planned or moved onto a device. A model that
+    /// is already on this machine is never fetched again, and the trace says
+    /// which of the two happened. The caller does not wait for the worker; the
+    /// progress of the transfer is in the trace.
+    pub fn download(&self, spec: &str) -> TraceHandle {
+        let handle = self.registry.start_trace(spec);
+        let (sender, receiver) = channel::<Command>();
+        let state = Arc::new(AtomicU8::new(IDLE));
+        let report = Arc::new(Mutex::new(SessionReport::new(handle.id(), spec)));
+        let worker = Worker {
+            handle: handle.clone(),
+            receiver,
+            state: Arc::clone(&state),
+            report: Arc::clone(&report),
+            policy: self.policy,
+            reserve: self.reserve(),
+            models_dir: self.models_dir(),
+            spec: spec.to_string(),
+            options: LoadOptions::default(),
+            download_only: true,
+        };
+        match std::thread::Builder::new()
+            .name("barracuda-download".to_string())
+            .spawn(move || worker.run())
+        {
+            Ok(thread) => {
+                self.lock().insert(
+                    handle.id(),
+                    Session {
+                        sender,
+                        state,
+                        thread: Some(thread),
+                        report,
+                    },
+                );
+            }
+            Err(e) => {
+                handle.emit(EventKind::ResolveRefused {
+                    reason: format!("cannot start the worker thread: {e}"),
+                });
+            }
+        }
+        handle
     }
 
     /// Asks the worker of a session to run a call and to report what it
@@ -818,6 +873,9 @@ struct Worker {
     spec: String,
     /// What was asked for before the load.
     options: LoadOptions,
+    /// Whether this worker only acquires the model. A download opens nothing,
+    /// plans nothing and moves nothing onto a device.
+    download_only: bool,
 }
 
 /// The session a worker keeps alive between the calls.
@@ -857,6 +915,11 @@ enum CallFailure {
 impl Worker {
     /// Loads the model and then serves the commands of the interface.
     fn run(mut self) {
+        if self.download_only {
+            self.download();
+            self.state.store(IDLE, Ordering::SeqCst);
+            return;
+        }
         let mut loaded = match self.load() {
             Ok(loaded) => loaded,
             Err(LoadFailure::Unreported(reason)) => {
@@ -908,6 +971,59 @@ impl Worker {
             }
         }
         self.state.store(IDLE, Ordering::SeqCst);
+    }
+
+    /// The acquisition alone: the model is fetched when it is not on this
+    /// machine, and nothing is opened.
+    ///
+    /// The trace carries every step, so the progress of a transfer is in a log
+    /// the user can read, and the last event says that the model can be loaded.
+    fn download(&mut self) {
+        let spec = self.spec.clone();
+        self.handle.emit(EventKind::ResolveStarted {
+            model_ref: spec.clone(),
+        });
+        let resolution = match download::describe(&spec) {
+            Ok(resolution) => resolution,
+            Err(e) => {
+                let reason = e.to_string();
+                self.handle.emit(EventKind::ResolveRefused {
+                    reason: reason.clone(),
+                });
+                self.record(|report| report.failure = Some(reason));
+                return;
+            }
+        };
+        self.handle.emit(EventKind::ResolveChosen {
+            source: resolution.source,
+            file: resolution.file,
+            how: resolution.how,
+        });
+
+        // The folder is the one the job started with: a folder that changes
+        // under a download is never read by the download.
+        let policy = DestinationPolicy {
+            models_dir: self.models_dir.clone(),
+        };
+        match download::acquire(&spec, &policy, &mut NullSink, &self.handle) {
+            Ok(acquired) => {
+                let path = acquired.path.to_string_lossy().into_owned();
+                self.record(|report| {
+                    report.path = Some(path.clone());
+                    report.acquired = true;
+                });
+                self.handle.emit(EventKind::AcquisitionFinished {
+                    path,
+                    bytes: acquired.bytes,
+                    transferred: acquired.transferred,
+                    digest_checked: acquired.digest_checked,
+                });
+            }
+            Err(e) => {
+                // The acquisition already reported the reason in the trace.
+                self.record(|report| report.failure = Some(e.to_string()));
+            }
+        }
     }
 
     /// The whole load, one event per step.

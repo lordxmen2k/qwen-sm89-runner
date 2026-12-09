@@ -41,6 +41,10 @@ pub struct Acquired {
     /// Whether the digest was checked. The product never claims a check it
     /// did not make.
     pub digest_checked: bool,
+    /// Whether a transfer was made. A file that was already on this machine is
+    /// acquired without one, and the caller must be able to tell the two
+    /// apart: it may not say a model was downloaded when nothing was.
+    pub transferred: bool,
     /// Where it came from.
     pub source: SourceKind,
 }
@@ -183,6 +187,7 @@ pub fn acquire(
         path,
         bytes,
         digest_checked,
+        transferred: reporting.started,
         source: resolution.source,
     })
 }

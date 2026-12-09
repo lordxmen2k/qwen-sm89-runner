@@ -326,6 +326,12 @@ const MIN_MODEL_FIELD_WIDTH: f32 = 160.0;
 /// a load is made with, so it is narrower than the field beside it.
 const MODEL_DROPDOWN_WIDTH: f32 = 260.0;
 
+/// What the field beside Download shows while it is empty.
+///
+/// The shapes are the ones the resolver reads: a file of a Hugging Face
+/// repository, a repository, or a link to a file.
+const DOWNLOAD_HINT: &str = "owner/name:file.gguf or a Hugging Face link";
+
 /// The height of one row of the dropdown of the models.
 const LIBRARY_ROW_HEIGHT: f32 = 30.0;
 
@@ -353,6 +359,26 @@ pub fn model_field_width(available: f32, default_width: f32) -> f32 {
     let wanted = default_width * 2.0;
     let room = available.max(0.0);
     wanted.min(room).max(MIN_MODEL_FIELD_WIDTH.min(room))
+}
+
+/// What the dropdown of the models shows.
+///
+/// A model that is picked shows its name. A reference that is not in the list
+/// shows as it is, so the dropdown never says "choose a model" while the model
+/// a load is made with is a reference the list does not hold.
+fn dropdown_label(library: &[Entry], typed: &str) -> String {
+    let typed = typed.trim();
+    library
+        .iter()
+        .find(|entry| entry.reference == typed)
+        .map(|entry| entry.label.clone())
+        .unwrap_or_else(|| {
+            if typed.is_empty() {
+                "choose a model".to_string()
+            } else {
+                typed.to_string()
+            }
+        })
 }
 
 /// What the header of the model a reference names says about the two
@@ -563,8 +589,14 @@ pub struct BarracudaApp {
     selected: usize,
     /// The tabs, one per subject, in the order they were created.
     tabs: Vec<Tab>,
-    /// The model reference the user types.
+    /// The model the user picked from the dropdown.
     model_input: String,
+    /// The Hugging Face path of a model to download, as it is typed.
+    ///
+    /// This field is the only place a model that is not on this machine is
+    /// named: the dropdown offers what the folder of the models holds, and a
+    /// model joins it once the transfer is over.
+    download_input: String,
     /// The folder the models are kept in, as it is typed.
     models_dir_input: String,
     /// The endpoint of the product, as it is typed.
@@ -725,6 +757,7 @@ impl BarracudaApp {
             selected: 0,
             tabs: Vec::new(),
             model_input,
+            download_input: String::new(),
             models_dir_input,
             endpoint_input,
             library,
@@ -786,6 +819,61 @@ impl BarracudaApp {
         // run that ends any other way still starts the next one with them.
         self.save_settings();
         self.notice = None;
+    }
+
+    /// Downloads a model. A download has a trace of its own, and therefore a
+    /// tab of its own, so the progress of the transfer is in a log the user
+    /// can read and the last line says that the model can be loaded.
+    ///
+    /// A model that is already on this machine is never fetched again: the
+    /// window says where it is and starts nothing. A download is not a load,
+    /// so it does not change the model the product starts with.
+    fn download_model(&mut self, spec: &str) {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            self.notice = Some(format!(
+                "the field beside Download is empty: type {DOWNLOAD_HINT}"
+            ));
+            return;
+        }
+        let policy = crate::download::DestinationPolicy {
+            models_dir: self.runtime.models_dir(),
+        };
+        if let Ok(path) = crate::download::destination_for(spec, policy) {
+            if path.is_file() {
+                self.notice = Some(format!(
+                    "{} is already on this machine; it can be loaded",
+                    path.display()
+                ));
+                return;
+            }
+        }
+        let handle = self.runtime.download(spec);
+        self.ensure_tab(handle.id());
+        if let Some(index) = self.index_of(handle.id()) {
+            self.selected = index;
+        }
+        self.notice = Some(format!("downloading {spec}"));
+    }
+
+    /// Downloads what the field beside the Download button holds.
+    ///
+    /// The dropdown offers the models that are on this machine, so the field
+    /// beside Download is where a model that is not here yet is named. The
+    /// model the field names joins the dropdown when the transfer is over.
+    fn start_download(&mut self) {
+        let spec = self.download_input.clone();
+        self.download_model(&spec);
+    }
+
+    /// Reads the folder of the models again, so a model that was put there by
+    /// hand is offered by the dropdown.
+    fn refresh_models(&mut self) {
+        self.refresh_library();
+        self.notice = Some(format!(
+            "the list of models was read again: {} models",
+            self.library.len()
+        ));
     }
 
     /// What the fields of the section ask for of the next load.
@@ -1582,8 +1670,12 @@ impl BarracudaApp {
             ("Ready", palette.accent)
         } else if reports.iter().any(|report| report.failure.is_some()) {
             ("Failed", palette.error)
-        } else if !reports.is_empty() {
+        } else if reports.iter().any(|report| !report.acquired) {
             ("Loading", palette.warn)
+        } else if reports.iter().any(|report| report.acquired) {
+            // Nothing is loaded and nothing failed: what is left is a model
+            // that was fetched and is waiting to be loaded.
+            ("Downloaded", palette.accent)
         } else {
             ("No model", palette.dim)
         }
@@ -1593,6 +1685,8 @@ impl BarracudaApp {
     /// URL of the endpoint.
     fn top_panel(&mut self, ctx: &egui::Context) {
         let mut load: Option<String> = None;
+        let mut download = false;
+        let mut refresh = false;
         let mut remove: Option<String> = None;
         let mut theme = self.theme;
         let mut about_open = self.about_open;
@@ -1653,24 +1747,13 @@ impl BarracudaApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Model").color(palette.dim));
                 // The models that are on this machine are picked from a
-                // dropdown, so a model that is already here is never typed.
-                // The field beside it stays: a model that is not on this
-                // machine yet is named there, and it joins the list once it is
-                // downloaded.
-                let width = model_field_width(
-                    trace_tab::field_width(ui, "Load"),
-                    ui.spacing().text_edit_width,
-                );
+                // dropdown, and a row shows the name of a model: the file it is
+                // made from is not spelled out a second time.
                 let mut picked: Option<String> = None;
                 let current = self.model_input.trim().to_string();
-                let shown = self
-                    .library
-                    .iter()
-                    .find(|entry| entry.reference == current)
-                    .map(|entry| entry.label.clone())
-                    .unwrap_or_else(|| "choose a model".to_string());
+                let shown = dropdown_label(&self.library, &current);
                 egui::ComboBox::from_id_salt("model")
-                    .width(MODEL_DROPDOWN_WIDTH.min(width))
+                    .width(MODEL_DROPDOWN_WIDTH)
                     .height(library_height(self.library.len()))
                     .selected_text(shown)
                     .show_ui(ui, |ui| {
@@ -1701,16 +1784,36 @@ impl BarracudaApp {
                     let typed = self.model_input.clone();
                     self.fields_of_model(&typed);
                 }
-                let before = self.model_input.clone();
-                ui.add(egui::TextEdit::singleline(&mut self.model_input).desired_width(width));
-                if self.model_input != before {
-                    // A model that was loaded before shows what its last load
-                    // was asked for, so its values are not typed again.
-                    let typed = self.model_input.clone();
-                    self.fields_of_model(&typed);
-                }
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
+                }
+                // A model that is not on this machine is named in the field
+                // beside Download: the button fetches what that field holds,
+                // the log of the download says how it goes, and the model
+                // joins the dropdown once the transfer is over.
+                let room = ui.available_width()
+                    - trace_tab::buttons_width(ui, &["Download", "Refresh", "Delete"]);
+                let width = model_field_width(room, ui.spacing().text_edit_width);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.download_input)
+                        .desired_width(width)
+                        .hint_text(DOWNLOAD_HINT),
+                );
+                if ui
+                    .button("Download")
+                    .on_hover_text("Fetch the model named in the field beside this button")
+                    .clicked()
+                {
+                    download = true;
+                }
+                // A model that was put into the folder by hand is offered once
+                // the folder is read again.
+                if ui
+                    .button("Refresh")
+                    .on_hover_text("Read the folder of the models again")
+                    .clicked()
+                {
+                    refresh = true;
                 }
                 // A model is taken out of the list, never off the disk: the
                 // file is the copy the user paid for and it may be the only
@@ -1746,6 +1849,12 @@ impl BarracudaApp {
         // touched while the interface is borrowed.
         if let Some(spec) = load {
             self.load(&spec);
+        }
+        if download {
+            self.start_download();
+        }
+        if refresh {
+            self.refresh_models();
         }
         if let Some(reference) = remove {
             self.delete_model(&reference);
@@ -2780,11 +2889,12 @@ fn startup_model(settings: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, drop_busy_notice, library_height, model_field_width,
-        parse_context, parse_device, parse_max_tokens, parse_temperature, parse_top_p,
-        startup_model, watched_path, window_params, write_log, BarracudaApp, ChatState, ClientTurn,
-        Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, SIDEBAR_WIDTH,
-        TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        client_request, drain_one, drop_busy_notice, dropdown_label, library_height,
+        model_field_width, parse_context, parse_device, parse_max_tokens, parse_temperature,
+        parse_top_p, startup_model, watched_path, window_params, write_log, BarracudaApp,
+        ChatState, ClientTurn, Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT,
+        MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME,
+        WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::choices::{self, Facts};
@@ -3357,6 +3467,7 @@ mod tests {
             device_bytes: None,
             ready,
             failure: None,
+            acquired: false,
             started_at: None,
             ready_at: None,
             calibration: None,
@@ -4103,6 +4214,261 @@ mod tests {
             "the settings reach x = {} and the sidebar ends at x = {}",
             used.right(),
             room
+        );
+    }
+
+    /// The Download button: a model that is already on this machine is never
+    /// fetched again, and the window says so.
+    #[test]
+    fn a_model_that_is_already_on_this_machine_is_not_downloaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        let model = folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+
+        app.download_model("owner/name:tiny.gguf");
+
+        assert!(
+            runtime.registry().handles().is_empty(),
+            "nothing is fetched for a model that is already here"
+        );
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("already on this machine"),
+            "the window says the model is here: {notice}"
+        );
+        assert!(model.is_file(), "the file is untouched");
+    }
+
+    /// A reference that is not on this machine starts a job of its own, with a
+    /// trace of its own, and the job opens nothing.
+    #[test]
+    fn a_reference_that_is_not_on_this_machine_starts_a_download_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let missing = folder.join("missing.gguf");
+
+        app.download_model(&missing.to_string_lossy());
+
+        let handles = runtime.registry().handles();
+        assert_eq!(handles.len(), 1, "a download of its own is started");
+        let id = handles[0].id();
+        assert!(
+            app.index_of(id).is_some(),
+            "the download has a tab of its own, so its progress is in a log"
+        );
+        let mut events = Vec::new();
+        for _ in 0..600 {
+            events = runtime.registry().events_since(id, 0);
+            if events
+                .iter()
+                .any(|x| matches!(x.kind, trace::EventKind::ResolveRefused { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|x| matches!(x.kind, trace::EventKind::ResolveRefused { .. })),
+            "a file that is not there is refused in the trace: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|x| matches!(x.kind, trace::EventKind::OpenStarted { .. })),
+            "a download opens nothing: {events:?}"
+        );
+        runtime.close(id).ok();
+    }
+
+    /// The dropdown shows the name of the model that is picked, and the
+    /// reference itself when the list does not hold it, so the dropdown never
+    /// says "choose a model" while a model is named.
+    #[test]
+    fn the_dropdown_shows_the_model_that_is_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (_runtime, app) = window_in(dir.path(), settings);
+
+        assert_eq!(dropdown_label(&app.library, ""), "choose a model");
+        assert_eq!(dropdown_label(&app.library, "   "), "choose a model");
+        assert_eq!(
+            dropdown_label(&app.library, &app.library[0].reference),
+            "tiny",
+            "a model that is picked shows its name"
+        );
+        let typed = "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf";
+        assert_eq!(
+            dropdown_label(&app.library, typed),
+            typed,
+            "a reference the list does not hold shows as it is"
+        );
+    }
+
+    /// The Download button fetches what the field beside it holds, and never
+    /// the model the dropdown shows: a download is not a load.
+    #[test]
+    fn the_download_button_fetches_what_the_field_beside_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        let model = folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        // The dropdown holds a model that is on this machine, and the field
+        // beside Download names one that is not.
+        app.model_input = app.library[0].reference.clone();
+        let missing = folder.join("missing.gguf");
+        app.download_input = missing.to_string_lossy().into_owned();
+
+        app.start_download();
+
+        let handles = runtime.registry().handles();
+        assert_eq!(
+            handles.len(),
+            1,
+            "the field beside Download starts the download"
+        );
+        let id = handles[0].id();
+        assert!(
+            app.index_of(id).is_some(),
+            "the download has a tab of its own, so its progress is in a log"
+        );
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains(&app.download_input),
+            "the window says what it fetches: {notice}"
+        );
+        assert!(model.is_file(), "the model of the dropdown is untouched");
+        for _ in 0..600 {
+            if runtime
+                .registry()
+                .events_since(id, 0)
+                .iter()
+                .any(|x| matches!(x.kind, trace::EventKind::ResolveRefused { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        runtime.close(id).ok();
+    }
+
+    /// A model that a download put in the folder is offered by the dropdown
+    /// once the transfer is over.
+    #[test]
+    fn a_model_that_was_downloaded_joins_the_dropdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        assert!(
+            app.library.is_empty(),
+            "the folder holds no model yet: {:?}",
+            app.library
+        );
+        // The file is where a transfer lands it; the job is the acquisition
+        // of a file that is already there, which is the end of every download
+        // that does not fail.
+        let model = folder.join("fetched.gguf");
+        std::fs::write(&model, b"not really a model").unwrap();
+        let handle = runtime.download(&model.to_string_lossy());
+
+        for _ in 0..600 {
+            app.poll();
+            if app
+                .library
+                .iter()
+                .any(|entry| entry.reference.ends_with("fetched.gguf"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        assert!(
+            app.library
+                .iter()
+                .any(|entry| entry.reference.ends_with("fetched.gguf")),
+            "the model the download finished is offered by the dropdown: {:?}",
+            app.library
+        );
+        runtime.close(handle.id()).ok();
+    }
+
+    #[test]
+    fn an_empty_field_beside_download_downloads_nothing() {
+        let (runtime, mut app) = window();
+        app.model_input = "unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf".to_string();
+
+        app.start_download();
+
+        assert!(
+            runtime.registry().handles().is_empty(),
+            "nothing is started for an empty field, whatever the dropdown holds"
+        );
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("empty") && notice.contains("owner/name:file.gguf"),
+            "the window says what to type: {notice}"
+        );
+    }
+
+    /// The Refresh button: a model that was dropped into the folder by hand is
+    /// offered once the list is read again.
+    #[test]
+    fn the_list_of_models_is_read_again_when_it_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            ..Settings::default()
+        };
+        let (_runtime, mut app) = window_in(dir.path(), settings);
+        assert!(
+            app.library.is_empty(),
+            "the folder holds no model yet: {:?}",
+            app.library
+        );
+
+        std::fs::write(folder.join("dropped.gguf"), b"not really a model").unwrap();
+        app.refresh_models();
+
+        assert!(
+            app.library
+                .iter()
+                .any(|entry| entry.reference.ends_with("dropped.gguf")),
+            "the model that was dropped in is offered: {:?}",
+            app.library
+        );
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("read again"),
+            "the window says what it did: {notice}"
         );
     }
 }

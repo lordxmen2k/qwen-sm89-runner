@@ -603,15 +603,19 @@ fn stacked_heights(height: f32, gap: f32) -> (f32, f32) {
     (chat, room - chat)
 }
 
-/// The width a text field takes when a button stands beside it.
+/// The width the buttons that end a row take, with the gaps between them.
 ///
 /// A single-line field asks for the whole width of the row, which pushes the
-/// button out of a narrow panel. The field is given what is left once the
-/// button has its own width, so the button is always on the screen.
-pub(crate) fn field_width(ui: &Ui, button: &str) -> f32 {
+/// buttons out of a narrow panel. A field that stands before buttons is given
+/// what is left once every button has its own width, so the last button is
+/// always on the screen.
+pub(crate) fn buttons_width(ui: &Ui, buttons: &[&str]) -> f32 {
     let spacing = ui.spacing();
-    let button_width = text_width(ui, button) + 2.0 * spacing.button_padding.x;
-    (ui.available_width() - button_width - spacing.item_spacing.x).max(MIN_INPUT_WIDTH)
+    buttons
+        .iter()
+        .map(|button| text_width(ui, button) + 2.0 * spacing.button_padding.x)
+        .sum::<f32>()
+        + spacing.item_spacing.x * buttons.len() as f32
 }
 
 /// The height the input of the conversation takes for the rows it shows.
@@ -1507,6 +1511,7 @@ mod tests {
             device_bytes: Some(597_422_592),
             ready: true,
             failure: None,
+            acquired: false,
             started_at: None,
             ready_at: None,
             calibration: Some(crate::runtime::Calibration {

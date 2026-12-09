@@ -63,6 +63,7 @@ fn kind_tag(kind: &EventKind) -> &'static str {
         EventKind::DownloadStarted { .. } => "download_started",
         EventKind::DownloadProgress { .. } => "download_progress",
         EventKind::DownloadFinished { .. } => "download_finished",
+        EventKind::AcquisitionFinished { .. } => "acquisition_finished",
         EventKind::OpenStarted { .. } => "open_started",
         EventKind::ModelDetected { .. } => "model_detected",
         EventKind::OpenRefused { .. } => "open_refused",
@@ -125,6 +126,17 @@ fn write_fields(out: &mut String, kind: &EventKind) {
         } => {
             field_string(out, "path", path);
             field_u64(out, "bytes", *bytes);
+            field_bool(out, "digest_checked", *digest_checked);
+        }
+        EventKind::AcquisitionFinished {
+            path,
+            bytes,
+            transferred,
+            digest_checked,
+        } => {
+            field_string(out, "path", path);
+            field_u64(out, "bytes", *bytes);
+            field_bool(out, "transferred", *transferred);
             field_bool(out, "digest_checked", *digest_checked);
         }
         EventKind::OpenStarted { path } => field_string(out, "path", path),

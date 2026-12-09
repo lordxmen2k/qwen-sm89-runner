@@ -88,6 +88,12 @@ fn every_event_kind_survives_the_round_trip() {
             bytes: 100,
             digest_checked: true,
         },
+        EventKind::AcquisitionFinished {
+            path: "C:\\models\\f.gguf".into(),
+            bytes: 100,
+            transferred: false,
+            digest_checked: false,
+        },
         EventKind::OpenStarted {
             path: "C:\\models\\f.gguf".into(),
         },

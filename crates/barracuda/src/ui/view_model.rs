@@ -34,6 +34,9 @@ pub enum TraceState {
     Resolving,
     /// The model is being fetched.
     Downloading,
+    /// The model is on this machine and nothing was opened: the work of the
+    /// trace stopped at the acquisition.
+    Downloaded,
     /// The model is being opened and built.
     Loading,
     /// The engine is ready and the trace can be called.
@@ -48,6 +51,7 @@ impl TraceState {
         match self {
             TraceState::Resolving => "Resolving",
             TraceState::Downloading => "Downloading",
+            TraceState::Downloaded => "Downloaded",
             TraceState::Loading => "Loading",
             TraceState::Ready => "Ready",
             TraceState::Failed => "Failed",
@@ -297,6 +301,25 @@ pub fn describe(kind: &EventKind) -> String {
             }
             line
         }
+        EventKind::AcquisitionFinished {
+            path,
+            bytes,
+            transferred,
+            digest_checked,
+        } => {
+            // A file that was already here is not a download, and the line
+            // says so: the product never claims a transfer it did not make.
+            let mut line = if *transferred {
+                format!("downloaded {bytes} bytes to {path}")
+            } else {
+                format!("the model was already on this machine: {path} ({bytes} bytes)")
+            };
+            if *digest_checked {
+                line.push_str(", digest checked");
+            }
+            line.push_str("; the model can be loaded now");
+            line
+        }
         EventKind::OpenStarted { path } => format!("opening {path}"),
         EventKind::ModelDetected {
             architecture,
@@ -390,6 +413,7 @@ fn state_of(events: &[Event]) -> TraceState {
         match &event.kind {
             EventKind::ResolveStarted { .. } => state = TraceState::Resolving,
             EventKind::DownloadStarted { .. } => state = TraceState::Downloading,
+            EventKind::AcquisitionFinished { .. } => state = TraceState::Downloaded,
             EventKind::OpenStarted { .. } => state = TraceState::Loading,
             EventKind::EngineReady { .. } => state = TraceState::Ready,
             EventKind::ResolveRefused { .. }
@@ -649,6 +673,11 @@ pub fn session_rows(report: &SessionReport) -> Vec<(String, String)> {
             "Ready".to_string()
         } else if report.failure.is_some() {
             "Failed".to_string()
+        } else if report.acquired {
+            // The model is on this machine and nothing was opened: the work of
+            // this session stopped at the acquisition, so it is not a load
+            // that is still running.
+            "Downloaded".to_string()
         } else {
             "Loading".to_string()
         },

@@ -775,6 +775,7 @@ fn session_with_one_call() -> SessionReport {
         device_bytes: Some(597_422_592),
         ready: true,
         failure: None,
+        acquired: false,
         started_at: None,
         ready_at: None,
         calibration: None,
@@ -1050,7 +1051,107 @@ fn a_fact_that_was_not_measured_is_not_a_zero() {
 }
 
 #[test]
+fn a_session_that_stopped_at_the_acquisition_is_not_still_loading() {
+    let state_of = |report: &SessionReport| {
+        session_rows(report)
+            .iter()
+            .find(|(label, _)| label == "State")
+            .map(|(_, value)| value.clone())
+    };
+    let mut report = session_with_one_call();
+    report.ready = false;
+    report.acquired = false;
+    assert_eq!(
+        state_of(&report).as_deref(),
+        Some("Loading"),
+        "a session that has not opened its model is still loading"
+    );
+    report.acquired = true;
+    assert_eq!(
+        state_of(&report).as_deref(),
+        Some("Downloaded"),
+        "a download that is over must not read as a load that is running"
+    );
+    report.failure = Some("the transfer was refused".to_string());
+    assert_eq!(
+        state_of(&report).as_deref(),
+        Some("Failed"),
+        "a failure is a failure whatever else the session did"
+    );
+}
+
+#[test]
 fn a_reply_the_model_ended_is_not_reported_as_cut_off() {
     assert_eq!(stop_phrase(StopReason::EndOfText), "the model ended the reply");
     assert_eq!(stop_phrase(StopReason::Length), "cut off at the limit of the turn");
+}
+
+#[test]
+fn a_trace_that_stopped_at_the_acquisition_is_downloaded() {
+    let state = |events: &[Event]| summarise(trace::TraceId(1), events, 0).state;
+    assert_eq!(
+        state(&[ev(1, EventKind::DownloadStarted { url: "u".into(), total_bytes: None })]),
+        TraceState::Downloading,
+        "a transfer that is running is a download in progress"
+    );
+    assert_eq!(
+        state(&[ev(
+            1,
+            EventKind::AcquisitionFinished {
+                path: "p".into(),
+                bytes: 1,
+                transferred: true,
+                digest_checked: false,
+            }
+        )]),
+        TraceState::Downloaded,
+        "the model is on this machine and nothing was opened"
+    );
+    assert_eq!(TraceState::Downloaded.label(), "Downloaded");
+}
+
+#[test]
+fn the_line_of_an_acquisition_never_claims_a_transfer_that_did_not_happen() {
+    let text = describe(&EventKind::AcquisitionFinished {
+        path: "C:\\models\\f.gguf".into(),
+        bytes: 10,
+        transferred: true,
+        digest_checked: false,
+    });
+    assert!(text.contains("C:\\models\\f.gguf"), "{text}");
+    assert!(text.contains("loaded"), "the line says the model can be loaded: {text}");
+
+    let text = describe(&EventKind::AcquisitionFinished {
+        path: "C:\\models\\f.gguf".into(),
+        bytes: 10,
+        transferred: false,
+        digest_checked: false,
+    });
+    assert!(
+        text.contains("already on this machine"),
+        "the line says the file was here: {text}"
+    );
+    assert!(
+        !text.contains("downloaded"),
+        "nothing was downloaded, so the line must not say so: {text}"
+    );
+    assert!(text.contains("loaded"), "the line says the model can be loaded: {text}");
+}
+
+#[test]
+fn the_line_of_an_acquisition_never_claims_a_digest_that_was_not_checked() {
+    let text = describe(&EventKind::AcquisitionFinished {
+        path: "p".into(),
+        bytes: 1,
+        transferred: true,
+        digest_checked: false,
+    });
+    assert!(!text.contains("digest"), "the digest was not checked: {text}");
+    let text = describe(&EventKind::AcquisitionFinished {
+        path: "p".into(),
+        bytes: 1,
+        transferred: true,
+        digest_checked: true,
+    });
+    assert!(text.contains("digest"), "the digest was checked: {text}");
 }

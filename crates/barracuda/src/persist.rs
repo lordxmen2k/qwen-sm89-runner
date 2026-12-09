@@ -870,6 +870,12 @@ fn kind_from_json(value: &JsonValue) -> Result<EventKind, PersistError> {
             bytes: required_number(value, "bytes")? as u64,
             digest_checked: required_bool(value, "digest_checked")?,
         },
+        "acquisition_finished" => EventKind::AcquisitionFinished {
+            path: required_string(value, "path")?,
+            bytes: required_number(value, "bytes")? as u64,
+            transferred: required_bool(value, "transferred")?,
+            digest_checked: required_bool(value, "digest_checked")?,
+        },
         "open_started" => EventKind::OpenStarted {
             path: required_string(value, "path")?,
         },
