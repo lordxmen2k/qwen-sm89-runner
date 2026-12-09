@@ -616,6 +616,10 @@ pub struct BarracudaApp {
     top_p_input: String,
     /// The device of the next load, as it is typed.
     device_input: String,
+    /// The text of the five fields of the section as the product last set
+    /// them, so a value the user changed is told from a value the product
+    /// chose: only the first is written to the settings.
+    load_fields_seen: [String; 5],
     /// What the header of the model that is typed says about the two
     /// dropdowns, when the model is on this machine.
     facts: Facts,
@@ -679,12 +683,19 @@ impl BarracudaApp {
         // was never loaded: every field holds a value, so a load never waits
         // for a number.
         let remembered = crate::persist::model_settings(&settings, &model_input);
-        let context_input = remembered
-            .and_then(|entry| entry.context)
-            .map(|context| context.to_string())
-            .unwrap_or_else(|| {
+        // A model that was loaded before shows what it was asked for, and the
+        // word of a value that was left to the tuner comes back as it was: a
+        // window that asked for nothing is not a window that asked for the
+        // default.
+        let context_input = match remembered {
+            Some(entry) => entry
+                .context
+                .map(|context| context.to_string())
+                .unwrap_or_else(|| DEFAULT_CONTEXT_TEXT.to_string()),
+            None => {
                 choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string()
-            });
+            }
+        };
         let max_tokens_input = remembered
             .and_then(|entry| entry.max_tokens)
             .map(|tokens| crate::runtime::budget_to_number(tokens).to_string())
@@ -718,6 +729,15 @@ impl BarracudaApp {
             None => settings.endpoint.clone().unwrap_or_default(),
         };
         let library = library::entries(&settings.last_models, &settings.hidden_models, &models_dir);
+        // The fields start as the product set them, so the first frame writes
+        // nothing for them.
+        let load_fields_seen = [
+            context_input.trim().to_string(),
+            max_tokens_input.trim().to_string(),
+            temperature_input.trim().to_string(),
+            top_p_input.trim().to_string(),
+            device_input.trim().to_string(),
+        ];
         // The window holds no address of its own: it talks to the endpoint of
         // the product, at the address that endpoint really bound. When the
         // endpoint could not start there is no address, and the reason it could
@@ -767,6 +787,7 @@ impl BarracudaApp {
             temperature_input,
             top_p_input,
             device_input,
+            load_fields_seen,
             facts: Facts::unknown(),
             facts_for: String::new(),
             applied_calls: None,
@@ -1258,6 +1279,7 @@ impl BarracudaApp {
             self.max_tokens_input = budget.to_string();
         }
         self.clamp_budget_to_context();
+        self.note_load_fields();
     }
 
     /// Brings the budget below the context the fields ask for.
@@ -1327,16 +1349,78 @@ impl BarracudaApp {
         );
     }
 
+    /// The text of the five fields of the section, as it is typed.
+    fn load_fields(&self) -> [String; 5] {
+        [
+            self.context_input.trim().to_string(),
+            self.max_tokens_input.trim().to_string(),
+            self.temperature_input.trim().to_string(),
+            self.top_p_input.trim().to_string(),
+            self.device_input.trim().to_string(),
+        ]
+    }
+
+    /// Notes the fields as the product set them, so a value the product chose
+    /// is not written to the settings as if the user had typed it.
+    fn note_load_fields(&mut self) {
+        self.load_fields_seen = self.load_fields();
+    }
+
+    /// Keeps what the fields of the section hold, so the next run of the
+    /// product starts with it.
+    ///
+    /// A field that is not a value yet keeps what was kept for it: a text that
+    /// cannot be read is not written over a value that can. A value the load
+    /// would refuse is kept all the same -- the fields are the user's, and the
+    /// refusal belongs to the load, which says why.
+    fn remember_load_fields(&mut self) {
+        let spec = self.model_input.trim().to_string();
+        if spec.is_empty() {
+            return;
+        }
+        let kept = crate::persist::model_settings(&self.settings, &spec).cloned();
+        let context = parse_context(&self.context_input)
+            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.context));
+        let max_tokens = parse_max_tokens(&self.max_tokens_input)
+            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.max_tokens));
+        let temperature = parse_temperature(&self.temperature_input)
+            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.temperature));
+        let top_p = parse_top_p(&self.top_p_input)
+            .unwrap_or_else(|_| kept.as_ref().and_then(|entry| entry.top_p));
+        let device = match parse_device(&self.device_input) {
+            Ok(device) => device.map(|device| match device {
+                BackendChoice::Cuda => "gpu".to_string(),
+                BackendChoice::CpuRef => "cpu".to_string(),
+            }),
+            Err(_) => kept.as_ref().and_then(|entry| entry.device.clone()),
+        };
+        crate::persist::remember_model_settings(
+            &mut self.settings,
+            &spec,
+            context,
+            max_tokens,
+            temperature,
+            top_p,
+            device,
+        );
+        self.save_settings();
+    }
+
     /// Shows in the fields what was asked for of the last load of a model, and
     /// the defaults of its own file when the model was never loaded.
     fn fields_of_model(&mut self, model: &str) {
         let remembered = crate::persist::model_settings(&self.settings, model);
-        self.context_input = remembered
-            .and_then(|entry| entry.context)
-            .map(|context| context.to_string())
-            .unwrap_or_else(|| {
+        // A model that was loaded before shows what it was asked for, and the
+        // word of a value that was left to the tuner comes back as it was.
+        self.context_input = match remembered {
+            Some(entry) => entry
+                .context
+                .map(|context| context.to_string())
+                .unwrap_or_else(|| DEFAULT_CONTEXT_TEXT.to_string()),
+            None => {
                 choices::default_context(None, crate::tuning::ATTENTION_POSITION_CAP).to_string()
-            });
+            }
+        };
         self.max_tokens_input = remembered
             .and_then(|entry| entry.max_tokens)
             .map(|tokens| crate::runtime::budget_to_number(tokens).to_string())
@@ -2289,6 +2373,16 @@ impl BarracudaApp {
         if context_picked {
             // A shorter window brings the budget below it at once.
             self.clamp_budget_to_context();
+        }
+
+        // What the fields hold is kept the moment it changes, so a window that
+        // is closed -- or that ends any other way -- starts the next run with
+        // it. A value the product set in a field is not a change of the user,
+        // so it is not written.
+        let fields = self.load_fields();
+        if fields != self.load_fields_seen {
+            self.remember_load_fields();
+            self.load_fields_seen = fields;
         }
 
         // A value of a call that was picked, or that was typed and left, is
@@ -3798,6 +3892,196 @@ mod tests {
         app.max_tokens_input = "8192".to_string();
         app.clamp_budget_to_context();
         assert_eq!(app.max_tokens_input, "8192");
+    }
+
+    /// What the fields of the section hold is written the moment it changes,
+    /// so a window that is closed -- or that ends any other way -- starts the
+    /// next run of the product with it.
+    #[test]
+    fn what_the_fields_hold_is_kept_for_the_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.context_input = "12288".to_string();
+        app.max_tokens_input = "4096".to_string();
+        app.temperature_input = "0.7".to_string();
+        app.top_p_input = "0.9".to_string();
+        app.device_input = "cpu".to_string();
+
+        app.remember_load_fields();
+
+        // The next run of the product reads the file this one wrote.
+        let settings = Settings::load(&app.settings_path).expect("the settings are read");
+        let reopened = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            None,
+            settings,
+            app.settings_path.clone(),
+            None,
+        );
+        assert_eq!(reopened.context_input, "12288");
+        assert_eq!(reopened.max_tokens_input, "4096");
+        assert_eq!(reopened.temperature_input, "0.7");
+        assert_eq!(reopened.top_p_input, "0.9");
+        assert_eq!(reopened.device_input, "cpu");
+    }
+
+    /// A value the load would refuse is kept all the same: the fields are the
+    /// user's, and the refusal belongs to the load, which says why.
+    #[test]
+    fn a_value_the_load_refuses_is_kept_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.context_input = "32768".to_string();
+        app.max_tokens_input = "16384".to_string();
+
+        app.remember_load_fields();
+
+        let settings = Settings::load(&app.settings_path).expect("the settings are read");
+        let entry = crate::persist::model_settings(&settings, &app.model_input)
+            .expect("the model has an entry");
+        assert_eq!(entry.context, Some(32_768));
+        assert_eq!(entry.max_tokens, Some(16_384));
+        assert!(
+            app.load_options().is_err(),
+            "a window this build cannot load is still refused by the load"
+        );
+    }
+
+    /// A field that leaves the choice to the tuner comes back as it was: the
+    /// word is kept, and not a number the product would have chosen for it.
+    #[test]
+    fn a_field_that_leaves_the_choice_to_the_tuner_comes_back_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.context_input = "auto".to_string();
+        app.device_input = "auto".to_string();
+
+        app.remember_load_fields();
+
+        let settings = Settings::load(&app.settings_path).expect("the settings are read");
+        let reopened = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            None,
+            settings,
+            app.settings_path.clone(),
+            None,
+        );
+        assert_eq!(reopened.context_input, "auto");
+        assert_eq!(reopened.device_input, "auto");
+    }
+
+    /// A field that is not a value keeps what was kept for it: a text that
+    /// cannot be read is not written over a value that can.
+    #[test]
+    fn a_field_that_is_not_a_value_keeps_what_was_kept_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.context_input = "4096".to_string();
+        app.temperature_input = "0.3".to_string();
+        app.remember_load_fields();
+
+        app.context_input = "not a number".to_string();
+        app.temperature_input = "hot".to_string();
+        app.remember_load_fields();
+
+        let settings = Settings::load(&app.settings_path).expect("the settings are read");
+        let entry = crate::persist::model_settings(&settings, &app.model_input)
+            .expect("the model has an entry");
+        assert_eq!(entry.context, Some(4096));
+        assert_eq!(entry.temperature, Some(0.3));
+    }
+
+    /// A value the product sets in a field is not a value the user typed: the
+    /// fields are noted wherever the product sets them, so only a change the
+    /// user made is written to the settings.
+    #[test]
+    fn a_value_the_product_sets_is_not_a_change_of_the_user() {
+        let (_runtime, mut app) = window();
+        app.note_load_fields();
+        assert_eq!(
+            app.load_fields_seen,
+            app.load_fields(),
+            "the fields start as the product set them"
+        );
+
+        crate::persist::remember_model_settings(
+            &mut app.settings,
+            "owner/other:model.gguf",
+            Some(2048),
+            Some(64),
+            Some(0.5),
+            Some(0.8),
+            Some("cpu".to_string()),
+        );
+        app.fields_of_model("owner/other:model.gguf");
+        assert_eq!(
+            app.load_fields_seen,
+            app.load_fields(),
+            "the fields of a model the product chose are noted"
+        );
+
+        app.apply_facts(
+            Facts {
+                native_context: Some(4096),
+                kv_bytes_per_token: None,
+                thinks: Some(false),
+            },
+            "owner/third:model.gguf",
+        );
+        assert_eq!(
+            app.load_fields_seen,
+            app.load_fields(),
+            "the defaults of the file of a model are noted"
+        );
+    }
+
+    /// The section writes a field the user changed, so the value is in the
+    /// settings before the window can be closed.
+    #[test]
+    fn the_section_writes_a_field_the_user_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        let palette = crate::ui::theme::palette(app.theme);
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, app.theme);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1024.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("side")
+                    .exact_width(SIDEBAR_WIDTH)
+                    .show(ctx, |ui| {
+                        app.load_settings_section(ui, palette);
+                    });
+            },
+        );
+
+        // The user types a window of 12288 tokens and leaves the field.
+        app.context_input = "12288".to_string();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("side")
+                    .exact_width(SIDEBAR_WIDTH)
+                    .show(ctx, |ui| {
+                        app.load_settings_section(ui, palette);
+                    });
+            },
+        );
+
+        let settings = Settings::load(&app.settings_path).expect("the settings are read");
+        let entry = crate::persist::model_settings(&settings, &app.model_input)
+            .expect("the model has an entry");
+        assert_eq!(entry.context, Some(12_288));
     }
 
     /// A pair the fields hold that cannot be honoured is refused by the load,
