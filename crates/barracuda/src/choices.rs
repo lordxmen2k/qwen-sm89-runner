@@ -137,10 +137,12 @@ impl Choice {
 ///
 /// The ladder stops at the context the model was trained for, when it is
 /// known; a model that is not on the machine yet is offered the whole ladder,
-/// because nothing is known about it. An entry above the `cap` of this build
-/// is shown and cannot be picked, with the reason beside it. `room` is what
-/// the device has free: an entry whose cache does not fit it is warned about
-/// and still offered, because asking for a length is the decision to try it.
+/// because nothing is known about it. Every entry can be picked: the length is
+/// the decision to try it, so nothing in this dropdown is ever greyed out. An
+/// entry above the `cap` of this build is offered with what this build supports
+/// written beside it, and a load that asks for more than that is refused with
+/// the reason. `room` is what the device has free: an entry whose cache does
+/// not fit it is warned about and still offered.
 pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choice> {
     let mut out = Vec::with_capacity(CONTEXT_LADDER.len() + 2);
     out.push(Choice::of(
@@ -152,17 +154,24 @@ pub fn context_choices(facts: &Facts, room: Option<u64>, cap: usize) -> Vec<Choi
         if facts.native_context.is_some_and(|native| context > native) {
             continue;
         }
-        let note = facts
+        let estimate = facts
             .kv_bytes_per_token
             .map(|per_token| estimate(per_token.saturating_mul(context as u64), room));
-        let mut choice = Choice::of(label, Some(context.to_string()), note);
-        if context > cap {
-            choice.enabled = false;
-            choice.refusal = Some(format!(
-                "this build supports {cap} positions, so {label} cannot be loaded"
-            ));
-        }
-        out.push(choice);
+        let note = if context > cap {
+            // The entry is offered and can be picked. What this build supports
+            // is written beside it, so the length is never a mystery, and the
+            // load refuses it with the same reason.
+            let limit = format!(
+                "this build supports {cap} positions, so {label} is refused when it is loaded"
+            );
+            Some(match estimate {
+                Some(estimate) => format!("{estimate} — {limit}"),
+                None => limit,
+            })
+        } else {
+            estimate
+        };
+        out.push(Choice::of(label, Some(context.to_string()), note));
     }
     out.push(Choice::of(
         CUSTOM_LABEL,

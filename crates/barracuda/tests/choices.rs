@@ -126,22 +126,28 @@ fn a_model_whose_context_is_not_known_yet_is_offered_the_whole_ladder() {
 }
 
 #[test]
-fn an_option_above_what_this_build_supports_cannot_be_picked() {
-    // This build supports 12288 positions, so 16K and above are not offered as
-    // something to pick, and the reason is written beside them.
+fn an_option_above_what_this_build_supports_can_still_be_picked() {
+    // This build supports 12288 positions. 16K and above are still offered and
+    // can be picked: the length is the decision to try it, so nothing in this
+    // dropdown is greyed out. What the build supports is written beside them,
+    // and the load refuses them with the reason.
     let mut model = facts();
     model.native_context = Some(1_048_576);
     let choices = context_choices(&model, None, 12_288);
     assert!(entry(&choices, "8K").enabled);
     let above = entry(&choices, "16K");
-    assert!(!above.enabled);
-    assert!(
-        above
-            .refusal
-            .as_deref()
-            .is_some_and(|reason| reason.contains("12288")),
-        "{above:?}"
-    );
+    assert!(above.enabled, "{above:?}");
+    assert!(above.refusal.is_none(), "{above:?}");
+    let note = above
+        .note
+        .clone()
+        .expect("what this build supports is written beside it");
+    assert!(note.contains("12288"), "{note}");
+    // The option this build can load says nothing about the cap.
+    let note = entry(&choices, "8K").note.clone().expect("the estimate");
+    assert!(!note.contains("positions"), "{note}");
+    // Nothing in the dropdown is greyed out.
+    assert!(choices.iter().all(|choice| choice.enabled), "{choices:?}");
 }
 
 #[test]

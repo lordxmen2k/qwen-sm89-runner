@@ -3817,27 +3817,43 @@ mod tests {
         }
     }
 
-    /// Every value a dropdown offers is one the product can honour: a
-    /// threshold must never keep a good value out.
+    /// Every entry of a dropdown can be picked, and every value it writes is
+    /// answered by the product: one this build can load is accepted, and one it
+    /// cannot is refused with a reason that names the limit. A threshold must
+    /// never keep a value out of a dropdown.
     #[test]
-    fn every_value_a_dropdown_offers_is_one_the_product_accepts() {
+    fn every_value_a_dropdown_offers_can_be_picked_and_is_answered() {
         let facts = Facts::unknown();
         let cap = crate::tuning::ATTENTION_POSITION_CAP;
+        let mut refused = 0;
         for choice in choices::context_choices(&facts, None, cap) {
-            if !choice.enabled {
-                continue;
-            }
+            assert!(choice.enabled, "{choice:?} cannot be picked");
             let Some(value) = choice.value.as_deref() else {
                 continue;
             };
+            let context = parse_context(value).expect("the choice is read");
             let options = LoadOptions {
-                context: parse_context(value).expect("the choice is read"),
+                context,
                 ..LoadOptions::default()
             };
-            options
-                .refusal()
-                .unwrap_or_else(|reason| panic!("{choice:?} is refused: {reason}"));
+            match options.refusal() {
+                Ok(()) => assert!(
+                    context.is_none_or(|context| context <= cap),
+                    "{choice:?} is above what this build supports and was accepted"
+                ),
+                Err(reason) => {
+                    refused += 1;
+                    assert!(
+                        reason.contains(&cap.to_string()),
+                        "{choice:?} is refused without naming the cap: {reason}"
+                    );
+                }
+            }
         }
+        assert!(
+            refused > 0,
+            "the ladder reaches above what this build supports, so the refusals were never seen"
+        );
         for choice in choices::budget_choices(None) {
             let value = choice.value.as_deref().expect("the choice has a value");
             let options = LoadOptions {
