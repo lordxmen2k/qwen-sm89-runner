@@ -296,13 +296,15 @@ pub fn parse_siblings(text: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// The digests Hugging Face publishes for the files of a repository, by name.
+/// The digests Hugging Face publishes for the files of a tree, by path.
 ///
 /// Only a file that is stored as LFS carries one: the `oid` of its LFS entry
 /// is the SHA-256 of the file itself. A file that is not stored that way has
-/// no published digest, and nothing is claimed for it. A file in a
-/// subdirectory is not a root-level file and is left out; the product refuses
-/// such a reference anyway.
+/// no published digest, and nothing is claimed for it.
+///
+/// The key is the path the tree gives the entry, which is the path inside the
+/// repository: an entry of a directory listing is `directory/file`, so a model
+/// published under a quantisation directory is found under its whole path.
 ///
 /// A text that is not a listing of a tree yields nothing at all, so a caller
 /// can never take a malformed answer for a repository without digests.
@@ -314,9 +316,6 @@ pub fn parse_tree(text: &str) -> Option<BTreeMap<String, String>> {
         let Some(path) = entry.get("path").and_then(|path| path.as_str()) else {
             continue;
         };
-        if path.contains('/') {
-            continue;
-        }
         let Some(oid) = entry
             .get("lfs")
             .and_then(|lfs| lfs.get("oid"))
@@ -351,7 +350,18 @@ pub(crate) fn repo_digests_at(
     if !is_usable_repo_id(repo) {
         return None;
     }
-    let url = format!("{base}/api/models/{repo}/tree/main");
+    tree_digests_at(&format!("{base}/api/models/{repo}/tree/main"), curl, token)
+}
+
+/// The digests one tree of a repository publishes.
+///
+/// A tree that cannot be read yields nothing at all: a caller then claims no
+/// digest rather than a check it did not make.
+fn tree_digests_at(
+    url: &str,
+    curl: &str,
+    token: Option<&Token>,
+) -> Option<BTreeMap<String, String>> {
     let mut command = Command::new(curl);
     command
         .args([
@@ -361,13 +371,67 @@ pub(crate) fn repo_digests_at(
             "--show-error",
             "--no-progress-meter",
         ])
-        .arg(&url);
+        .arg(url);
     let stdin = with_token(&mut command, token);
     let output = run(&mut command, stdin).ok()?;
     if !output.status.success() {
         return None;
     }
     parse_tree(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The digest a repository publishes for one of its files, when it publishes
+/// one and the tree of the file can be read.
+///
+/// The file may live in a directory of the repository, and a model published
+/// under a quantisation directory is the ordinary case for a large model. The
+/// tree of the directory that holds the file is listed, so such a file is
+/// checked like a file at the root. Asking for the whole tree of a repository
+/// instead would answer with the first page of a listing that can be longer
+/// than one page, and a file that is not on that page would silently lose its
+/// digest.
+///
+/// A path that could leave the repository yields nothing at all, and no
+/// request is made for it.
+pub(crate) fn file_digest_at(
+    repo: &str,
+    file: &str,
+    curl: &str,
+    token: Option<&Token>,
+    base: &str,
+) -> Option<String> {
+    if !is_usable_repo_id(repo) || file.is_empty() {
+        return None;
+    }
+    let (directory, name) = match file.rsplit_once('/') {
+        Some((directory, name)) => (directory, name),
+        None => ("", file),
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    if !directory.is_empty() && !directory.split('/').all(is_tree_segment) {
+        return None;
+    }
+    let digests = if directory.is_empty() {
+        repo_digests_at(repo, curl, token, base)?
+    } else {
+        let url = format!("{base}/api/models/{repo}/tree/main/{directory}");
+        tree_digests_at(&url, curl, token)?
+    };
+    digests.get(file).cloned()
+}
+
+/// Whether one segment of a path inside a repository is usable in a tree
+/// request. A segment that is empty, a dot, two dots, or anything but the
+/// characters a repository path is written with is refused.
+fn is_tree_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// The logical model a repository offers.
@@ -908,6 +972,88 @@ mod tests {
     fn a_tree_that_is_not_a_list_yields_no_digest_at_all() {
         assert!(parse_tree("not json").is_none());
         assert!(parse_tree("{\"siblings\":[]}").is_none());
+    }
+
+    #[test]
+    fn the_digests_of_a_directory_listing_are_found_under_their_whole_path() {
+        // A directory listing names its entries with the path inside the
+        // repository, so a model published under a quantisation directory is
+        // found under its whole path.
+        let tree = r#"[{"type":"file","path":"UD-IQ4_XS/model.gguf","size":10,"lfs":{"oid":"bb","size":10}}]"#;
+        let digests = parse_tree(tree).expect("the tree parses");
+        assert_eq!(
+            digests.get("UD-IQ4_XS/model.gguf").map(String::as_str),
+            Some("bb"),
+            "unexpected: {digests:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_in_a_directory_of_a_repository_has_a_published_digest() {
+        let tree = r#"[{"type":"file","path":"UD-IQ4_XS/model.gguf","size":10,"lfs":{"oid":"bb","size":10}}]"#;
+        let listener = crate::test_http::Listener::start(1, move |request| {
+            crate::test_http::reply("200 OK", tree.as_bytes(), request)
+        });
+        let digest = file_digest_at(
+            "owner/name",
+            "UD-IQ4_XS/model.gguf",
+            "curl",
+            None,
+            &listener.base,
+        );
+        assert_eq!(digest.as_deref(), Some("bb"));
+        let asked = listener.asked();
+        assert!(
+            asked[0].contains("/api/models/owner/name/tree/main/UD-IQ4_XS"),
+            "the tree of the directory was asked for: {}",
+            asked[0]
+        );
+    }
+
+    #[test]
+    fn a_file_at_the_root_is_asked_for_in_the_root_tree() {
+        let tree =
+            r#"[{"type":"file","path":"model.gguf","size":10,"lfs":{"oid":"aa","size":10}}]"#;
+        let listener = crate::test_http::Listener::start(1, move |request| {
+            crate::test_http::reply("200 OK", tree.as_bytes(), request)
+        });
+        let digest = file_digest_at("owner/name", "model.gguf", "curl", None, &listener.base);
+        assert_eq!(digest.as_deref(), Some("aa"));
+        let asked = listener.asked();
+        assert!(
+            asked[0].contains("/api/models/owner/name/tree/main"),
+            "the tree of the root was asked for: {}",
+            asked[0]
+        );
+        assert!(
+            !asked[0].contains("/tree/main/"),
+            "no directory was asked for: {}",
+            asked[0]
+        );
+    }
+
+    #[test]
+    fn a_path_that_could_leave_the_repository_is_never_asked_for() {
+        let listener = crate::test_http::Listener::start(0, |request| {
+            crate::test_http::reply("200 OK", b"[]", request)
+        });
+        for file in [
+            "../secret",
+            "a//b",
+            "dir/..",
+            "dir/",
+            "",
+            ".",
+            "..",
+            "a/./b",
+        ] {
+            assert_eq!(
+                file_digest_at("owner/name", file, "curl", None, &listener.base),
+                None,
+                "{file:?}"
+            );
+        }
+        assert!(listener.asked().is_empty(), "no request was made");
     }
 
     #[test]

@@ -389,15 +389,18 @@ fn digest_to_check(
 }
 
 /// The digest a repository publishes for one of its files, when it publishes
-/// one and the tree can be read.
+/// one and the tree of the file can be read.
+///
+/// The file may live in a directory of the repository: a large model is
+/// ordinarily published under a quantisation directory, and its digest is
+/// read from the tree of that directory.
 fn published_digest(
     repo: &str,
     file: &str,
     token: Option<&hf::Token>,
     base: &str,
 ) -> Option<String> {
-    hf::repo_digests_at(repo, &curl_binary(), token, base)
-        .and_then(|digests| digests.get(file).cloned())
+    hf::file_digest_at(repo, file, &curl_binary(), token, base)
 }
 
 /// Resolve a bare repository id to one model file.
@@ -445,7 +448,8 @@ fn resolve_repository(
 
     // The digests the repository publishes are read once, and only when
     // something is missing: a set that is already on this machine costs no
-    // network call at all.
+    // network call at all. Every file the selection rule can choose is a file
+    // of the root, so the tree of the root answers for all of them.
     let digests = if chosen.iter().any(|file| !out_dir.join(file).is_file()) {
         hf::repo_digests_at(repo, &curl_binary(), token, base)
     } else {
