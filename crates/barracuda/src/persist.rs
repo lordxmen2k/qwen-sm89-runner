@@ -53,6 +53,14 @@ pub struct Settings {
     pub os_ram_reserve_bytes: Option<u64>,
     /// What was asked for of the last load of each model, oldest first.
     pub model_settings: Vec<ModelSettings>,
+    /// Whether the window loads a model the moment it opens.
+    ///
+    /// The user loads the model by hand when this is off, so every value of
+    /// the section of a load can be changed before the model runs.
+    pub run_on_start: bool,
+    /// The model that ran last, so a run that starts on its own starts with
+    /// the model the user was really running.
+    pub last_running_model: Option<String>,
 }
 
 /// How many models keep the settings of their last load.
@@ -109,6 +117,8 @@ impl Default for Settings {
             os_vram_reserve_bytes: None,
             os_ram_reserve_bytes: None,
             model_settings: Vec::new(),
+            run_on_start: false,
+            last_running_model: None,
         }
     }
 }
@@ -119,6 +129,21 @@ pub fn model_settings<'a>(settings: &'a Settings, model: &str) -> Option<&'a Mod
         .model_settings
         .iter()
         .find(|entry| entry.model == model)
+}
+
+/// Keeps the model that ran last, so a run that starts on its own starts with
+/// the model the user was really running.
+pub fn remember_running_model(settings: &mut Settings, model: &str) {
+    settings.last_running_model = Some(model.to_string());
+}
+
+/// The model a run that starts on its own loads: the one that ran last, or
+/// the one the settings name, or the built-in default.
+pub fn model_to_run(settings: &Settings) -> String {
+    settings
+        .last_running_model
+        .clone()
+        .unwrap_or_else(|| startup_model(settings))
 }
 
 /// What the settings ask of the load of a model.
@@ -488,6 +513,17 @@ impl Settings {
                         .collect(),
                 ),
             ),
+            (
+                "run_on_start".to_string(),
+                JsonValue::Bool(self.run_on_start),
+            ),
+            (
+                "last_running_model".to_string(),
+                match &self.last_running_model {
+                    Some(model) => JsonValue::String(model.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
         ])
     }
 
@@ -575,6 +611,8 @@ impl Settings {
         let os_vram_reserve_bytes = optional_bytes(value, "os_vram_reserve_bytes", path)?;
         let os_ram_reserve_bytes = optional_bytes(value, "os_ram_reserve_bytes", path)?;
         let model_settings = model_settings_from_json(value, path)?;
+        let run_on_start = optional_bool(value, "run_on_start")?.unwrap_or(false);
+        let last_running_model = optional_string(value, "last_running_model")?;
 
         Ok(Settings {
             theme,
@@ -588,6 +626,8 @@ impl Settings {
             os_vram_reserve_bytes,
             os_ram_reserve_bytes,
             model_settings,
+            run_on_start,
+            last_running_model,
         })
     }
 }
@@ -1312,6 +1352,67 @@ mod tests {
         );
         let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
         assert!(reason.contains("tpu"), "{reason}");
+    }
+
+    /// The window loads nothing when it opens unless the settings ask it to,
+    /// and the model it loads then is the last one that really ran.
+    #[test]
+    fn the_model_a_run_starts_with_is_the_last_one_that_ran() {
+        let mut settings = Settings::default();
+        assert!(
+            !settings.run_on_start,
+            "a window loads nothing unless it was asked to"
+        );
+        assert_eq!(
+            model_to_run(&settings),
+            qwen_sm89_runner::model_ref::DEFAULT_MODEL,
+            "nothing was opened and nothing ran, so the default is the model"
+        );
+
+        remember_model(&mut settings, "owner/first:model.gguf");
+        assert_eq!(model_to_run(&settings), "owner/first:model.gguf");
+
+        remember_running_model(&mut settings, "owner/second:model.gguf");
+        assert_eq!(
+            model_to_run(&settings),
+            "owner/second:model.gguf",
+            "the model that ran last is the one a run starts with"
+        );
+    }
+
+    /// What the settings hold about starting a run is written and read back.
+    #[test]
+    fn the_choice_of_starting_a_run_is_written_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            run_on_start: true,
+            last_running_model: Some("owner/name:model.gguf".to_string()),
+            ..Settings::default()
+        };
+
+        settings.save(&path).expect("the settings are written");
+
+        let read = Settings::load(&path).expect("the settings are read");
+        assert!(read.run_on_start);
+        assert_eq!(
+            read.last_running_model.as_deref(),
+            Some("owner/name:model.gguf")
+        );
+    }
+
+    /// A file of an earlier build says nothing about starting a run, and it
+    /// reads as a window that loads nothing.
+    #[test]
+    fn a_file_without_the_keys_reads_as_a_window_that_loads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\n  \"theme\": \"Dark\"\n}").unwrap();
+
+        let read = Settings::load(&path).expect("the settings are read");
+
+        assert!(!read.run_on_start);
+        assert_eq!(read.last_running_model, None);
     }
 
     #[test]

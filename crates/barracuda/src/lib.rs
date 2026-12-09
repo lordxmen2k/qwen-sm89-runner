@@ -187,7 +187,7 @@ pub fn run_serve() -> Result<(), BarracudaError> {
         eprintln!("barracuda: {problem}");
     }
 
-    let model = persist::startup_model(&settings);
+    let model = persist::model_to_run(&settings);
     let options = persist::load_options(&settings, &model)
         .map_err(|reason| BarracudaError::Message(format!("{model}: {reason}")))?;
     // The endpoint takes no flag: it runs in the mode the settings name, and

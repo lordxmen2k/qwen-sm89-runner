@@ -1459,15 +1459,46 @@ impl BarracudaApp {
             });
     }
 
-    /// The first frame loads the model of the settings, or the built-in
-    /// default.
+    /// The first frame starts the model the settings name only when the
+    /// settings ask for a run on start.
     ///
-    /// The acquisition never downloads a model that is already on the
-    /// machine, so the model is there and not fetched again.
+    /// Without that choice the window loads nothing: the user loads the model,
+    /// so every value of the section of a load can be changed before it runs.
+    /// With it, the model that ran last is loaded with the settings that were
+    /// saved for it, which is what an unattended run needs.
     fn start(&mut self) {
         self.started = true;
-        let spec = self.model_input.clone();
+        if !self.settings.run_on_start {
+            return;
+        }
+        let spec = crate::persist::model_to_run(&self.settings);
+        if spec != self.model_input {
+            self.model_input = spec.clone();
+            self.fields_of_model(&spec);
+        }
         self.load(&spec);
+    }
+
+    /// Whether the window loads a model the moment it opens.
+    ///
+    /// The choice is written at once, so a window that is closed -- or that
+    /// ends any other way -- starts the next run the way the user left it.
+    fn set_run_on_start(&mut self, on: bool) {
+        self.settings.run_on_start = on;
+        self.save_settings();
+    }
+
+    /// Keeps the model that is ready as the model that ran last, so a run that
+    /// starts on its own starts with it.
+    fn note_running_model(&mut self) {
+        let Some(report) = self.runtime.ready_report() else {
+            return;
+        };
+        if self.settings.last_running_model.as_deref() == Some(report.model_ref.as_str()) {
+            return;
+        }
+        crate::persist::remember_running_model(&mut self.settings, &report.model_ref);
+        self.save_settings();
     }
 
     /// Keeps the model in the settings, so the next run starts with it.
@@ -1941,6 +1972,20 @@ impl BarracudaApp {
                 }
                 if ui.button("Load").clicked() {
                     load = Some(self.model_input.clone());
+                }
+                // The choice of loading a model when the window opens, so a
+                // run that nobody watches still starts with the model that ran
+                // last and with the settings that were saved for it.
+                let mut run_on_start = self.settings.run_on_start;
+                if ui
+                    .checkbox(&mut run_on_start, "Run on start")
+                    .on_hover_text(
+                        "Load the model that ran last, with its saved settings, when the window \
+                         opens",
+                    )
+                    .changed()
+                {
+                    self.set_run_on_start(run_on_start);
                 }
                 // A call that is running is stopped, and a model that is in
                 // memory is taken out of it. The two buttons are enabled by
@@ -3043,6 +3088,7 @@ impl eframe::App for BarracudaApp {
         if !self.started {
             self.start();
         }
+        self.note_running_model();
 
         self.top_panel(ctx);
         self.side_panel(ctx);
@@ -4072,6 +4118,127 @@ mod tests {
         let entry = crate::persist::model_settings(&settings, &app.model_input)
             .expect("the model has an entry");
         assert_eq!(entry.context, Some(12_288));
+    }
+
+    /// The window loads nothing when it opens unless the settings asked it to
+    /// run on start: the user loads the model, and the settings can be changed
+    /// before it runs.
+    #[test]
+    fn a_window_loads_nothing_when_it_was_not_asked_to_run_on_start() {
+        let (runtime, mut app) = window();
+        assert!(!app.settings.run_on_start);
+
+        app.start();
+
+        assert!(
+            runtime.reports().is_empty(),
+            "no session was started: the user loads the model"
+        );
+        assert!(
+            app.notice.is_none(),
+            "nothing went wrong: the window simply waits"
+        );
+    }
+
+    /// A window that was asked to run on start loads the model that ran last,
+    /// with the settings that were saved for it.
+    #[test]
+    fn a_window_that_was_asked_to_run_on_start_loads_the_model_that_ran_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        let model = folder_with_a_model(&folder);
+        let reference = model.to_string_lossy().into_owned();
+        let settings = Settings {
+            models_dir: Some(folder.clone()),
+            run_on_start: true,
+            last_running_model: Some(reference.clone()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+
+        app.start();
+
+        let reports = runtime.reports();
+        assert_eq!(reports.len(), 1, "one session was started");
+        assert_eq!(reports[0].model_ref, reference);
+        assert_eq!(
+            app.model_input, reference,
+            "the field shows what was loaded"
+        );
+    }
+
+    /// The model that ran last is kept, so the next run that starts on its own
+    /// starts with it.
+    #[test]
+    fn the_model_that_ran_last_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("tiny.gguf");
+        std::fs::write(&model, testutil::qwen3_fixture_seeded_with_tokenizer(7)).unwrap();
+        let settings = Settings {
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let id = runtime.load(&model.to_string_lossy()).id();
+        for _ in 0..600 {
+            if runtime.report(id).is_some_and(|report| report.ready) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            runtime.report(id).is_some_and(|report| report.ready),
+            "the tiny fixture must load"
+        );
+
+        app.poll();
+        app.note_running_model();
+
+        let expected = model.to_string_lossy().into_owned();
+        assert_eq!(
+            app.settings.last_running_model.as_deref(),
+            Some(expected.as_str()),
+            "the model that is ready is the model that ran last"
+        );
+        let written = Settings::load(&app.settings_path).expect("the settings are read");
+        assert_eq!(
+            written.last_running_model.as_deref(),
+            Some(expected.as_str()),
+            "the settings file holds it too"
+        );
+    }
+
+    /// The choice of running on start is kept the moment it changes, so a
+    /// window that is closed -- or that ends any other way -- starts the next
+    /// run the way the user left it.
+    #[test]
+    fn the_choice_of_running_on_start_is_kept_the_moment_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+
+        app.set_run_on_start(true);
+
+        let settings = Settings::load(&app.settings_path).expect("the settings are read");
+        assert!(settings.run_on_start);
+    }
+
+    /// The top bar paints, with the choice of running on start beside the
+    /// model.
+    #[test]
+    fn the_top_bar_paints() {
+        let (_runtime, mut app) = window();
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, app.theme);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 1024.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.top_panel(ctx),
+        );
     }
 
     /// A pair the fields hold that cannot be honoured is refused by the load,
