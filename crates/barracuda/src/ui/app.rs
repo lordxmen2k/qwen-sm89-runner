@@ -1009,6 +1009,17 @@ impl BarracudaApp {
         };
         for report in self.runtime.reports() {
             if report.ready {
+                // A session keeps the window it was loaded with, so a budget the
+                // fields allow for the window that was asked for is brought
+                // below the window this session really runs at: a call is never
+                // refused for a value its own session could not hold.
+                let defaults = match (report.context, defaults.max_tokens) {
+                    (Some(context), Some(tokens)) => CallDefaults {
+                        max_tokens: Some(clamp_tokens_to_context(tokens, context)),
+                        ..defaults
+                    },
+                    _ => defaults,
+                };
                 if let Err(e) = self.runtime.set_call_defaults(report.id, defaults) {
                     self.notice = Some(e.to_string());
                 }
@@ -1267,9 +1278,13 @@ impl BarracudaApp {
         }
     }
 
-    /// The context the calls of the loaded sessions really run at, when it is
-    /// known: the shortest of what the fields ask for and what a session that
-    /// is ready was built with.
+    /// The window the entries of the budget dropdown are measured against.
+    ///
+    /// The Context field is what the next load asks for, and the budget is
+    /// chosen beside it, so the field decides: a window that was picked opens
+    /// the budgets that fit it, whatever a session that is already loaded was
+    /// built with. When the field leaves the window to the tuner, the window of
+    /// a session that is ready is the one that is known.
     fn budget_context(&self) -> Option<usize> {
         let asked = parse_context(&self.context_input).ok().flatten();
         let running = self
@@ -1279,12 +1294,7 @@ impl BarracudaApp {
             .filter(|report| report.ready)
             .filter_map(|report| report.context)
             .min();
-        match (asked, running) {
-            (Some(asked), Some(running)) => Some(asked.min(running)),
-            (Some(asked), None) => Some(asked),
-            (None, Some(running)) => Some(running),
-            (None, None) => None,
-        }
+        budget_window(asked, running)
     }
 
     /// What the device the sessions run on has free, when it was measured.
@@ -2987,15 +2997,34 @@ fn startup_model(settings: &Settings) -> String {
     crate::persist::startup_model(settings)
 }
 
+/// The window the entries of the budget dropdown are measured against.
+///
+/// The window the Context field asks for is the one that decides: a length that
+/// was picked is the window the next load asks for, and the budget is chosen
+/// beside it. The shortest window a session that is ready runs at is the answer
+/// only when the field leaves the window to the tuner, because then that window
+/// is the one that is known.
+fn budget_window(asked: Option<usize>, running: Option<usize>) -> Option<usize> {
+    asked.or(running)
+}
+
+/// The budget a session that runs at `context` may really take: the one the
+/// fields hold, brought below the window of that session by the rule of the
+/// dropdown. A budget that has no cap but the window stays what it is.
+fn clamp_tokens_to_context(tokens: usize, context: usize) -> usize {
+    let clamped = choices::clamp_budget(crate::runtime::budget_to_number(tokens), context);
+    crate::runtime::budget_from_number(clamped).unwrap_or(tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        client_request, drain_one, drop_busy_notice, dropdown_label, library_height,
-        model_field_width, parse_context, parse_device, parse_max_tokens, parse_temperature,
-        parse_top_p, startup_model, watched_path, window_params, write_log, BarracudaApp,
-        ChatState, ClientTurn, Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT,
-        MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME,
-        WINDOW_ITEM_SPACING,
+        budget_window, clamp_tokens_to_context, client_request, drain_one, drop_busy_notice,
+        dropdown_label, library_height, model_field_width, parse_context, parse_device,
+        parse_max_tokens, parse_temperature, parse_top_p, startup_model, watched_path,
+        window_params, write_log, BarracudaApp, ChatState, ClientTurn, Turn, DEFAULT_WINDOW,
+        DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES,
+        TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::choices::{self, Facts};
@@ -4676,5 +4705,99 @@ mod tests {
             notice.contains("read again"),
             "the window says what it did: {notice}"
         );
+    }
+
+    #[test]
+    fn the_budget_dropdown_follows_the_context_field_and_not_the_session_that_is_ready() {
+        // A session that is ready runs at 8K and the Context field now asks for
+        // 32K: the budgets that fit 32K are the ones that are offered, so the
+        // field the user changed is the one that decides.
+        assert_eq!(budget_window(Some(32_768), Some(8_192)), Some(32_768));
+        // A window that was picked below the one a session runs at is kept.
+        assert_eq!(budget_window(Some(4_096), Some(8_192)), Some(4_096));
+        // The field leaves the window to the tuner, so the window that is known
+        // -- the one the session runs at -- is the one that is used.
+        assert_eq!(budget_window(None, Some(8_192)), Some(8_192));
+        // Nothing is known about either, so every budget is offered.
+        assert_eq!(budget_window(None, None), None);
+    }
+
+    #[test]
+    fn the_window_of_the_budget_dropdown_is_the_one_the_field_asks_for() {
+        let mut app = BarracudaApp::new(
+            Arc::new(Runtime::new()),
+            None,
+            None,
+            Settings::default(),
+            PathBuf::from("settings.json"),
+            None,
+        );
+        app.context_input = "32768".to_string();
+        assert_eq!(app.budget_context(), Some(32_768));
+        app.context_input = "auto".to_string();
+        assert_eq!(app.budget_context(), None);
+    }
+
+    #[test]
+    fn a_session_that_is_ready_gets_a_budget_below_its_own_window() {
+        // The fields ask for 16K of budget beside a window of 32K, and the
+        // session that is ready runs at 8K: it is given the longest budget of
+        // the ladder that is below its own window, so no call of it is refused
+        // for a value it could not hold.
+        assert_eq!(clamp_tokens_to_context(16_384, 8_192), 4_096);
+        // A budget that fits the window of the session is kept.
+        assert_eq!(clamp_tokens_to_context(2_048, 8_192), 2_048);
+        // A budget with no cap but the window stays what it is.
+        assert_eq!(
+            clamp_tokens_to_context(UNTIL_CONTEXT_FULL, 8_192),
+            UNTIL_CONTEXT_FULL
+        );
+    }
+
+    /// The window the fields ask for may be longer than the window of a session
+    /// that is already loaded, and the budget the fields hold may be above that
+    /// session. The session is given a budget its own window can hold.
+    #[test]
+    fn a_session_that_is_ready_is_given_a_budget_its_own_window_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("tiny.gguf");
+        std::fs::write(&model, testutil::qwen3_fixture_seeded_with_tokenizer(7)).unwrap();
+        let settings = Settings {
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Settings::default()
+        };
+        let (runtime, mut app) = window_in(dir.path(), settings);
+        let id = runtime.load(&model.to_string_lossy()).id();
+        for _ in 0..600 {
+            if runtime.report(id).is_some_and(|report| report.ready) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let context = runtime
+            .report(id)
+            .and_then(|report| report.context)
+            .expect("a session that is ready has a window");
+
+        // The fields ask for a budget above the window the session runs at,
+        // beside a window that would hold it.
+        app.context_input = (context * 8).to_string();
+        app.max_tokens_input = "16384".to_string();
+        app.apply_call_defaults();
+
+        let mut applied = None;
+        for _ in 0..600 {
+            applied = runtime.report(id).and_then(|report| report.max_tokens);
+            if applied.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let applied = applied.expect("the session was given a budget");
+        assert!(
+            applied < context,
+            "the session runs at {context} tokens and was given a budget of {applied}"
+        );
+        runtime.close(id).ok();
     }
 }
