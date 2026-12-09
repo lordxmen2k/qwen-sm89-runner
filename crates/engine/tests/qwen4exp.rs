@@ -1099,6 +1099,37 @@ fn the_card_answers_what_the_reference_answers() {
 }
 
 #[test]
+fn the_best_pools_are_the_ones_a_sort_of_every_pool_would_keep() {
+    // Ties, so that the tie-break by the pool itself is exercised: two pools
+    // with the same score are told apart by their number, and the answer must
+    // be the one a sort of the whole list gives.
+    let scores = [0.5f32, 0.9, 0.9, 0.1, 0.7, 0.9, 0.2, 0.7, -1.0, 0.0];
+    for n_top in 0..=scores.len() {
+        let mut sorted: Vec<usize> = (0..scores.len()).collect();
+        sorted.sort_by(|left, right| {
+            scores[*right]
+                .total_cmp(&scores[*left])
+                .then(left.cmp(right))
+        });
+        sorted.truncate(n_top);
+        assert_eq!(
+            engine::qwen4exp_model::best_pools(&scores, scores.len(), n_top),
+            sorted,
+            "the best {n_top} pools"
+        );
+    }
+    // A window that is shorter than the list of scores reads the pools that
+    // exist and no other.
+    assert_eq!(
+        engine::qwen4exp_model::best_pools(&scores, 3, 2),
+        vec![1, 2],
+        "the third pool is not read"
+    );
+    // A budget of no pool at all keeps no pool.
+    assert!(engine::qwen4exp_model::best_pools(&scores, scores.len(), 0).is_empty());
+}
+
+#[test]
 fn a_second_sequence_after_a_reset_answers_what_the_first_one_answered() {
     // A session answers one call after another, and every call is a sequence of
     // its own. An engine that kept what the first sequence left behind would

@@ -114,6 +114,50 @@ struct Scratch<B: Backend> {
     logits: B::Buf,
 }
 
+/// A cache of `rows` rows of `width` floats, all zero.
+///
+/// The allocation is asked for instead of taken: a context whose cache does
+/// not fit the memory of the machine is an error the session reports, never a
+/// process that ends because an allocation could not be made.
+fn zeroed_rows(rows: usize, width: usize) -> Result<Vec<f32>, EngineError> {
+    let len = rows.checked_mul(width).ok_or_else(|| {
+        EngineError::UnsupportedShape(format!(
+            "a cache of {rows} rows of {width} values is more than this machine can count"
+        ))
+    })?;
+    let mut values: Vec<f32> = Vec::new();
+    values.try_reserve_exact(len).map_err(|e| {
+        EngineError::UnsupportedShape(format!(
+            "a cache of {len} values cannot be held in the memory of this machine: {e}"
+        ))
+    })?;
+    values.resize(len, 0.0);
+    Ok(values)
+}
+
+/// The `n_top` best of the `n_pool` pools, best first.
+///
+/// A pool is ranked by its score, and a tie is broken by the pool itself, so
+/// the order is total: the answer is the one a sort of every pool would give.
+/// Only the best are wanted, so the list is partitioned and then the part that
+/// is kept is sorted. At a long context that is the difference between a cost
+/// that grows with the context times its logarithm and one that grows with the
+/// context alone, and this runs once per attention layer for every token.
+pub fn best_pools(scores: &[f32], n_pool: usize, n_top: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n_pool).collect();
+    let by_score = |left: &usize, right: &usize| {
+        scores[*right]
+            .total_cmp(&scores[*left])
+            .then(left.cmp(right))
+    };
+    if n_top > 0 && n_top < n_pool {
+        order.select_nth_unstable_by(n_top - 1, by_score);
+    }
+    order.truncate(n_top);
+    order.sort_unstable_by(by_score);
+    order
+}
+
 /// The engine of a qwen4exp model.
 pub struct Qwen4ExpEngine<B: Backend> {
     backend: B,
@@ -543,9 +587,9 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 raw_keys.push(Vec::new());
                 pooled.push(None);
             } else {
-                keys.push(vec![0.0; ctx * kv_heads * head_dim]);
-                values.push(vec![0.0; ctx * kv_heads * head_dim]);
-                raw_keys.push(vec![0.0; ctx * idx_dim]);
+                keys.push(zeroed_rows(ctx, kv_heads * head_dim)?);
+                values.push(zeroed_rows(ctx, kv_heads * head_dim)?);
+                raw_keys.push(zeroed_rows(ctx, idx_dim)?);
                 pooled.push(Some(backend.alloc(max_pools * idx_dim * 4)?));
             }
             pools.push(0);
@@ -1366,14 +1410,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             }
             let scores = self.download(&self.scratch.idx_score, self.ctx / kpool.max(1) + 1)?;
             let n_top = n_pool.min(self.cfg.indexer_top_k / kpool);
-            let mut order: Vec<usize> = (0..n_pool).collect();
-            order.sort_by(|left, right| {
-                scores[*right]
-                    .total_cmp(&scores[*left])
-                    .then(left.cmp(right))
-            });
-            order.truncate(n_top);
-            for pool in order {
+            for pool in best_pools(&scores, n_pool, n_top) {
                 for cell in pool * kpool..(pool + 1) * kpool {
                     cells.push(cell);
                 }
