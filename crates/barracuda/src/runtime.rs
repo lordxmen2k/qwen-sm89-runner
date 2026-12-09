@@ -137,6 +137,16 @@ impl LoadOptions {
         if self.max_tokens == Some(0) {
             return Err("the number of tokens a call may produce must be at least 1".to_string());
         }
+        // The prompt and the reply share the window, so a budget that is not
+        // below it can never be honoured beside a prompt.
+        if let (Some(context), Some(tokens)) = (self.context, self.max_tokens) {
+            if tokens != UNTIL_CONTEXT_FULL && tokens >= context {
+                return Err(format!(
+                    "a reply of {tokens} tokens is not below the context window of {context} \
+                     tokens: the prompt and the reply share the window"
+                ));
+            }
+        }
         if let Some(temperature) = self.temperature {
             if !temperature.is_finite() || temperature < 0.0 {
                 return Err(format!(
@@ -2376,6 +2386,38 @@ mod tests {
         .refusal()
         .unwrap_err();
         assert!(reason.contains("at least 1"), "{reason}");
+    }
+
+    /// The prompt and the reply share the window, so a budget that is not
+    /// below it can never be honoured beside a prompt.
+    #[test]
+    fn a_reply_that_is_not_below_the_window_is_refused() {
+        let reason = LoadOptions {
+            context: Some(4096),
+            max_tokens: Some(8192),
+            ..LoadOptions::default()
+        }
+        .refusal()
+        .unwrap_err();
+        assert!(reason.contains("8192"), "{reason}");
+        assert!(reason.contains("4096"), "{reason}");
+
+        // A budget that fits is allowed, and so is the one that has no cap
+        // but the window.
+        LoadOptions {
+            context: Some(4096),
+            max_tokens: Some(2048),
+            ..LoadOptions::default()
+        }
+        .refusal()
+        .expect("a budget below the window is honoured");
+        LoadOptions {
+            context: Some(4096),
+            max_tokens: Some(UNTIL_CONTEXT_FULL),
+            ..LoadOptions::default()
+        }
+        .refusal()
+        .expect("no cap but the window is what the window is for");
     }
 
     #[test]

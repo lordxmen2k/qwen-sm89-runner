@@ -172,6 +172,11 @@ pub fn run_version() -> Result<(), BarracudaError> {
 /// The endpoint takes no flag: it uses the configuration the tuner of the
 /// product chose. The only thing an operator can say is where it listens, and
 /// that is the environment variable `BARRACUDA_PORT`.
+///
+/// The settings the user saved for the model are what the load is made with:
+/// the window, the budget, the sampling and the device. Settings that cannot
+/// be honoured stop the endpoint and say why — a load that ran with other
+/// values would be a load that ignored them.
 pub fn run_serve() -> Result<(), BarracudaError> {
     let settings_path = persist::default_settings_path();
     let (settings, problem) = match persist::Settings::load(&settings_path) {
@@ -183,6 +188,8 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     }
 
     let model = persist::startup_model(&settings);
+    let options = persist::load_options(&settings, &model)
+        .map_err(|reason| BarracudaError::Message(format!("{model}: {reason}")))?;
     // The endpoint takes no flag: it runs in the mode the settings name, and
     // with what the user asked the system to keep.
     let runtime = Arc::new(runtime::Runtime::with_reserve(
@@ -193,7 +200,7 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     // looked for where the user keeps the models, and one that is missing is
     // downloaded there.
     runtime.set_models_dir(download::models_dir_of(settings.models_dir.as_deref()));
-    runtime.load(&model);
+    runtime.load_with_options(&model, options);
 
     let endpoint = server::endpoint_of(settings.endpoint.as_deref())
         .map_err(|e| BarracudaError::Message(e.to_string()))?;

@@ -979,16 +979,6 @@ impl BarracudaApp {
             device: parse_device(&self.device_input)?,
         };
         options.refusal()?;
-        // The prompt and the reply share the window, so a budget that is not
-        // below it can never be honoured beside a prompt.
-        if let (Some(context), Some(tokens)) = (options.context, options.max_tokens) {
-            if tokens != crate::runtime::UNTIL_CONTEXT_FULL && tokens >= context {
-                return Err(format!(
-                    "a reply of {tokens} tokens is not below the context window of {context} \
-                     tokens: the prompt and the reply share the window"
-                ));
-            }
-        }
         Ok(options)
     }
 

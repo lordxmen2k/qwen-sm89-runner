@@ -17,6 +17,9 @@ use qwen_sm89_runner::json::{self, JsonValue};
 use thiserror::Error;
 use trace::{CallTimings, Event, EventKind, Level, SourceKind, StopReason, TuneCandidate};
 
+use crate::runtime::LoadOptions;
+use crate::tuning::BackendChoice;
+
 /// The settings of the product.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -116,6 +119,43 @@ pub fn model_settings<'a>(settings: &'a Settings, model: &str) -> Option<&'a Mod
         .model_settings
         .iter()
         .find(|entry| entry.model == model)
+}
+
+/// What the settings ask of the load of a model.
+///
+/// The settings of the user are what every load of the model is made with,
+/// whatever starts it: the window, the budget, the sampling and the device.
+/// A model the settings say nothing about is loaded with nothing asked for,
+/// which leaves the choice to the tuner.
+///
+/// A pair the settings hold that cannot be honoured is refused with the
+/// reason, and never quietly replaced by something the user did not ask for:
+/// a load that runs with other values is a load that ignored the settings.
+pub fn load_options(settings: &Settings, model: &str) -> Result<LoadOptions, String> {
+    let Some(entry) = model_settings(settings, model) else {
+        return Ok(LoadOptions::default());
+    };
+    let device = match entry.device.as_deref() {
+        None => None,
+        Some("gpu") => Some(BackendChoice::Cuda),
+        Some("cpu") => Some(BackendChoice::CpuRef),
+        Some(other) => {
+            return Err(format!(
+                "the device {other:?} the settings name for {model} is not a device; the \
+                 devices are {}",
+                MODEL_DEVICES.join(", ")
+            ))
+        }
+    };
+    let options = LoadOptions {
+        context: entry.context,
+        max_tokens: entry.max_tokens,
+        temperature: entry.temperature,
+        top_p: entry.top_p,
+        device,
+    };
+    options.refusal()?;
+    Ok(options)
 }
 
 /// Keeps what was asked for of a load, so the next run of the model starts
@@ -1167,6 +1207,112 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the settings of a model ask for is what its load is asked for:
+    /// the window, the budget, the sampling and the device.
+    #[test]
+    fn the_settings_of_a_model_are_what_its_load_is_asked_for() {
+        let mut settings = Settings::default();
+        remember_model_settings(
+            &mut settings,
+            "owner/name:model.gguf",
+            Some(8192),
+            Some(2048),
+            Some(0.7),
+            Some(0.9),
+            Some("gpu".to_string()),
+        );
+
+        let options =
+            load_options(&settings, "owner/name:model.gguf").expect("the settings are honoured");
+        assert_eq!(options.context, Some(8192));
+        assert_eq!(options.max_tokens, Some(2048));
+        assert_eq!(options.temperature, Some(0.7));
+        assert_eq!(options.top_p, Some(0.9));
+        assert_eq!(options.device, Some(crate::tuning::BackendChoice::Cuda));
+
+        // The other device is the CPU reference.
+        remember_model_settings(
+            &mut settings,
+            "owner/name:model.gguf",
+            None,
+            None,
+            None,
+            None,
+            Some("cpu".to_string()),
+        );
+        let options =
+            load_options(&settings, "owner/name:model.gguf").expect("the settings are honoured");
+        assert_eq!(options.device, Some(crate::tuning::BackendChoice::CpuRef));
+        assert_eq!(
+            options.context, None,
+            "a value that was not asked for is not asked for"
+        );
+    }
+
+    /// A model the settings say nothing about is loaded with nothing asked
+    /// for: the tuner chooses, which is what a load that asks for nothing is.
+    #[test]
+    fn a_model_the_settings_say_nothing_about_is_loaded_with_nothing_asked_for() {
+        let settings = Settings::default();
+        let options = load_options(&settings, "owner/name:model.gguf").expect("a load");
+        assert_eq!(options, crate::runtime::LoadOptions::default());
+    }
+
+    /// Settings that cannot be honoured are refused with the reason, and the
+    /// load never runs with something the user did not ask for.
+    #[test]
+    fn settings_that_cannot_be_honoured_are_refused_with_the_reason() {
+        let mut settings = Settings::default();
+        // A window above the positions this build supports.
+        remember_model_settings(
+            &mut settings,
+            "owner/name:model.gguf",
+            Some(32_768),
+            Some(16_384),
+            None,
+            None,
+            None,
+        );
+        let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
+        assert!(reason.contains("32768"), "{reason}");
+        assert!(
+            reason.contains(&crate::tuning::ATTENTION_POSITION_CAP.to_string()),
+            "the refusal names what this build supports: {reason}"
+        );
+
+        // A reply that is not below the window it shares with the prompt.
+        remember_model_settings(
+            &mut settings,
+            "owner/name:model.gguf",
+            Some(4096),
+            Some(8192),
+            None,
+            None,
+            None,
+        );
+        let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
+        assert!(reason.contains("8192"), "{reason}");
+        assert!(reason.contains("4096"), "{reason}");
+    }
+
+    /// A device the settings name that is not a device is refused: a file
+    /// that says something the product cannot do is not a file to guess at.
+    #[test]
+    fn a_device_that_is_not_a_device_is_refused() {
+        let mut settings = Settings::default();
+        remember_model_settings(
+            &mut settings,
+            "owner/name:model.gguf",
+            None,
+            None,
+            None,
+            None,
+            Some("tpu".to_string()),
+        );
+        let reason = load_options(&settings, "owner/name:model.gguf").unwrap_err();
+        assert!(reason.contains("tpu"), "{reason}");
+    }
 
     #[test]
     fn the_defaults_are_the_dark_theme_and_nothing_else() {
