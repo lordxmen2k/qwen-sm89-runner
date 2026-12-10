@@ -830,6 +830,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.forward_token(token, pos)?;
         let vocab = self.cfg.vocab_size;
         self.backend.sync()?;
+        let _site = kernels::DownloadScope::new("logits");
         self.download(&self.scratch.logits, vocab)
     }
 
@@ -861,6 +862,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         }
         let vocab = self.cfg.vocab_size;
         self.backend.sync()?;
+        let _site = kernels::DownloadScope::new("logits");
         self.download(&self.scratch.logits, vocab)
     }
 
@@ -1656,6 +1658,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut self.scratch.idx_k,
             )?;
         }
+        let _site = kernels::DownloadScope::new("indexer.key");
         let raw = self.download(&self.scratch.idx_k, idx_dim)?;
         self.raw_keys[index_of_layer][pos * idx_dim..(pos + 1) * idx_dim].copy_from_slice(&raw);
 
@@ -1760,6 +1763,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                     &mut self.scratch.idx_score,
                 )?;
             }
+            let _site = kernels::DownloadScope::new("indexer.scores");
             let scores = self.download(&self.scratch.idx_score, self.ctx / kpool.max(1) + 1)?;
             let n_top = n_pool.min(self.cfg.indexer_top_k / kpool);
             for pool in best_pools(&scores, n_pool, n_top) {
@@ -1865,9 +1869,18 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
         // The attention itself reads only the cells the indexer kept, so it is
         // a loop over them on the host.
-        let q_host = self.download(&self.scratch.q, heads * head_dim)?;
-        let k_host = self.download(&self.scratch.k, kv_heads * head_dim)?;
-        let v_host = self.download(&self.scratch.v, kv_heads * head_dim)?;
+        let q_host = {
+            let _site = kernels::DownloadScope::new("attention.q");
+            self.download(&self.scratch.q, heads * head_dim)?
+        };
+        let k_host = {
+            let _site = kernels::DownloadScope::new("attention.k");
+            self.download(&self.scratch.k, kv_heads * head_dim)?
+        };
+        let v_host = {
+            let _site = kernels::DownloadScope::new("attention.v");
+            self.download(&self.scratch.v, kv_heads * head_dim)?
+        };
         let kv_dim = kv_heads * head_dim;
         self.keys[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_host);
         self.values[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_host);
@@ -2032,8 +2045,14 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
         // One dot product per stream, then a signed square root before the
         // sigmoid.
-        let key = self.download(&self.scratch.ple_key_normed, hc_dim)?;
-        let query = self.download(&self.scratch.ple_query, hc_dim)?;
+        let key = {
+            let _site = kernels::DownloadScope::new("ple.key");
+            self.download(&self.scratch.ple_key_normed, hc_dim)?
+        };
+        let query = {
+            let _site = kernels::DownloadScope::new("ple.query");
+            self.download(&self.scratch.ple_query, hc_dim)?
+        };
         let mut gate = Vec::with_capacity(hc);
         for s in 0..hc {
             let mut dot = 0.0f32;
@@ -2085,7 +2104,10 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
         // A causal depthwise convolution, dilated by the size of the n-gram, so
         // its history holds the last `(taps - 1) * dilation` samples.
-        let normalized = self.download(&self.scratch.ple_normed, hc_dim)?;
+        let normalized = {
+            let _site = kernels::DownloadScope::new("ple.normed");
+            self.download(&self.scratch.ple_normed, hc_dim)?
+        };
         let taps = self.cfg.ple_conv_kernel;
         let dilation = ngram;
         let history = (taps - 1) * dilation;

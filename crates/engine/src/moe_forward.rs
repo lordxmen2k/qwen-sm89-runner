@@ -194,7 +194,10 @@ pub(crate) fn moe_fetch<B: Backend>(
     scratch: &mut MoeScratch<B>,
 ) -> Result<usize, EngineError> {
     let mut raw = vec![0u8; shape.experts * 4];
-    backend.download(&scratch.router, &mut raw)?;
+    {
+        let _site = kernels::DownloadScope::new("moe.router");
+        backend.download(&scratch.router, &mut raw)?;
+    }
     let scores: Vec<f32> = raw
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

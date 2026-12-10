@@ -289,6 +289,46 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         );
     }
 
+    // The downloads of one token, by the site that made them. The counters were
+    // forgotten before the first token and are never forgotten inside the run,
+    // so the counts of the run divided by its tokens are the mean of one token,
+    // and they add up to the download columns of the table above.
+    if let Some(mut sites) = engine.backend().download_sites() {
+        sites.sort_by(|a, b| b.nanos.cmp(&a.nanos).then_with(|| a.name.cmp(&b.name)));
+        println!("\nthe downloads of one token, by the site that made them:");
+        println!(
+            "{:>20}  {:>9}  {:>10}  {:>10}  {:>7}",
+            "site", "copies", "ms", "KiB", "share"
+        );
+        for site in &sites {
+            println!(
+                "{:>20}  {:>9.2}  {:>10.3}  {:>10.1}  {:>6.2}%",
+                site.name,
+                site.calls as f64 / total.tokens.max(1) as f64,
+                site.nanos as f64 / total.tokens.max(1) as f64 / 1_000_000.0,
+                site.bytes as f64 / total.tokens.max(1) as f64 / 1024.0,
+                100.0 * site.nanos as f64 / total.download_nanos.max(1) as f64,
+            );
+        }
+        let bytes: u64 = sites.iter().map(|site| site.bytes).sum();
+        let nanos: u64 = sites.iter().map(|site| site.nanos).sum();
+        println!(
+            "the sites add up to {bytes} bytes and {:.1} ms, and the counter of the tokens holds \
+             {} bytes and {:.1} ms",
+            nanos as f64 / 1e6,
+            total.download_bytes,
+            total.download_nanos as f64 / 1e6
+        );
+        assert_eq!(
+            bytes, total.download_bytes,
+            "the bytes of the sites do not add up to the download counter of the tokens"
+        );
+        assert_eq!(
+            nanos, total.download_nanos,
+            "the time of the sites does not add up to the download counter of the tokens"
+        );
+    }
+
     println!(
         "\nthe whole sequence of {tokens} tokens took {:.1} s",
         total.nanos as f64 / 1e9

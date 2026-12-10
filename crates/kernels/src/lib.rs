@@ -4,6 +4,8 @@ pub mod cuda;
 pub use cpu_ref::{CpuBuf, CpuRefBackend};
 pub use cuda::{CudaBackend, CudaBuf};
 
+use std::cell::Cell;
+
 use thiserror::Error;
 
 use quant::GgmlType;
@@ -768,8 +770,83 @@ pub trait Backend {
         None
     }
 
+    /// What the device-to-host copies cost, by the site that made them, or
+    /// `None` when this backend does not measure.
+    ///
+    /// The names are the names of the [`DownloadScope`]s the copies were made
+    /// in, plus [`UNLABELLED_SITE`] for the copies made outside every scope. A
+    /// backend that does not measure reports nothing at all rather than an
+    /// empty list, so a reader never reads "no download was made" where no
+    /// count was taken. The bytes and the time of the sites add up to
+    /// [`BackendStats::download_bytes`] and [`BackendStats::download_nanos`].
+    fn download_sites(&self) -> Option<Vec<DownloadSite>> {
+        None
+    }
+
     /// Forgets the counters, so a measurement starts from zero.
     fn reset_stats(&self) {}
+}
+
+/// The name the downloads made outside every [`DownloadScope`] are counted
+/// under.
+pub const UNLABELLED_SITE: &str = "(no site)";
+
+thread_local! {
+    /// The site the thread is inside, or `None` when it is inside none.
+    static DOWNLOAD_SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// The site the downloads of this thread are counted under right now, or `None`
+/// when the thread is inside no scope.
+pub fn download_site() -> Option<&'static str> {
+    DOWNLOAD_SITE.try_with(|site| site.get()).unwrap_or(None)
+}
+
+/// Names the downloads a thread makes until the scope is dropped.
+///
+/// The counters of a backend add every device-to-host copy into one number, so
+/// a run that spends 17 ms a token downloading says nothing about which copy
+/// that was. A scope says which of them a measurement is looking at.
+///
+/// A scope nests: the innermost one names the downloads made inside it, and
+/// dropping it restores the scope around it. A scope is released by a panic as
+/// well, so one failing call site cannot mislabel the downloads that follow it.
+///
+/// The name is a `&'static str`, so naming a site costs no allocation on the
+/// copies that follow it.
+pub struct DownloadScope {
+    /// The site that was named before this one, restored when this one ends.
+    previous: Option<&'static str>,
+}
+
+impl DownloadScope {
+    /// Names the downloads of this thread `name` until the returned scope is
+    /// dropped.
+    pub fn new(name: &'static str) -> Self {
+        let previous = download_site();
+        let _ = DOWNLOAD_SITE.try_with(|site| site.set(Some(name)));
+        Self { previous }
+    }
+}
+
+impl Drop for DownloadScope {
+    fn drop(&mut self) {
+        let _ = DOWNLOAD_SITE.try_with(|site| site.set(self.previous));
+    }
+}
+
+/// What the downloads of one site cost.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DownloadSite {
+    /// The name of the scope the downloads were made in.
+    pub name: String,
+    /// How many copies were made.
+    pub calls: u64,
+    /// The bytes those copies moved.
+    pub bytes: u64,
+    /// The nanoseconds those copies took, which includes the work the device
+    /// had not finished when the host asked for the bytes.
+    pub nanos: u64,
 }
 
 /// Where a backend spent its bytes and its time.

@@ -12,8 +12,8 @@ use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
 
 use crate::{
-    gemm_gather_layout, gemm_layout, gemv_at_layout, Backend, BackendStats, KernelError, KvDType,
-    RopeParams, GEMM_MAX_BATCH,
+    download_site, gemm_gather_layout, gemm_layout, gemv_at_layout, Backend, BackendStats,
+    DownloadSite, KernelError, KvDType, RopeParams, GEMM_MAX_BATCH, UNLABELLED_SITE,
 };
 
 /// Every kernel this backend can launch. The list grows as kernels are added;
@@ -277,10 +277,11 @@ struct GraphCell(CudaGraph);
 
 unsafe impl Send for GraphCell {}
 
-/// What a backend measured: the counters, and the launches by kernel name.
+/// What a backend measured: the counters, the launches by kernel name, and the
+/// downloads by the site that made them.
 ///
-/// Both are taken under one lock, so a reader never sees a launch counted in
-/// one of them and missing from the other.
+/// All three are taken under one lock, so a reader never sees a launch counted
+/// in one of them and missing from the other.
 #[derive(Default)]
 struct Measurement {
     /// The counters a reader asks for.
@@ -288,6 +289,17 @@ struct Measurement {
     /// How many times each kernel was launched, under the name it was launched
     /// with.
     launches_by_name: BTreeMap<String, u64>,
+    /// What the device-to-host copies cost, under the name of the site that
+    /// made them.
+    downloads_by_site: BTreeMap<&'static str, SiteCount>,
+}
+
+/// What the downloads of one site cost.
+#[derive(Default)]
+struct SiteCount {
+    calls: u64,
+    bytes: u64,
+    nanos: u64,
 }
 
 impl Measurement {
@@ -302,6 +314,19 @@ impl Measurement {
         } else {
             self.launches_by_name.insert(name.to_string(), 1);
         }
+    }
+
+    /// Counts one download of `bytes` bytes that took `nanos`, under the site
+    /// the thread is inside.
+    ///
+    /// The site is read once here, so a download is counted under one name and
+    /// the counts of the sites add up to the counters of the backend.
+    fn count_download(&mut self, bytes: u64, nanos: u64) {
+        let site = download_site().unwrap_or(UNLABELLED_SITE);
+        let count = self.downloads_by_site.entry(site).or_default();
+        count.calls += 1;
+        count.bytes += bytes;
+        count.nanos += nanos;
     }
 }
 
@@ -477,8 +502,13 @@ impl CudaBackend {
             .clone_dtoh(&src.data)
             .map_err(|e| KernelError::Backend(format!("download: {e}")))?;
         self.measure(|measurement| {
-            measurement.stats.download_bytes += host.len() as u64;
-            measurement.stats.download_nanos += started.elapsed().as_nanos() as u64;
+            // The two counters are given the same bytes and the same time, so
+            // the sites add up to the counters of the backend exactly.
+            let bytes = host.len() as u64;
+            let nanos = started.elapsed().as_nanos() as u64;
+            measurement.stats.download_bytes += bytes;
+            measurement.stats.download_nanos += nanos;
+            measurement.count_download(bytes, nanos);
         });
         if host.len() != dst.len() {
             return Err(KernelError::BadSize {
@@ -1423,6 +1453,22 @@ impl Backend for CudaBackend {
                 .launches_by_name
                 .iter()
                 .map(|(name, count)| (name.clone(), *count))
+                .collect(),
+        )
+    }
+
+    fn download_sites(&self) -> Option<Vec<DownloadSite>> {
+        let measurement = self.stats.lock().ok()?;
+        Some(
+            measurement
+                .downloads_by_site
+                .iter()
+                .map(|(name, count)| DownloadSite {
+                    name: (*name).to_string(),
+                    calls: count.calls,
+                    bytes: count.bytes,
+                    nanos: count.nanos,
+                })
                 .collect(),
         )
     }
