@@ -11,7 +11,10 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
 
-use crate::{gemv_at_layout, Backend, BackendStats, KernelError, KvDType, RopeParams};
+use crate::{
+    gemm_layout, gemv_at_layout, Backend, BackendStats, KernelError, KvDType, RopeParams,
+    GEMM_MAX_BATCH,
+};
 
 /// Every kernel this backend can launch. The list grows as kernels are added;
 /// a name that is missing from the loaded PTX is a startup error, not a
@@ -52,6 +55,23 @@ const KERNEL_NAMES: &[&str] = &[
     "gemv_gather_iq4_xs",
     "gemv_gather_iq3_xxs",
     "gemv_gather_iq3_s",
+    "gemm_f32",
+    "gemm_f16",
+    "gemm_bf16",
+    "gemm_q4_0",
+    "gemm_q4_1",
+    "gemm_q5_0",
+    "gemm_q5_1",
+    "gemm_q8_0",
+    "gemm_q2_k",
+    "gemm_q3_k",
+    "gemm_q4_k",
+    "gemm_q5_k",
+    "gemm_q6_k",
+    "gemm_iq4_nl",
+    "gemm_iq4_xs",
+    "gemm_iq3_xxs",
+    "gemm_iq3_s",
     "gather_f32",
     "gather_f16",
     "gather_bf16",
@@ -644,11 +664,33 @@ fn gemv_gather_kernel(ty: GgmlType) -> &'static str {
     }
 }
 
+/// The committed kernel that computes the batched form for one weight type.
+fn gemm_kernel(ty: GgmlType) -> &'static str {
+    match ty {
+        GgmlType::F32 => "gemm_f32",
+        GgmlType::F16 => "gemm_f16",
+        GgmlType::Bf16 => "gemm_bf16",
+        GgmlType::Q4_0 => "gemm_q4_0",
+        GgmlType::Q4_1 => "gemm_q4_1",
+        GgmlType::Q5_0 => "gemm_q5_0",
+        GgmlType::Q5_1 => "gemm_q5_1",
+        GgmlType::Q8_0 => "gemm_q8_0",
+        GgmlType::Q2K => "gemm_q2_k",
+        GgmlType::Q3K => "gemm_q3_k",
+        GgmlType::Q4K => "gemm_q4_k",
+        GgmlType::Q5K => "gemm_q5_k",
+        GgmlType::Q6K => "gemm_q6_k",
+        GgmlType::Iq4Nl => "gemm_iq4_nl",
+        GgmlType::Iq4Xs => "gemm_iq4_xs",
+        GgmlType::Iq3Xxs => "gemm_iq3_xxs",
+        GgmlType::Iq3S => "gemm_iq3_s",
+    }
+}
+
 /// The launch of a kernel that gives one thread to each of `len` elements.
 fn elementwise_launch_config(len: u32) -> LaunchConfig {
     LaunchConfig::for_num_elems(len)
 }
-
 /// The CUDA backend. Every operation is a launch of one of the committed
 /// kernels, except `argmax`, which is done on the host because the engine
 /// downloads the logits every step anyway.
@@ -957,6 +999,87 @@ impl Backend for CudaBackend {
                 "launch {name} rows={rows} cols={cols} count={count} x_stride={x_stride}: {e}"
             ))
         })
+    }
+
+    /// `batch` vectors against the same weights in one pass over the weights.
+    ///
+    /// A launch computes at most [`GEMM_MAX_BATCH`] vectors, so a longer batch
+    /// is split into several launches that read the same weights. The weights
+    /// are therefore read `ceil(batch / GEMM_MAX_BATCH)` times, and each launch
+    /// reads the slice of `x` and writes the slice of `y` that belong to it.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        ty: GgmlType,
+        w: &CudaBuf,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        x: &CudaBuf,
+        y: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if batch == 0 || rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        gemm_layout(
+            ty,
+            w.data.len(),
+            rows,
+            cols,
+            batch,
+            x.data.len(),
+            y.data.len(),
+        )?;
+
+        let name = gemm_kernel(ty);
+        let rows_u32 = as_u32(rows, "gemm rows")?;
+        let cols_u32 = as_u32(cols, "gemm cols")?;
+        let cfg = gemv_launch_config(rows_u32);
+        let x_len = x.data.len();
+        let y_len = y.data.len();
+        let mut done = 0usize;
+        while done < batch {
+            let n = (batch - done).min(GEMM_MAX_BATCH);
+            let x_start = done * cols * 4;
+            let x_end = x_start + n * cols * 4;
+            let y_start = done * rows * 4;
+            let y_end = y_start + n * rows * 4;
+            // The views are the windows of the batch this launch computes: the
+            // kernel is handed a pointer and a count, so a chunk of a longer
+            // batch is a window and not a copy.
+            let x_view = x.data.try_slice(x_start..x_end).ok_or_else(|| {
+                KernelError::Backend(format!(
+                    "gemm: cannot build a view over bytes {x_start}..{x_end} of a {x_len}-byte activation buffer"
+                ))
+            })?;
+            let mut y_view = y.data.try_slice_mut(y_start..y_end).ok_or_else(|| {
+                KernelError::Backend(format!(
+                    "gemm: cannot build a view over bytes {y_start}..{y_end} of a {y_len}-byte answer buffer"
+                ))
+            })?;
+
+            let f = self.func(name)?;
+            let n_u32 = as_u32(n, "gemm batch")?;
+            let mut builder = self.stream.launch_builder(f);
+            builder.arg(&w.data);
+            builder.arg(&x_view);
+            builder.arg(&mut y_view);
+            builder.arg(&rows_u32);
+            builder.arg(&cols_u32);
+            builder.arg(&n_u32);
+            // SAFETY: the host checked that `w` holds `rows * byte_len(ty, cols)`
+            // bytes, that `x` holds `batch * cols` floats and that `y` holds
+            // `batch * rows` floats; this launch reads and writes the `n * cols`
+            // floats of `x` and the `n * rows` floats of `y` that its views
+            // cover, and nothing else.
+            unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+                KernelError::Backend(format!(
+                    "launch {name} rows={rows} cols={cols} batch={n} at {done}: {e}"
+                ))
+            })?;
+            done += n;
+        }
+        Ok(())
     }
 
     fn weighted_sum(

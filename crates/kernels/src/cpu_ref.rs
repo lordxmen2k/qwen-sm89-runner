@@ -2,7 +2,7 @@ use half::f16;
 
 use quant::{dequantize, GgmlType};
 
-use crate::{gemv_at_layout, Backend, KernelError, KvDType, RopeParams};
+use crate::{gemm_layout, gemv_at_layout, Backend, KernelError, KvDType, RopeParams};
 
 /// A plain byte buffer. Every backend buffer is byte-addressed: f32 arrays are
 /// len * 4 bytes in little-endian order, quantized weights are raw block bytes,
@@ -276,6 +276,42 @@ impl Backend for CpuRefBackend {
                     acc += row[c] * x.f32_at(x_at + c);
                 }
                 y.set_f32(e * rows + r, acc);
+            }
+        }
+        Ok(())
+    }
+
+    /// The batched form: one pass over the weights, `batch` vectors.
+    ///
+    /// The row is dequantized once and dotted with every vector of the batch,
+    /// in the order the plain reference dots it, so a row of this answer and
+    /// the same row of a `gemv` are the same sum.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        ty: GgmlType,
+        w: &CpuBuf,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        x: &CpuBuf,
+        y: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if batch == 0 || rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let layout = gemm_layout(ty, w.len(), rows, cols, batch, x.len(), y.len())?;
+        let src = w.as_bytes();
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            let at = r * layout.row_bytes;
+            dequantize(ty, &src[at..at + layout.row_bytes], &mut row)?;
+            for b in 0..batch {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += row[c] * x.f32_at(b * cols + c);
+                }
+                y.set_f32(b * rows + r, acc);
             }
         }
         Ok(())

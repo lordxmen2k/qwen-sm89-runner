@@ -216,6 +216,35 @@ pub trait Backend {
         y: &mut Self::Buf,
     ) -> Result<(), KernelError>;
 
+    /// Compute `y[b * rows + r] = W[r]·x[b * cols ..]` for `batch` vectors
+    /// against the same `rows × cols` weight block: one launch, one pass over
+    /// the weights.
+    ///
+    /// This is the shape a prompt has. A GEMV reads every weight byte to
+    /// multiply it by one activation, so a prompt of `batch` tokens reads the
+    /// weights `batch` times; here each decoded weight is multiplied by all
+    /// `batch` activations, so the weights are read once. `x` holds
+    /// `batch * cols` floats and `y` holds `batch * rows` floats; a buffer that
+    /// is shorter is refused.
+    ///
+    /// A row of the answer is the same sum, in the same order, as the GEMV of
+    /// the same vector, so a batched row and a GEMV row agree to the last bit
+    /// on the CUDA backend.
+    fn gemm(
+        &self,
+        _ty: GgmlType,
+        _w: &Self::Buf,
+        _rows: usize,
+        _cols: usize,
+        _batch: usize,
+        _x: &Self::Buf,
+        _y: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(KernelError::Backend(
+            "gemm is not implemented on this backend".into(),
+        ))
+    }
+
     /// `out[i] = Σ_e weights[e] * inputs[e * len + i]` for `count` lists of
     /// `len` f32 elements: the routed experts of a layer, each with the weight
     /// the router gave it.
@@ -780,6 +809,70 @@ pub(crate) fn gemv_at_layout(
     if y_len < y_want {
         return Err(KernelError::BadSize {
             name: "gemv y",
+            got: y_len,
+            want: y_want,
+        });
+    }
+    Ok(GemvLayout { row_bytes, need })
+}
+
+/// The most vectors one batched launch computes.
+///
+/// The batched kernels keep one accumulator per vector in a fixed array of this
+/// size, so the host splits a longer batch into several launches. The number is
+/// the `BARRACUDA_GEMM_MAX_BATCH` of `kernels/gemv.cu`.
+pub const GEMM_MAX_BATCH: usize = 16;
+
+/// The checks every `gemm` has to pass, shared by both backends so that the
+/// device refuses exactly what the CPU reference refuses.
+///
+/// The returned layout describes the weight block that was asked for. A request
+/// that does not fit in the buffers it names is an error, never a read past the
+/// end of an allocation.
+pub(crate) fn gemm_layout(
+    ty: GgmlType,
+    w_len: usize,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+    x_len: usize,
+    y_len: usize,
+) -> Result<GemvLayout, KernelError> {
+    // The kernels read whole ggml blocks, so a column count that is not a
+    // multiple of the block size is refused rather than truncated.
+    let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+    let need = rows.checked_mul(row_bytes).ok_or_else(|| {
+        KernelError::Backend("gemm: the weight block size does not fit in a usize".into())
+    })?;
+    if w_len < need {
+        return Err(KernelError::BadSize {
+            name: "gemm weight",
+            got: w_len,
+            want: need,
+        });
+    }
+    let x_want = batch
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            KernelError::Backend("gemm: the activation size does not fit in a usize".into())
+        })?;
+    if x_len < x_want {
+        return Err(KernelError::BadSize {
+            name: "gemm x",
+            got: x_len,
+            want: x_want,
+        });
+    }
+    let y_want = batch
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            KernelError::Backend("gemm: the answer size does not fit in a usize".into())
+        })?;
+    if y_len < y_want {
+        return Err(KernelError::BadSize {
+            name: "gemm y",
             got: y_len,
             want: y_want,
         });
