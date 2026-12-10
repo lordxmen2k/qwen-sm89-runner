@@ -436,3 +436,95 @@ fn a_split_refuses_a_destination_it_does_not_fill() {
         "four elements are asked of a destination of two"
     );
 }
+
+/// The gate of a gated delta net is the exponential of the softplus of its
+/// alpha times `a`, and the beta of the correction is the sigmoid of the other
+/// half of the projection. Both come out of one call, so a layer does not read
+/// its projection back to the host to compute them.
+#[test]
+fn the_gate_and_the_beta_of_a_head_are_the_softplus_and_the_sigmoid() {
+    let b = CpuRefBackend::new();
+    // Two value heads: the betas first, then the alphas.
+    let ba = f32_buf(&b, &[0.0, 1.0, 0.5, -1.0]);
+    let dt = f32_buf(&b, &[0.0, 0.0]);
+    let a = f32_buf(&b, &[1.0, 0.5]);
+    let mut gate = b.alloc(2 * 4).unwrap();
+    let mut beta = b.alloc(2 * 4).unwrap();
+    b.gdn_gate_beta(&ba, &dt, &a, 2, &mut gate, &mut beta)
+        .unwrap();
+
+    // Head 0: softplus(0.5) = ln(1 + e^0.5) = 0.97407698, times 1.0, and
+    // e^that is 1 + e^0.5 = 2.6487213. The beta is the sigmoid of zero.
+    // Head 1: softplus(-1) = ln(1 + e^-1) = 0.31326169, times 0.5 is
+    // 0.15663084, and e^that is 1.1695638. The beta is the sigmoid of one.
+    close(&read_f32(&b, &gate), &[2.648_721_3, 1.169_563_8]);
+    close(&read_f32(&b, &beta), &[0.5, 0.731_058_6]);
+}
+
+/// An alpha large enough to overflow an exponential is its own softplus, so a
+/// gate that multiplies it by zero stays a number instead of becoming the
+/// infinity that `ln(1 + exp(alpha))` would give.
+#[test]
+fn an_alpha_past_twenty_is_its_own_softplus() {
+    let b = CpuRefBackend::new();
+    let ba = f32_buf(&b, &[0.0, 100.0]);
+    let dt = f32_buf(&b, &[0.0]);
+    let a = f32_buf(&b, &[0.0]);
+    let mut gate = b.alloc(4).unwrap();
+    let mut beta = b.alloc(4).unwrap();
+    b.gdn_gate_beta(&ba, &dt, &a, 1, &mut gate, &mut beta)
+        .unwrap();
+
+    let got = read_f32(&b, &gate);
+    assert!(
+        got[0].is_finite() && (got[0] - 1.0).abs() < 1e-6,
+        "the gate of an alpha of a hundred times zero is one, not a number: {got:?}"
+    );
+    close(&read_f32(&b, &beta), &[0.5]);
+}
+
+/// A gate and a beta that ask for more value heads than the projection holds
+/// are refused rather than read out of bounds.
+#[test]
+fn a_gate_beta_refuses_a_projection_it_does_not_fill() {
+    let b = CpuRefBackend::new();
+    // Two value heads need four elements; the projection holds three.
+    let ba = f32_buf(&b, &[0.0, 1.0, 2.0]);
+    let dt = f32_buf(&b, &[0.0, 0.0]);
+    let a = f32_buf(&b, &[1.0, 1.0]);
+    let mut gate = b.alloc(2 * 4).unwrap();
+    let mut beta = b.alloc(2 * 4).unwrap();
+    assert!(
+        b.gdn_gate_beta(&ba, &dt, &a, 2, &mut gate, &mut beta)
+            .is_err(),
+        "four elements are asked of a projection of three"
+    );
+}
+
+/// The gate of a shared expert is one value the device already holds, and the
+/// vector it scales is scaled by the sigmoid of that value without the value
+/// coming back to the host.
+#[test]
+fn a_vector_is_scaled_by_the_sigmoid_of_a_value_it_is_given() {
+    let b = CpuRefBackend::new();
+    let scalar = f32_buf(&b, &[0.0]);
+    let x = f32_buf(&b, &[1.0, 2.0, 3.0]);
+    let mut out = b.alloc(3 * 4).unwrap();
+    b.sigmoid_scale(&scalar, &x, 3, &mut out).unwrap();
+
+    // The sigmoid of zero is a half.
+    close(&read_f32(&b, &out), &[0.5, 1.0, 1.5]);
+}
+
+/// A scale that is given no value to take the sigmoid of is refused.
+#[test]
+fn a_scale_refuses_a_scalar_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let scalar = b.alloc(0).unwrap();
+    let x = f32_buf(&b, &[1.0]);
+    let mut out = b.alloc(4).unwrap();
+    assert!(
+        b.sigmoid_scale(&scalar, &x, 1, &mut out).is_err(),
+        "a scalar of no bytes holds no value"
+    );
+}

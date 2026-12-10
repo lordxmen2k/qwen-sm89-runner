@@ -826,3 +826,121 @@ fn split_q_gate_matches_the_cpu_reference_in_one_launch() {
     let launches: u64 = names.iter().map(|(_, count)| *count).sum();
     assert_eq!(launches, 1, "the split is one launch: {names:?}");
 }
+
+/// The gate and the beta of a gated delta net are what the reference computes,
+/// in one launch, and a projection that is too short is refused.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gdn_gate_beta_matches_the_cpu_reference_in_one_launch() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let v_heads = 8usize;
+    let ba = random_f32(2 * v_heads, 11);
+    let dt = random_f32(v_heads, 12);
+    let a = random_f32(v_heads, 13);
+
+    let mut want_gate = c.alloc(v_heads * 4).unwrap();
+    let mut want_beta = c.alloc(v_heads * 4).unwrap();
+    c.gdn_gate_beta(
+        &cpu_f32(&c, &ba),
+        &cpu_f32(&c, &dt),
+        &cpu_f32(&c, &a),
+        v_heads,
+        &mut want_gate,
+        &mut want_beta,
+    )
+    .unwrap();
+
+    let mut got_gate = g.alloc_bytes(v_heads * 4).unwrap();
+    let mut got_beta = g.alloc_bytes(v_heads * 4).unwrap();
+    let dev_ba = g.upload_bytes(&f32_bytes(&ba)).unwrap();
+    let dev_dt = g.upload_bytes(&f32_bytes(&dt)).unwrap();
+    let dev_a = g.upload_bytes(&f32_bytes(&a)).unwrap();
+    g.reset_stats();
+    g.gdn_gate_beta(
+        &dev_ba,
+        &dev_dt,
+        &dev_a,
+        v_heads,
+        &mut got_gate,
+        &mut got_beta,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+
+    assert_close(
+        "gdn_gate_beta gate",
+        &cuda_read(&g, &got_gate),
+        &cpu_read(&c, &want_gate),
+    );
+    assert_close(
+        "gdn_gate_beta beta",
+        &cuda_read(&g, &got_beta),
+        &cpu_read(&c, &want_beta),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the gate and the beta are one launch: {names:?}"
+    );
+
+    // A projection that does not hold two values a head is refused rather than
+    // read past its end.
+    let short = g.upload_bytes(&f32_bytes(&ba[..v_heads])).unwrap();
+    refuses(
+        "gdn_gate_beta ba",
+        g.gdn_gate_beta(
+            &short,
+            &dev_dt,
+            &dev_a,
+            v_heads,
+            &mut got_gate,
+            &mut got_beta,
+        ),
+    );
+}
+
+/// A vector scaled by the sigmoid of a value the device holds is what the
+/// reference computes, in one launch, and a scalar of no bytes is refused.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn sigmoid_scale_matches_the_cpu_reference_in_one_launch() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let len = 37usize;
+    let scalar = random_f32(1, 21);
+    let x = random_f32(len, 22);
+
+    let mut want = c.alloc(len * 4).unwrap();
+    c.sigmoid_scale(&cpu_f32(&c, &scalar), &cpu_f32(&c, &x), len, &mut want)
+        .unwrap();
+
+    let mut got = g.alloc_bytes(len * 4).unwrap();
+    let dev_scalar = g.upload_bytes(&f32_bytes(&scalar)).unwrap();
+    let dev_x = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    g.reset_stats();
+    g.sigmoid_scale(&dev_scalar, &dev_x, len, &mut got).unwrap();
+    g.sync_stream().unwrap();
+
+    assert_close(
+        "sigmoid_scale out",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the scale is one launch: {names:?}");
+
+    let empty = g.alloc_bytes(0).unwrap();
+    refuses(
+        "sigmoid_scale scalar",
+        g.sigmoid_scale(&empty, &dev_x, len, &mut got),
+    );
+}

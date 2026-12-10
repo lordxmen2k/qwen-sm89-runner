@@ -444,3 +444,58 @@ extern "C" __global__ void split_q_gate(
     q[i] = src[at];
     gate[i] = src[at + head_dim];
 }
+
+// ------------------------------------------------------------ gdn_gate_beta
+
+// The gate of the recurrence and the beta of the correction of a gated delta
+// net, from the projection the layer computes and the two small tensors the
+// file carries. `ba` holds `v_heads` betas and then `v_heads` alphas, `dt` and
+// `a` hold one value per value head, and `gate` and `beta` receive one value
+// each per value head.
+//
+// One thread owns one value head, so it reads three elements and writes two
+// and no two threads touch the same element.
+//
+// The host twin computes `exp(alpha).ln_1p()` and `expf`/`log1pf` here are the
+// same functions to within an ulp rather than the same bits: unlike the square
+// root of the norms, no correctly rounded exponential is available on either
+// side, so the two agree to a few ulp and not exactly.
+extern "C" __global__ void gdn_gate_beta(
+    const float* __restrict__ ba,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    unsigned int v_heads,
+    float* __restrict__ gate,
+    float* __restrict__ beta)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= v_heads) {
+        return;
+    }
+    const float alpha = ba[v_heads + i] + dt[i];
+    const float softplus = alpha > 20.0f ? alpha : log1pf(expf(alpha));
+    gate[i] = expf(softplus * a[i]);
+    beta[i] = 1.0f / (1.0f + expf(-ba[i]));
+}
+
+// ------------------------------------------------------------ sigmoid_scale
+
+// A vector scaled by the sigmoid of a value that lives on the device. The gate
+// of a shared expert is one value the device already holds, and reading it back
+// to the host would wait for every kernel before it to finish.
+//
+// Every thread reads the one scalar and writes one element of its own, so no
+// two threads write the same element and the scalar is read-only.
+extern "C" __global__ void sigmoid_scale(
+    const float* __restrict__ scalar,
+    const float* __restrict__ x,
+    unsigned int len,
+    float* __restrict__ out)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    const float gate = 1.0f / (1.0f + expf(-scalar[0]));
+    out[i] = x[i] * gate;
+}

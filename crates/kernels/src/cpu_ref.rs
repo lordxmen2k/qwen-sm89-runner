@@ -133,6 +133,18 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn upload_into(&self, dst: &mut CpuBuf, src: &[u8]) -> Result<(), KernelError> {
+        if dst.bytes.len() != src.len() {
+            return Err(KernelError::BadSize {
+                name: "upload_into",
+                got: src.len(),
+                want: dst.bytes.len(),
+            });
+        }
+        dst.bytes.copy_from_slice(src);
+        Ok(())
+    }
+
     fn upload_at(&self, dst: &mut CpuBuf, offset: usize, src: &[u8]) -> Result<(), KernelError> {
         let len = dst.bytes.len();
         let end = offset.checked_add(src.len()).ok_or(KernelError::BadSize {
@@ -716,6 +728,53 @@ impl Backend for CpuRefBackend {
                 q.set_f32(to, src.f32_at(from));
                 gate.set_f32(to, src.f32_at(from + head_dim));
             }
+        }
+        Ok(())
+    }
+
+    fn gdn_gate_beta(
+        &self,
+        ba: &CpuBuf,
+        dt: &CpuBuf,
+        a: &CpuBuf,
+        v_heads: usize,
+        gate: &mut CpuBuf,
+        beta: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let both = v_heads.checked_mul(2).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta: the projection size overflows".into())
+        })?;
+        ba.need("gdn_gate_beta ba", both * 4)?;
+        dt.need("gdn_gate_beta dt", v_heads * 4)?;
+        a.need("gdn_gate_beta a", v_heads * 4)?;
+        gate.need("gdn_gate_beta gate", v_heads * 4)?;
+        beta.need("gdn_gate_beta beta", v_heads * 4)?;
+        for i in 0..v_heads {
+            let alpha = ba.f32_at(v_heads + i) + dt.f32_at(i);
+            let softplus = if alpha > 20.0 {
+                alpha
+            } else {
+                alpha.exp().ln_1p()
+            };
+            gate.set_f32(i, (softplus * a.f32_at(i)).exp());
+            beta.set_f32(i, 1.0 / (1.0 + (-ba.f32_at(i)).exp()));
+        }
+        Ok(())
+    }
+
+    fn sigmoid_scale(
+        &self,
+        scalar: &CpuBuf,
+        x: &CpuBuf,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        scalar.need("sigmoid_scale scalar", 4)?;
+        x.need("sigmoid_scale x", len * 4)?;
+        out.need("sigmoid_scale out", len * 4)?;
+        let gate = 1.0 / (1.0 + (-scalar.f32_at(0)).exp());
+        for i in 0..len {
+            out.set_f32(i, x.f32_at(i) * gate);
         }
         Ok(())
     }

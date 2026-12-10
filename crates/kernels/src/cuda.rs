@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    sys, CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, LaunchConfig,
+    PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
@@ -93,6 +94,8 @@ const KERNEL_NAMES: &[&str] = &[
     "indexer_score",
     "indexer_score_masked",
     "split_q_gate",
+    "gdn_gate_beta",
+    "sigmoid_scale",
 ];
 
 /// Block size for every kernel that uses a shared-memory tree reduction.
@@ -220,7 +223,19 @@ pub struct CudaBackend {
     /// and a reader who wants a measurement of one run calls
     /// [`Backend::reset_stats`] before it.
     stats: Mutex<Measurement>,
+    /// What this backend recorded, by the slot it was recorded under.
+    graphs: Mutex<HashMap<u32, GraphCell>>,
 }
+
+/// A recorded graph, kept behind a lock so a backend can hand it out behind
+/// `&self`.
+///
+/// SAFETY: a graph is not thread safe, and this wrapper only ever moves one to
+/// another thread under the lock of the map it sits in, so no two threads
+/// touch a graph at a time. The backend owns one stream and records on it.
+struct GraphCell(CudaGraph);
+
+unsafe impl Send for GraphCell {}
 
 /// What a backend measured: the counters, and the launches by kernel name.
 ///
@@ -278,7 +293,19 @@ impl CudaBackend {
     pub fn new() -> Result<CudaBackend, KernelError> {
         let ctx = CudaContext::new(0)
             .map_err(|e| KernelError::Backend(format!("cuda init on device 0: {e}")))?;
-        let stream = ctx.default_stream();
+        // A stream of its own, and not the default one: the legacy default
+        // stream cannot be captured, so a backend that runs on it can never
+        // record what it does. A stream of its own also turns on the event
+        // tracking that keeps slices safe across streams, which this backend
+        // does not need and which a capture cannot contain.
+        //
+        // SAFETY: every buffer this backend allocates is allocated on, written
+        // on and read on the one stream below, and no other stream exists, so
+        // there is no cross-stream use for an event to order.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| KernelError::Backend(format!("a stream of its own: {e}")))?;
 
         let dir = Self::kernel_dir();
         let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -339,6 +366,7 @@ impl CudaBackend {
             copy_scratch: Mutex::new(None),
             next_allocation: AtomicU64::new(0),
             stats: Mutex::new(Measurement::default()),
+            graphs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -433,6 +461,27 @@ impl CudaBackend {
             measurement.stats.sync_nanos += started.elapsed().as_nanos() as u64;
         });
         outcome
+    }
+
+    /// Starts recording what this stream is asked to do, instead of doing it.
+    ///
+    /// Nothing runs while the stream is capturing: a launch is recorded, and
+    /// anything that would wait for the device or ask it for memory is an
+    /// error. So a capture holds kernels, and copies into buffers that already
+    /// exist, and nothing else.
+    pub fn begin_capture(&self) -> Result<(), KernelError> {
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| KernelError::Backend(format!("begin capture: {e}")))
+    }
+
+    /// Ends the recording and instantiates what was recorded, so it can be
+    /// replayed with one launch.
+    pub fn end_capture(&self) -> Result<CudaGraph, KernelError> {
+        self.stream
+            .end_capture(sys::CUgraphInstantiate_flags(0))
+            .map_err(|e| KernelError::Backend(format!("end capture: {e}")))?
+            .ok_or_else(|| KernelError::Backend("the capture recorded nothing".into()))
     }
 
     /// The M2 proof path. Kept as a permanent PTX-loading self-test.
@@ -643,6 +692,27 @@ impl Backend for CudaBackend {
         self.download_bytes(src, dst)
     }
 
+    fn upload_into(&self, dst: &mut CudaBuf, src: &[u8]) -> Result<(), KernelError> {
+        if dst.data.len() != src.len() {
+            return Err(KernelError::BadSize {
+                name: "upload_into",
+                got: src.len(),
+                want: dst.data.len(),
+            });
+        }
+        // The buffer keeps its allocation, so a launch that was recorded
+        // against it still reads the memory it read when it was recorded.
+        let started = Instant::now();
+        self.stream
+            .memcpy_htod(src, &mut dst.data)
+            .map_err(|e| KernelError::Backend(format!("upload_into {} bytes: {e}", src.len())))?;
+        self.measure(|measurement| {
+            measurement.stats.upload_bytes += src.len() as u64;
+            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        });
+        Ok(())
+    }
+
     fn upload_at(&self, dst: &mut CudaBuf, offset: usize, src: &[u8]) -> Result<(), KernelError> {
         let len = dst.data.len();
         let end = offset.checked_add(src.len()).ok_or(KernelError::BadSize {
@@ -824,17 +894,42 @@ impl Backend for CudaBackend {
             KernelError::Backend("gemv_gather: the scratch lock is poisoned".into())
         })?;
         if guard.as_ref().is_none_or(|b| b.len() < bytes) {
+            // An allocation made while the stream is recording becomes part of
+            // the recording, and a recording that allocates replays once and
+            // then fails. A caller that records a gather asks for the buffer
+            // first, through `reserve_gather_offsets`.
+            let status = self
+                .stream
+                .capture_status()
+                .map_err(|e| KernelError::Backend(format!("gemv_gather: capture status: {e}")))?;
+            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(KernelError::Backend(format!(
+                    "gemv_gather: the buffer for {count} offsets does not exist and cannot be \
+                     allocated while the stream is recording; ask for it with \
+                     reserve_gather_offsets before the recording starts"
+                )));
+            }
             *guard = Some(self.alloc_bytes(bytes)?);
         }
         let scratch = guard.as_mut().ok_or_else(|| {
             KernelError::Backend("gemv_gather: the scratch buffer is missing".into())
         })?;
-        let raw: Vec<u8> = offsets[..count]
-            .iter()
-            .flat_map(|offset| offset.to_le_bytes())
-            .collect();
+        // The copy reads the memory of the caller's list, not a copy of it: a
+        // sequence of launches that was recorded once reads these bytes again
+        // when it replays, and the caller is the one that keeps them alive and
+        // writes the offsets of the next token into them. A copy made here
+        // would be released when this call returns, and the recording would
+        // read memory that has been freed.
+        //
+        // SAFETY: the offsets are plain 64-bit integers, which have no padding
+        // and no invalid bit patterns, so the `count * 8` bytes that follow the
+        // first offset are exactly the bytes the kernel reads, in the order the
+        // kernel reads them on a little-endian target; the slice is only read,
+        // never written, and its length is the byte count of the `count`
+        // offsets the kernel is given.
+        let raw: &[u8] = unsafe { std::slice::from_raw_parts(offsets.as_ptr().cast(), bytes) };
         self.stream
-            .memcpy_htod(&raw, &mut scratch.data)
+            .memcpy_htod(raw, &mut scratch.data)
             .map_err(|e| KernelError::Backend(format!("gemv_gather offsets: {e}")))?;
 
         let f = self.func(name)?;
@@ -1771,6 +1866,168 @@ impl Backend for CudaBackend {
                 "launch split_q_gate heads={heads} head_dim={head_dim}: {e}"
             ))
         })
+    }
+
+    fn gdn_gate_beta(
+        &self,
+        ba: &CudaBuf,
+        dt: &CudaBuf,
+        a: &CudaBuf,
+        v_heads: usize,
+        gate: &mut CudaBuf,
+        beta: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let both = v_heads.checked_mul(2).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta: the projection size overflows".into())
+        })?;
+        need(
+            ba,
+            "gdn_gate_beta ba",
+            byte_count(&[both, 4], "gdn_gate_beta ba")?,
+        )?;
+        need(
+            dt,
+            "gdn_gate_beta dt",
+            byte_count(&[v_heads, 4], "gdn_gate_beta dt")?,
+        )?;
+        need(
+            a,
+            "gdn_gate_beta a",
+            byte_count(&[v_heads, 4], "gdn_gate_beta a")?,
+        )?;
+        need(
+            gate,
+            "gdn_gate_beta gate",
+            byte_count(&[v_heads, 4], "gdn_gate_beta gate")?,
+        )?;
+        need(
+            beta,
+            "gdn_gate_beta beta",
+            byte_count(&[v_heads, 4], "gdn_gate_beta beta")?,
+        )?;
+        if v_heads == 0 {
+            return Ok(());
+        }
+
+        let v_heads_u32 = as_u32(v_heads, "gdn_gate_beta head count")?;
+        let f = self.func("gdn_gate_beta")?;
+        let cfg = elementwise_launch_config(v_heads_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&ba.data);
+        builder.arg(&dt.data);
+        builder.arg(&a.data);
+        builder.arg(&v_heads_u32);
+        builder.arg(&mut gate.data);
+        builder.arg(&mut beta.data);
+        // SAFETY: the host checked that ba holds 2 * v_heads floats and that dt,
+        // a, gate and beta hold v_heads floats each; one thread owns one value
+        // head, so it reads three elements and writes two that no other thread
+        // touches, and the buffers are distinct allocations.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!("launch gdn_gate_beta v_heads={v_heads}: {e}"))
+        })
+    }
+
+    fn sigmoid_scale(
+        &self,
+        scalar: &CudaBuf,
+        x: &CudaBuf,
+        len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        need(scalar, "sigmoid_scale scalar", 4)?;
+        need(
+            x,
+            "sigmoid_scale x",
+            byte_count(&[len, 4], "sigmoid_scale x")?,
+        )?;
+        need(
+            out,
+            "sigmoid_scale out",
+            byte_count(&[len, 4], "sigmoid_scale out")?,
+        )?;
+        if len == 0 {
+            return Ok(());
+        }
+
+        let len_u32 = as_u32(len, "sigmoid_scale element count")?;
+        let f = self.func("sigmoid_scale")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&scalar.data);
+        builder.arg(&x.data);
+        builder.arg(&len_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that scalar holds one float and that x and
+        // out hold len floats each; one thread reads the scalar and one element
+        // of x and writes one element of out that no other thread touches, and
+        // the buffers are distinct allocations.
+        unsafe { builder.launch(cfg) }
+            .map(|_| ())
+            .map_err(|e| KernelError::Backend(format!("launch sigmoid_scale len={len}: {e}")))
+    }
+
+    fn reserve_gather_offsets(&self, count: usize) -> Result<(), KernelError> {
+        let bytes = count.checked_mul(8).ok_or_else(|| {
+            KernelError::Backend("reserve_gather_offsets: too many offsets".into())
+        })?;
+        let mut guard = self.gather_scratch.lock().map_err(|_| {
+            KernelError::Backend("reserve_gather_offsets: the scratch lock is poisoned".into())
+        })?;
+        if guard.as_ref().is_none_or(|b| b.len() < bytes) {
+            let status = self.stream.capture_status().map_err(|e| {
+                KernelError::Backend(format!("reserve_gather_offsets: capture status: {e}"))
+            })?;
+            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(KernelError::Backend(
+                    "reserve_gather_offsets: the buffer cannot be allocated while the stream is \
+                     recording; ask for it before the recording starts"
+                        .into(),
+                ));
+            }
+            *guard = Some(self.alloc_bytes(bytes)?);
+        }
+        Ok(())
+    }
+
+    fn supports_capture(&self) -> bool {
+        true
+    }
+
+    fn capture_begin(&self) -> Result<(), KernelError> {
+        self.begin_capture()
+    }
+
+    fn capture_end(&self, slot: u32) -> Result<(), KernelError> {
+        let graph = self.end_capture()?;
+        let mut graphs = self
+            .graphs
+            .lock()
+            .map_err(|_| KernelError::Backend("the graph lock is poisoned".into()))?;
+        graphs.insert(slot, GraphCell(graph));
+        Ok(())
+    }
+
+    fn replay(&self, slot: u32) -> Result<bool, KernelError> {
+        let graphs = self
+            .graphs
+            .lock()
+            .map_err(|_| KernelError::Backend("the graph lock is poisoned".into()))?;
+        match graphs.get(&slot) {
+            Some(cell) => {
+                cell.0
+                    .launch()
+                    .map_err(|e| KernelError::Backend(format!("replay of slot {slot}: {e}")))?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn forget_capture(&self, slot: u32) {
+        if let Ok(mut graphs) = self.graphs.lock() {
+            graphs.remove(&slot);
+        }
     }
 
     /// The depthwise causal convolution of a gated delta net. One thread per

@@ -123,6 +123,16 @@ pub trait Backend {
     fn upload(&self, dst: &mut Self::Buf, src: &[u8]) -> Result<(), KernelError>;
     fn download(&self, src: &Self::Buf, dst: &mut [u8]) -> Result<(), KernelError>;
 
+    /// Copies `src` into the buffer `dst` already holds, without replacing it.
+    ///
+    /// A buffer that is replaced is a new allocation, so anything that
+    /// recorded a launch reading the old one would read memory that has been
+    /// freed. A buffer that is copied into keeps its address, which is what a
+    /// recorded sequence of launches needs.
+    fn upload_into(&self, _dst: &mut Self::Buf, _src: &[u8]) -> Result<(), KernelError> {
+        Err(Self::unimplemented("upload_into"))
+    }
+
     /// Copy `src` into `dst` at `offset` bytes, leaving the rest of `dst` as
     /// it was.
     ///
@@ -451,6 +461,92 @@ pub trait Backend {
     ) -> Result<(), KernelError> {
         Err(Self::unimplemented("split_q_gate"))
     }
+
+    /// The gate of the recurrence and the beta of the correction of a gated
+    /// delta net, from the projection the layer computes and the two small
+    /// tensors the file carries.
+    ///
+    /// `ba` holds `2 * v_heads` elements, the beta of every value head and then
+    /// the alpha of every value head. `dt` and `a` hold `v_heads` elements
+    /// each, and `gate` and `beta` receive `v_heads` elements each. A buffer
+    /// that is too small for its part is refused and nothing is written.
+    fn gdn_gate_beta(
+        &self,
+        _ba: &Self::Buf,
+        _dt: &Self::Buf,
+        _a: &Self::Buf,
+        _v_heads: usize,
+        _gate: &mut Self::Buf,
+        _beta: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gdn_gate_beta"))
+    }
+
+    /// `x` scaled by the sigmoid of a value that lives on the device.
+    ///
+    /// `scalar` holds one element, and `x` and `out` hold `len` elements each.
+    /// A buffer that is too small for its part is refused and nothing is
+    /// written.
+    fn sigmoid_scale(
+        &self,
+        _scalar: &Self::Buf,
+        _x: &Self::Buf,
+        _len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("sigmoid_scale"))
+    }
+
+    /// Makes sure the buffer a gathered projection copies its offsets into
+    /// exists and holds `count` offsets.
+    ///
+    /// An allocation made while a stream is recording becomes part of the
+    /// recording, and a recording that allocates replays once and then fails:
+    /// the second replay has nothing to allocate from. So a caller that is about
+    /// to record a gather asks for the buffer first, and a gather that would
+    /// have to allocate while recording refuses rather than leaving a recording
+    /// that dies on its second use.
+    fn reserve_gather_offsets(&self, _count: usize) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    /// Whether this backend can record a sequence of launches and replay it.
+    ///
+    /// A caller asks this before it starts a recording rather than finding out
+    /// from an error in the middle of a token. A backend that cannot record
+    /// still refuses [`capture_begin`](Self::capture_begin), so a caller that
+    /// does not ask is not misled.
+    fn supports_capture(&self) -> bool {
+        false
+    }
+
+    /// Starts recording what this backend is asked to do, instead of doing it.
+    ///
+    /// Nothing runs while a backend is recording: a launch is recorded, and
+    /// anything that would wait for the device or ask it for memory is an
+    /// error. A backend that cannot record says so rather than pretending it
+    /// did.
+    fn capture_begin(&self) -> Result<(), KernelError> {
+        Err(Self::unimplemented("capture_begin"))
+    }
+
+    /// Ends the recording and keeps it under `slot`, so a later
+    /// [`replay`](Self::replay) of that slot runs the same work with one call.
+    fn capture_end(&self, _slot: u32) -> Result<(), KernelError> {
+        Err(Self::unimplemented("capture_end"))
+    }
+
+    /// Runs what was recorded under `slot`, and says whether anything was.
+    ///
+    /// A slot that holds nothing is not an error: it is how a caller learns
+    /// that it has to do the work itself.
+    fn replay(&self, _slot: u32) -> Result<bool, KernelError> {
+        Ok(false)
+    }
+
+    /// Forgets what was recorded under `slot`, so the next capture of it
+    /// records the work again.
+    fn forget_capture(&self, _slot: u32) {}
 
     /// The depthwise causal convolution of a gated delta net over `channels`,
     /// with a kernel of `taps` taps laid out `[tap][channel]` and a rolling

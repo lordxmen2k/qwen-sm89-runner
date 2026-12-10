@@ -27,7 +27,8 @@ use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4Exp
 
 use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
-use crate::moe_forward::{moe_forward, MoeScratch, MoeShape};
+use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, TAIL};
+use crate::moe_forward::{moe_compute, moe_fetch, moe_prepare, moe_router, MoeScratch, MoeShape};
 use crate::qwen4exp::{hc_combine, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
@@ -158,6 +159,16 @@ pub fn best_pools(scores: &[f32], n_pool: usize, n_top: usize) -> Vec<usize> {
     order
 }
 
+/// What preparing a sequence of launches found out.
+struct Prepared {
+    /// Whether everything the sequence launches with is on the device, so that
+    /// it can be recorded.
+    recordable: bool,
+    /// The number of experts the sequence runs, which is the one part of its
+    /// shape that changes from token to token.
+    used: usize,
+}
+
 /// The engine of a qwen4exp model.
 pub struct Qwen4ExpEngine<B: Backend> {
     backend: B,
@@ -175,6 +186,10 @@ pub struct Qwen4ExpEngine<B: Backend> {
     conv_kernel: Vec<Option<B::Buf>>,
     /// The state of every linear layer, one matrix per value head.
     ssm_state: Vec<Option<B::Buf>>,
+    /// The `dt` and the `a` of every linear layer, decoded once. They are the
+    /// two small tensors the gate of the recurrence is computed from, and the
+    /// device keeps them so the gate is computed there.
+    gdn_consts: Vec<Option<(B::Buf, B::Buf)>>,
     /// The keys and the values of every attention layer, one row per cell.
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
@@ -195,6 +210,11 @@ pub struct Qwen4ExpEngine<B: Backend> {
     ones: B::Buf,
     hc: HcMixScratch<B>,
     moe: MoeScratch<B>,
+    /// Which sequences of launches this engine has recorded, and whether they
+    /// may still be replayed.
+    graphs: GraphPlan,
+    /// Which sequences of launches this engine records at all.
+    capture: CapturePlan,
 }
 
 /// The tensors of one layer that a forward pass moves onto the device one at a
@@ -565,6 +585,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let mut conv_state = Vec::with_capacity(trunk);
         let mut conv_kernel = Vec::with_capacity(trunk);
         let mut ssm_state = Vec::with_capacity(trunk);
+        let mut gdn_consts = Vec::with_capacity(trunk);
         let mut keys = Vec::with_capacity(trunk);
         let mut values = Vec::with_capacity(trunk);
         let mut raw_keys = Vec::with_capacity(trunk);
@@ -576,10 +597,12 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 conv_state.push(Some(backend.alloc(history * conv_dim * 4)?));
                 conv_kernel.push(None);
                 ssm_state.push(Some(backend.alloc(v_heads * state * state * 4)?));
+                gdn_consts.push(None);
             } else {
                 conv_state.push(None);
                 conv_kernel.push(None);
                 ssm_state.push(None);
+                gdn_consts.push(None);
             }
             if cfg.is_recurrent(layer) {
                 keys.push(Vec::new());
@@ -664,6 +687,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             conv_state,
             conv_kernel,
             ssm_state,
+            gdn_consts,
             keys,
             values,
             raw_keys,
@@ -675,6 +699,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             ones,
             hc: hc_scratch,
             moe: moe_scratch,
+            graphs: GraphPlan::new(),
+            capture: CapturePlan::default(),
         })
     }
 
@@ -682,6 +708,13 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// of the indexer, the window of the n-gram embedding and the tokens.
     pub fn reset(&mut self) {
         let cfg = self.cfg.clone();
+        // The states are cleared by replacing them, so a recording that reads
+        // or writes one of them points at memory the device no longer holds.
+        // Every recording goes, here, before anything is replaced.
+        for slot in self.graphs.slots() {
+            self.backend.forget_capture(slot);
+        }
+        self.graphs.clear();
         for layer in 0..cfg.trunk_layers {
             if let Some(state) = self.conv_state[layer].as_mut() {
                 let history = cfg.ssm_conv_kernel.saturating_sub(1);
@@ -711,6 +744,25 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// The backend this engine runs on.
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Which sequences of launches this engine records.
+    pub fn capture_plan(&self) -> CapturePlan {
+        self.capture
+    }
+
+    /// Records the sequences this plan names, and no others.
+    ///
+    /// A sequence the plan does not name is launched one call at a time, with
+    /// the same launches in the same order, so the answers do not change. What
+    /// a recording made under the old plan holds is dropped here: a plan that
+    /// records less must not replay what a plan that recorded more left behind.
+    pub fn set_capture_plan(&mut self, plan: CapturePlan) {
+        for slot in self.graphs.slots() {
+            self.backend.forget_capture(slot);
+        }
+        self.graphs.clear();
+        self.capture = plan;
     }
 
     /// The bytes of weights the device holds right now.
@@ -823,86 +875,98 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 self.ple(i, ple)?;
             }
 
-            self.mix(
-                &layer.hc_attn_norm,
-                &layer.hc_attn_down_inject,
-                &layer.hc_attn_up,
-                true,
+            // The mixer that collapses the streams for the token mixer, and the
+            // two copies that hand its result to the block.
+            self.record_or_replay(
+                layer_slot(i, MIX_ATTN),
+                |engine| {
+                    engine.mix_prepared(
+                        &layer.hc_attn_norm,
+                        &layer.hc_attn_down_inject,
+                        &layer.hc_attn_up,
+                    )
+                },
+                |engine, _| {
+                    engine.mix_and_scatter(
+                        &layer.hc_attn_norm,
+                        &layer.hc_attn_down_inject,
+                        &layer.hc_attn_up,
+                        true,
+                    )
+                },
             )?;
-            self.backend
-                .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
-            self.backend
-                .copy_range(&self.hc.inject, 0, &mut self.scratch.inject, 0, hc)?;
+
+            // The token mixer and the scatter of its output back into the
+            // streams. A gated delta net is the same sequence of launches for
+            // every token, so it is recorded with its scatter; a sparse
+            // attention reads the host, so its scatter is a sequence of its own.
             match &layer.attention {
-                Qwen4ExpAttention::Linear { .. } => self.linear(i, &layer)?,
-                Qwen4ExpAttention::Full { .. } => self.attention(i, &layer, pos)?,
-            }
-            {
-                let backend = &self.backend;
-                let scratch = &mut self.hc;
-                hc_combine(
-                    backend,
-                    &mut self.scratch.residual,
-                    &self.scratch.block,
-                    &self.scratch.inject,
-                    scratch,
-                    hc,
-                    h,
-                )?;
+                Qwen4ExpAttention::Linear { .. } => {
+                    self.record_or_replay(
+                        layer_slot(i, BLOCK),
+                        |engine| {
+                            engine.linear_prepare(i, &layer).map(|recordable| Prepared {
+                                recordable,
+                                used: 0,
+                            })
+                        },
+                        |engine, _| {
+                            engine.linear_launches(i, &layer)?;
+                            engine.scatter()
+                        },
+                    )?;
+                }
+                Qwen4ExpAttention::Full { .. } => {
+                    self.attention(i, &layer, pos)?;
+                    self.record_or_replay(
+                        layer_slot(i, BLOCK),
+                        |_engine| {
+                            Ok(Prepared {
+                                recordable: true,
+                                used: 0,
+                            })
+                        },
+                        |engine, _| engine.scatter(),
+                    )?;
+                }
             }
 
-            self.mix(
-                &layer.hc_ffn_norm,
-                &layer.hc_ffn_down_inject,
-                &layer.hc_ffn_up,
-                true,
+            // The mixer that collapses the streams for the experts.
+            self.record_or_replay(
+                layer_slot(i, MIX_FFN),
+                |engine| {
+                    engine.mix_prepared(
+                        &layer.hc_ffn_norm,
+                        &layer.hc_ffn_down_inject,
+                        &layer.hc_ffn_up,
+                    )
+                },
+                |engine, _| {
+                    engine.mix_and_scatter(
+                        &layer.hc_ffn_norm,
+                        &layer.hc_ffn_down_inject,
+                        &layer.hc_ffn_up,
+                        true,
+                    )
+                },
             )?;
-            self.backend
-                .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
-            self.backend
-                .copy_range(&self.hc.inject, 0, &mut self.scratch.inject, 0, hc)?;
-            {
-                let shape = MoeShape {
-                    experts: cfg.expert_count,
-                    used: cfg.expert_used_count,
-                    width: cfg.expert_ffn_length,
-                    hidden: h,
-                    shared_width: cfg.shared_expert_ffn_length,
-                };
-                let backend = &self.backend;
-                let model = &self.model;
-                let index = &self.index;
-                let residency = &mut self.residency;
-                let experts = &mut self.experts;
-                let moe = &mut self.moe;
-                moe_forward(
-                    backend,
-                    model,
-                    index,
-                    residency,
-                    experts,
-                    i,
-                    &layer.moe,
-                    &shape,
-                    cfg.expert_weights_scale,
-                    &self.scratch.mixed,
-                    &mut self.scratch.block,
-                    moe,
-                )?;
-            }
-            {
-                let backend = &self.backend;
-                let scratch = &mut self.hc;
-                hc_combine(
-                    backend,
-                    &mut self.scratch.residual,
-                    &self.scratch.block,
-                    &self.scratch.inject,
-                    scratch,
-                    hc,
-                    h,
-                )?;
-            }
+
+            // The experts the token routed to, and the scatter of their output.
+            let shape = MoeShape {
+                experts: cfg.expert_count,
+                used: cfg.expert_used_count,
+                width: cfg.expert_ffn_length,
+                hidden: h,
+                shared_width: cfg.shared_expert_ffn_length,
+            };
+            self.record_or_replay(
+                layer_slot(i, TAIL),
+                |engine| engine.tail_prepare(i, &layer, &shape),
+                |engine, used| {
+                    engine.tail_launches(&layer, &shape, used)?;
+                    engine.scatter()
+                },
+            )?;
         }
 
         // The final mixer is the output norm of this architecture: there is no
@@ -946,6 +1010,67 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// The result is left in `hc.mixed`, and the injection rows in `hc.inject`
     /// when there are any.
     fn mix(&mut self, norm: &str, down: &str, up: &str, inject: bool) -> Result<(), EngineError> {
+        self.mix_prepare(norm, down, up)?;
+        self.mix_launches(norm, down, up, inject)
+    }
+
+    /// Puts on the device the three tensors a mixer launches with, and says
+    /// whether all of them are there afterwards.
+    ///
+    /// A recording holds the addresses of what it was recorded with, and
+    /// nothing can be allocated while a stream is recording, so this runs
+    /// before a recording starts. A mixer whose weights do not all fit the
+    /// budget at once is run without a recording rather than recorded halfway.
+    fn mix_prepare(&mut self, norm: &str, down: &str, up: &str) -> Result<bool, EngineError> {
+        for name in [norm, down, up] {
+            let host = host_bytes(&self.model, &self.index, name)?;
+            self.residency.take(&self.backend, name, host)?;
+        }
+        Ok([norm, down, up]
+            .iter()
+            .all(|name| self.residency.holds(name)))
+    }
+
+    /// What preparing a mixer found out: a mixer runs no experts, so the shape
+    /// it is recorded with does not change from token to token.
+    fn mix_prepared(&mut self, norm: &str, down: &str, up: &str) -> Result<Prepared, EngineError> {
+        let recordable = self.mix_prepare(norm, down, up)?;
+        Ok(Prepared {
+            recordable,
+            used: 0,
+        })
+    }
+
+    /// A mixer and the two copies that hand its result to the block.
+    fn mix_and_scatter(
+        &mut self,
+        norm: &str,
+        down: &str,
+        up: &str,
+        inject: bool,
+    ) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        self.mix_launches(norm, down, up, inject)?;
+        self.backend
+            .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
+        if inject {
+            self.backend
+                .copy_range(&self.hc.inject, 0, &mut self.scratch.inject, 0, hc)?;
+        }
+        Ok(())
+    }
+
+    /// The launches of a mixer, and nothing else: no weight is moved, no memory
+    /// is asked for, and the device is never waited for, so this is what a
+    /// recording can hold.
+    fn mix_launches(
+        &mut self,
+        norm: &str,
+        down: &str,
+        up: &str,
+        inject: bool,
+    ) -> Result<(), EngineError> {
         let hc = self.cfg.hc_count;
         let h = self.cfg.embedding_length;
         let low_rank = self.cfg.hc_low_rank;
@@ -1017,8 +1142,152 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         Ok(())
     }
 
-    /// A gated delta net layer.
-    fn linear(&mut self, index_of_layer: usize, layer: &Qwen4ExpLayer) -> Result<(), EngineError> {
+    /// Runs a sequence of launches, recording it the first time and replaying it
+    /// after that, for as long as the recording still describes the work.
+    ///
+    /// `prepare` does everything a recording cannot hold: it moves the weights
+    /// the sequence reads onto the device, and it says whether all of them are
+    /// there. `launches` is the sequence itself, and it must not move a weight,
+    /// ask for memory or wait for the device.
+    fn record_or_replay(
+        &mut self,
+        slot: u32,
+        prepare: impl FnOnce(&mut Self) -> Result<Prepared, EngineError>,
+        launches: impl FnOnce(&mut Self, usize) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let prepared = prepare(self)?;
+        if !self.backend.supports_capture()
+            || !prepared.recordable
+            || !self.capture.records(part_of(slot))
+        {
+            return launches(self, prepared.used);
+        }
+
+        let generation = self.residency.generation();
+        if self.graphs.usable(slot, generation, prepared.used) && self.backend.replay(slot)? {
+            return Ok(());
+        }
+
+        // A recording that no longer describes the work is dropped before a new
+        // one is made, so a recording that fails to be made leaves nothing
+        // behind on the device. Nothing runs while the stream is recording:
+        // the work is done by the replay that follows.
+        self.graphs.forget(slot);
+        self.backend.forget_capture(slot);
+        self.backend.capture_begin()?;
+        let recorded = launches(self, prepared.used);
+        let ended = self.backend.capture_end(slot);
+        recorded?;
+        ended?;
+        self.graphs.record(slot, generation, prepared.used);
+        if !self.backend.replay(slot)? {
+            return Err(EngineError::EmptyRecording(format!("slot {slot}")));
+        }
+        Ok(())
+    }
+
+    /// The scatter of a block output back into the parallel residual streams.
+    fn scatter(&mut self) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        hc_combine(
+            &self.backend,
+            &mut self.scratch.residual,
+            &self.scratch.block,
+            &self.scratch.inject,
+            &mut self.hc,
+            hc,
+            h,
+        )
+    }
+
+    /// The routing of a token and the experts it routes to, which is everything
+    /// about the mixture-of-experts layer that a recording cannot hold.
+    ///
+    /// The experts a token routes to change from token to token, but the
+    /// launches that read them do not: the weights live in one slab whose
+    /// address never moves, and the offsets of the experts are host values the
+    /// recording reads again when it replays.
+    fn tail_prepare(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+        shape: &MoeShape,
+    ) -> Result<Prepared, EngineError> {
+        let backend = &self.backend;
+        moe_router(
+            backend,
+            &self.model,
+            &self.index,
+            &mut self.residency,
+            &layer.moe,
+            shape,
+            &self.scratch.mixed,
+            &mut self.moe,
+        )?;
+        let used = moe_fetch(
+            backend,
+            &self.model,
+            &self.index,
+            &mut self.experts,
+            index_of_layer,
+            &layer.moe,
+            shape,
+            self.cfg.expert_weights_scale,
+            &mut self.moe,
+        )?;
+        let recordable = backend.supports_capture()
+            && moe_prepare(
+                backend,
+                &self.model,
+                &self.index,
+                &mut self.residency,
+                &layer.moe,
+            )?;
+        if recordable {
+            // The gathers of the layer copy their offsets into a buffer of the
+            // device, and a recording that allocates while it is being made
+            // replays once and then fails. So the buffer is asked for before the
+            // recording starts.
+            backend.reserve_gather_offsets(shape.used)?;
+        }
+        Ok(Prepared { recordable, used })
+    }
+
+    /// The launches of the mixture-of-experts layer, and nothing else.
+    fn tail_launches(
+        &mut self,
+        layer: &Qwen4ExpLayer,
+        shape: &MoeShape,
+        used: usize,
+    ) -> Result<(), EngineError> {
+        moe_compute(
+            &self.backend,
+            &self.model,
+            &self.index,
+            &mut self.residency,
+            &self.experts,
+            &layer.moe,
+            shape,
+            used,
+            &self.scratch.mixed,
+            &mut self.scratch.block,
+            &mut self.moe,
+        )
+    }
+
+    /// Puts on the device everything a gated delta net layer launches with, and
+    /// says whether all of it is there afterwards.
+    ///
+    /// A recording holds the addresses of what it was recorded with, and nothing
+    /// can be allocated while a stream is recording, so this runs before a
+    /// recording starts. A layer whose weights do not all fit the budget at
+    /// once is run without a recording rather than recorded halfway.
+    fn linear_prepare(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+    ) -> Result<bool, EngineError> {
         let Qwen4ExpAttention::Linear {
             qkv_gate,
             beta_alpha,
@@ -1027,6 +1296,75 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             norm,
             a,
             dt,
+        } = &layer.attention
+        else {
+            return Err(EngineError::UnsupportedShape(format!(
+                "layer {index_of_layer} is not a linear layer"
+            )));
+        };
+        let v_heads = self.cfg.ssm_dt_rank;
+        let taps = self.cfg.ssm_conv_kernel;
+        let conv_dim = self.cfg.conv_dim();
+
+        for name in [qkv_gate, beta_alpha, norm, out] {
+            let host = host_bytes(&self.model, &self.index, name)?;
+            self.residency.take(&self.backend, name, host)?;
+        }
+
+        // The gate of the recurrence and the beta of the correction, from the
+        // projection the file carries. `ssm_a` already holds `-exp(A_log)`, so
+        // the product is the logarithm of the decay and the recurrence is given
+        // the decay itself. The two small tensors the gate reads are decoded
+        // once and kept on the device, and the gate itself is computed there:
+        // the projection does not come back to the host for four dozen floats.
+        if self.gdn_consts[index_of_layer].is_none() {
+            let dt_values = self.read_f32(dt, v_heads)?;
+            let a_values = self.read_f32(a, v_heads)?;
+            let mut dt_buf = self.backend.alloc(v_heads * 4)?;
+            self.backend.upload(&mut dt_buf, &f32_bytes(&dt_values))?;
+            let mut a_buf = self.backend.alloc(v_heads * 4)?;
+            self.backend.upload(&mut a_buf, &f32_bytes(&a_values))?;
+            self.gdn_consts[index_of_layer] = Some((dt_buf, a_buf));
+        }
+
+        if self.conv_kernel[index_of_layer].is_none() {
+            let meta = self.index.get(conv)?;
+            let host = host_bytes(&self.model, &self.index, conv)?;
+            // The file stores the kernel channel by channel, the taps of one
+            // channel one after the other. The convolution reads it tap by tap,
+            // so the two orders are exchanged once, here.
+            let mut file_order = vec![0.0f32; taps * conv_dim];
+            quant::dequantize(meta.ty, host, &mut file_order)?;
+            let mut values = vec![0.0f32; taps * conv_dim];
+            for c in 0..conv_dim {
+                for t in 0..taps {
+                    values[t * conv_dim + c] = file_order[c * taps + t];
+                }
+            }
+            let mut buf = self.backend.alloc(taps * conv_dim * 4)?;
+            self.backend.upload(&mut buf, &f32_bytes(&values))?;
+            self.conv_kernel[index_of_layer] = Some(buf);
+        }
+
+        Ok([qkv_gate, beta_alpha, norm, out]
+            .iter()
+            .all(|name| self.residency.holds(name)))
+    }
+
+    /// The launches of a gated delta net layer, and nothing else: no weight is
+    /// moved, no memory is asked for, and the device is never waited for, so
+    /// this is what a recording can hold.
+    fn linear_launches(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+    ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Linear {
+            qkv_gate,
+            beta_alpha,
+            out,
+            norm,
+            ..
         } = &layer.attention
         else {
             return Err(EngineError::UnsupportedShape(format!(
@@ -1069,29 +1407,23 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             )?;
         }
 
-        // The gate of the recurrence and the beta of the correction, from the
-        // projection the file carries. `ssm_a` already holds `-exp(A_log)`, so
-        // the product is the logarithm of the decay and the recurrence is given
-        // the decay itself.
-        let ba = self.download(&self.scratch.ba, 2 * v_heads)?;
-        let dt_values = self.read_f32(dt, v_heads)?;
-        let a_values = self.read_f32(a, v_heads)?;
-        let mut gate = Vec::with_capacity(v_heads);
-        let mut beta = Vec::with_capacity(v_heads);
-        for i in 0..v_heads {
-            let alpha = ba[v_heads + i] + dt_values[i];
-            let softplus = if alpha > 20.0 {
-                alpha
-            } else {
-                alpha.exp().ln_1p()
-            };
-            gate.push((softplus * a_values[i]).exp());
-            beta.push(1.0 / (1.0 + (-ba[i]).exp()));
+        // The gate of the recurrence and the beta of the correction are computed
+        // on the device from the projection and the two constants the layer
+        // keeps there: the projection does not come back to the host for four
+        // dozen floats.
+        {
+            let consts = self.gdn_consts[index_of_layer].as_ref().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the gate constants of layer {index_of_layer}"))
+            })?;
+            self.backend.gdn_gate_beta(
+                &self.scratch.ba,
+                &consts.0,
+                &consts.1,
+                v_heads,
+                &mut self.scratch.gate_lin,
+                &mut self.scratch.beta,
+            )?;
         }
-        self.backend
-            .upload(&mut self.scratch.gate_lin, &f32_bytes(&gate))?;
-        self.backend
-            .upload(&mut self.scratch.beta, &f32_bytes(&beta))?;
 
         // The convolution reads the history and the new sample, and tap zero
         // belongs to the oldest sample of the window.
@@ -1102,24 +1434,6 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             0,
             conv_dim,
         )?;
-        if self.conv_kernel[index_of_layer].is_none() {
-            let meta = self.index.get(conv)?;
-            let host = host_bytes(&self.model, &self.index, conv)?;
-            // The file stores the kernel channel by channel, the taps of one
-            // channel one after the other. The convolution reads it tap by tap,
-            // so the two orders are exchanged once, here.
-            let mut file_order = vec![0.0f32; taps * conv_dim];
-            quant::dequantize(meta.ty, host, &mut file_order)?;
-            let mut values = vec![0.0f32; taps * conv_dim];
-            for c in 0..conv_dim {
-                for t in 0..taps {
-                    values[t * conv_dim + c] = file_order[c * taps + t];
-                }
-            }
-            let mut buf = self.backend.alloc(taps * conv_dim * 4)?;
-            self.backend.upload(&mut buf, &f32_bytes(&values))?;
-            self.conv_kernel[index_of_layer] = Some(buf);
-        }
         {
             let kernel = self.conv_kernel[index_of_layer].as_ref().ok_or_else(|| {
                 EngineError::MissingTensor(format!("the convolution of layer {index_of_layer}"))

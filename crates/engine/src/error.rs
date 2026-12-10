@@ -32,4 +32,6 @@ pub enum EngineError {
         path: String,
         source: gguf::GgufError,
     },
+    #[error("the device recorded {0} and then held nothing to replay")]
+    EmptyRecording(String),
 }

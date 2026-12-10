@@ -29,6 +29,13 @@ pub struct Residency<B: Backend> {
     entries: HashMap<String, Entry<B>>,
     /// The names in use, least recent first.
     order: Vec<String>,
+    /// How many tensors have been given back since the cache was made.
+    ///
+    /// A recording of a sequence of launches holds the addresses of the weights
+    /// it was recorded with, so a caller that holds recordings compares them
+    /// against this: a recording made under an older generation points at memory
+    /// the device no longer holds.
+    generation: u64,
 }
 
 impl<B: Backend> Residency<B> {
@@ -40,7 +47,13 @@ impl<B: Backend> Residency<B> {
             used: 0,
             entries: HashMap::new(),
             order: Vec::new(),
+            generation: 0,
         }
+    }
+
+    /// How many tensors have been given back since the cache was made.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The bytes of weights the device holds right now.
@@ -130,6 +143,7 @@ impl<B: Backend> Residency<B> {
             self.order.remove(0);
             if let Some(entry) = self.entries.remove(&oldest) {
                 self.used -= entry.bytes;
+                self.generation += 1;
             }
         }
     }
@@ -205,5 +219,35 @@ mod tests {
         }
         assert_eq!(cache.len(), 8);
         assert_eq!(cache.used(), 8 * 1024);
+    }
+
+    /// A recording of a sequence of launches holds the addresses of the weights
+    /// it was recorded with, so a caller has to be able to tell whether a weight
+    /// has been given back since. The generation moves exactly when one has.
+    #[test]
+    fn the_generation_moves_when_a_weight_is_given_back_and_not_otherwise() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(Some(8));
+        assert_eq!(cache.generation(), 0);
+
+        cache.take(&backend, "a", &[0u8; 4]).unwrap();
+        cache.take(&backend, "a", &[0u8; 4]).unwrap();
+        cache.take(&backend, "b", &[0u8; 4]).unwrap();
+        assert_eq!(
+            cache.generation(),
+            0,
+            "nothing was given back: the same tensors were asked for again"
+        );
+
+        cache.take(&backend, "c", &[0u8; 4]).unwrap();
+        assert!(!cache.holds("a"), "the oldest tensor left");
+        assert_eq!(
+            cache.generation(),
+            1,
+            "a weight was given back, so a recording made before it is stale"
+        );
+
+        cache.take(&backend, "b", &[0u8; 4]).unwrap();
+        assert_eq!(cache.generation(), 1, "asking again gives nothing back");
     }
 }

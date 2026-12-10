@@ -25,6 +25,10 @@
 //! | `BARRACUDA_PROFILE_TOKENS` | `7000` | how many tokens the sequence is |
 //! | `BARRACUDA_PROFILE_CTX` | `65536` | the window the engine is built at |
 //! | `BARRACUDA_PROFILE_BUDGET_MIB` | `9913` | the bytes of weights the device may hold |
+//! | `BARRACUDA_PROFILE_RECORDING` | `all` | which sequences are recorded: `none`, `tail`, `block+tail`, `all` |
+//!
+//! A name that is not a plan stops the run: a measurement of one configuration
+//! that quietly ran another is a number that says nothing.
 //!
 //! The model is `BARRACUDA_QWEN4EXP_MODEL`, then `BARRACUDA_REAL_MODEL`, then
 //! `QWEN_SM89_REAL_MODEL`, then the 35B of `G:\models\UD-IQ4_XS`.
@@ -32,6 +36,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use engine::graph_plan::CapturePlan;
 use engine::qwen4exp_model::Qwen4ExpEngine;
 use gguf::GgufModel;
 use kernels::{Backend, BackendStats, CudaBackend};
@@ -70,7 +75,7 @@ fn number(name: &str, default: usize) -> usize {
 }
 
 /// What one bucket of positions adds up.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Bucket {
     tokens: u64,
     nanos: u64,
@@ -81,12 +86,16 @@ struct Bucket {
     sync_nanos: u64,
     syncs: u64,
     launches: u64,
+    /// How long every token of the bucket took, so a bucket whose mean is high
+    /// can be told apart from a bucket that holds a few slow tokens.
+    each: Vec<u64>,
 }
 
 impl Bucket {
     fn add(&mut self, nanos: u64, before: BackendStats, after: BackendStats) {
         self.tokens += 1;
         self.nanos += nanos;
+        self.each.push(nanos);
         self.upload_bytes += after.upload_bytes - before.upload_bytes;
         self.upload_nanos += after.upload_nanos - before.upload_nanos;
         self.download_bytes += after.download_bytes - before.download_bytes;
@@ -102,6 +111,19 @@ impl Bucket {
             return 0.0;
         }
         nanos as f64 / self.tokens as f64 / 1_000_000.0
+    }
+
+    /// The token of this bucket at this quantile of the times, in milliseconds.
+    ///
+    /// `q` runs from 0, the fastest token, to 1, the slowest one.
+    fn quantile_ms(&self, q: f64) -> f64 {
+        if self.each.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = self.each.clone();
+        sorted.sort_unstable();
+        let at = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+        sorted[at.min(sorted.len() - 1)] as f64 / 1_000_000.0
     }
 
     /// What is left of a token once the copies and the waits are taken out:
@@ -122,8 +144,16 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
     let tokens = number("BARRACUDA_PROFILE_TOKENS", 7000);
     let ctx = number("BARRACUDA_PROFILE_CTX", 65_536);
     let budget_mib = number("BARRACUDA_PROFILE_BUDGET_MIB", 9913);
+    let recording = std::env::var("BARRACUDA_PROFILE_RECORDING").unwrap_or_else(|_| "all".to_owned());
+    let Some(plan) = CapturePlan::from_name(recording.trim()) else {
+        panic!(
+            "BARRACUDA_PROFILE_RECORDING is {recording:?}, which is not a plan: \
+             write none, tail, block+tail or all"
+        );
+    };
     println!("model: {}", path.display());
     println!("tokens: {tokens}, window: {ctx}, device budget: {budget_mib} MiB");
+    println!("recording: {}", plan.name());
     println!(
         "this machine has {} logical cores, and a token of this engine is computed on the one \
          thread of its session",
@@ -149,6 +179,7 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         budget_mib * 1024 * 1024,
     )
     .expect("the engine is built");
+    engine.set_capture_plan(plan);
     println!(
         "the device holds {} MiB of weights every token uses and {} MiB of experts",
         engine.weight_budget().unwrap_or(0) / (1024 * 1024),
@@ -162,7 +193,7 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
     // stopped before its end still leaves the rows it did reach.
     let header = || {
         println!(
-            "\n{:>12}  {:>8}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>7}  {:>7}",
+            "\n{:>12}  {:>8}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>7}  {:>7}  {:>9}  {:>9}  {:>9}",
             "positions",
             "tokens",
             "ms/token",
@@ -172,12 +203,15 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
             "sync ms",
             "host ms",
             "syncs",
-            "launches"
+            "launches",
+            "median ms",
+            "p95 ms",
+            "max ms"
         );
     };
     let row = |label: String, bucket: &Bucket| {
         println!(
-            "{:>12}  {:>8}  {:>9.2}  {:>9.2}  {:>9.1}  {:>9.2}  {:>9.2}  {:>9.2}  {:>7.1}  {:>7.0}",
+            "{:>12}  {:>8}  {:>9.2}  {:>9.2}  {:>9.1}  {:>9.2}  {:>9.2}  {:>9.2}  {:>7.1}  {:>7.0}  {:>9.2}  {:>9.2}  {:>9.2}",
             label,
             bucket.tokens,
             bucket.ms_per_token(bucket.nanos),
@@ -188,6 +222,9 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
             bucket.host_ms_per_token(),
             bucket.syncs as f64 / bucket.tokens as f64,
             bucket.launches as f64 / bucket.tokens as f64,
+            bucket.quantile_ms(0.5),
+            bucket.quantile_ms(0.95),
+            bucket.quantile_ms(1.0),
         );
     };
 

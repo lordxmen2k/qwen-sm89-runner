@@ -1,5 +1,6 @@
 pub mod error;
 pub mod expert_cache;
+pub mod graph_plan;
 pub mod moe;
 pub mod moe_forward;
 pub mod qwen4exp;

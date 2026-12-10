@@ -61,6 +61,17 @@ pub(crate) struct MoeScratch<B: Backend> {
     pub moe_down: B::Buf,
     /// The routing weight of every routed expert.
     pub moe_weights: B::Buf,
+    /// Where the gate projection of every routed expert lies in the slab.
+    ///
+    /// The three lists are kept in buffers that never move, because a sequence
+    /// of launches that was recorded once reads them again when it replays:
+    /// a list that were allocated afresh would leave the recording reading
+    /// memory that has been freed.
+    pub gate_offsets: Vec<u64>,
+    /// Where the up projection of every routed expert lies in the slab.
+    pub up_offsets: Vec<u64>,
+    /// Where the down projection of every routed expert lies in the slab.
+    pub down_offsets: Vec<u64>,
 }
 
 impl<B: Backend> MoeScratch<B> {
@@ -85,28 +96,15 @@ impl<B: Backend> MoeScratch<B> {
             moe_tmp: backend.alloc(used * width * 4)?,
             moe_down: backend.alloc(used * hidden * 4)?,
             moe_weights: backend.alloc(used * 4)?,
+            gate_offsets: vec![0u64; used],
+            up_offsets: vec![0u64; used],
+            down_offsets: vec![0u64; used],
         })
     }
 }
 
-/// The feed-forward of one mixture-of-experts layer.
-///
-/// `x` holds `shape.hidden` floats and `out` receives `shape.hidden` floats.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn moe_forward<B: Backend>(
-    backend: &B,
-    model: &GgufModel,
-    index: &WeightIndex,
-    residency: &mut Residency<B>,
-    cache: &mut ExpertCache<B>,
-    layer: usize,
-    moe: &MoeTensors,
-    shape: &MoeShape,
-    weights_scale: f32,
-    x: &B::Buf,
-    out: &mut B::Buf,
-    scratch: &mut MoeScratch<B>,
-) -> Result<(), EngineError> {
+/// The shapes a mixture-of-experts layer has to state to be computed at all.
+fn check_shape(shape: &MoeShape) -> Result<(), EngineError> {
     if shape.experts == 0 || shape.used == 0 || shape.width == 0 {
         return Err(EngineError::UnsupportedShape(format!(
             "a mixture-of-experts layer needs an expert count, a number of experts used and an \
@@ -114,22 +112,87 @@ pub(crate) fn moe_forward<B: Backend>(
             shape.experts, shape.used, shape.width
         )));
     }
-    let h = shape.hidden;
+    Ok(())
+}
 
-    // The router: one score per expert.
+/// The router of one mixture-of-experts layer: one score per expert, left on
+/// the device.
+///
+/// Nothing here waits for the device or asks it for memory once the weights
+/// are resident, so this is the part of a layer a recorded sequence of
+/// launches can hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_router<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    residency: &mut Residency<B>,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    x: &B::Buf,
+    scratch: &mut MoeScratch<B>,
+) -> Result<(), EngineError> {
+    check_shape(shape)?;
+    let meta = index.get(&moe.router)?;
+    let host = host_bytes(model, index, &moe.router)?;
+    let buf = residency.take(backend, &moe.router, host)?;
+    backend.gemv(meta.ty, buf, meta.rows, meta.cols, x, &mut scratch.router)?;
+    Ok(())
+}
+
+/// Puts the weights of the shared expert of one layer on the device, and says
+/// whether all of them are there afterwards.
+///
+/// [`moe_compute`] asks for them again, and asking for a tensor the device
+/// holds moves nothing. Asking for one it does not hold allocates and copies,
+/// and neither is something a recorded sequence of launches can hold: an
+/// allocation is refused while a stream is recording, and a copy from memory
+/// that is released when the call returns would be read again after it has been
+/// freed. So this runs before a recording starts, and the recording itself only
+/// ever launches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_prepare<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    residency: &mut Residency<B>,
+    moe: &MoeTensors,
+) -> Result<bool, EngineError> {
+    let mut names = Vec::new();
+    for name in [
+        &moe.shared_gate_input,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+    ]
+    .into_iter()
+    .flatten()
     {
-        let meta = index.get(&moe.router)?;
-        let host = host_bytes(model, index, &moe.router)?;
-        let buf = residency.take(backend, &moe.router, host)?;
-        backend.gemv(
-            meta.ty,
-            buf,
-            meta.rows,
-            meta.cols,
-            x,
-            &mut scratch.router,
-        )?;
+        let host = host_bytes(model, index, name)?;
+        residency.take(backend, name, host)?;
+        names.push(name.as_str());
     }
+    Ok(names.iter().all(|name| residency.holds(name)))
+}
+
+/// The routing of one token, and the experts it routes to on the device.
+///
+/// Returns how many experts the token uses. The three lists of offsets are
+/// filled in place, in buffers that never move, so a sequence of launches that
+/// was recorded once reads the offsets of this token and not the ones of the
+/// token it was recorded on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_fetch<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    cache: &mut ExpertCache<B>,
+    layer: usize,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    weights_scale: f32,
+    scratch: &mut MoeScratch<B>,
+) -> Result<usize, EngineError> {
     let mut raw = vec![0u8; shape.experts * 4];
     backend.download(&scratch.router, &mut raw)?;
     let scores: Vec<f32> = raw
@@ -155,10 +218,18 @@ pub(crate) fn moe_forward<B: Backend>(
     let up_host = host_bytes(model, index, &moe.up_experts)?;
     let down_host = host_bytes(model, index, &moe.down_experts)?;
 
-    let mut gate_offsets: Vec<u64> = Vec::with_capacity(used_count);
-    let mut up_offsets: Vec<u64> = Vec::with_capacity(used_count);
-    let mut down_offsets: Vec<u64> = Vec::with_capacity(used_count);
-    for expert in route.experts.iter() {
+    // The lists are written in place and keep the length they were allocated
+    // with. A list that grew would move, and a sequence of launches that was
+    // recorded once reads the memory the list had when it was recorded, so a
+    // routing that asks for more experts than the layer has slots for is
+    // refused rather than silently moving the memory a recording points at.
+    if used_count > scratch.gate_offsets.len() {
+        return Err(EngineError::UnsupportedShape(format!(
+            "the routing of layer {layer} picked {used_count} experts and the layer was built for {}",
+            scratch.gate_offsets.len()
+        )));
+    }
+    for (at, expert) in route.experts.iter().enumerate() {
         let gate = expert_slice(gate_host, *expert, gate_bytes, &moe.gate_experts)?;
         let up = expert_slice(up_host, *expert, up_bytes, &moe.up_experts)?;
         let down = expert_slice(down_host, *expert, down_bytes, &moe.down_experts)?;
@@ -169,17 +240,47 @@ pub(crate) fn moe_forward<B: Backend>(
             backend.upload_at(buf, at + layout.down, down)?;
             Ok(())
         })?;
-        gate_offsets.push((slot + layout.gate) as u64);
-        up_offsets.push((slot + layout.up) as u64);
-        down_offsets.push((slot + layout.down) as u64);
+        scratch.gate_offsets[at] = (slot + layout.gate) as u64;
+        scratch.up_offsets[at] = (slot + layout.up) as u64;
+        scratch.down_offsets[at] = (slot + layout.down) as u64;
     }
-    let slab = cache.slab().ok_or_else(|| {
-        EngineError::MissingTensor("the slab of the experts is not there".to_string())
-    })?;
-    backend.upload(
+    // The weights are copied into the buffer the scratch already holds, so the
+    // buffer keeps its address.
+    backend.upload_into(
         &mut scratch.moe_weights,
         &f32_bytes(&route.weights[..used_count]),
     )?;
+    Ok(used_count)
+}
+
+/// The feed-forward of the experts one token routed to.
+///
+/// `x` holds `shape.hidden` floats and `out` receives `shape.hidden` floats.
+/// The offsets of the experts are the ones [`moe_fetch`] left in the scratch.
+/// Nothing here waits for the device or asks it for memory once the weights
+/// are resident, so this is the other part of a layer a recorded sequence of
+/// launches can hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_compute<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    residency: &mut Residency<B>,
+    cache: &ExpertCache<B>,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    used_count: usize,
+    x: &B::Buf,
+    out: &mut B::Buf,
+    scratch: &mut MoeScratch<B>,
+) -> Result<(), EngineError> {
+    let h = shape.hidden;
+    let gate_meta = index.get(&moe.gate_experts)?;
+    let up_meta = index.get(&moe.up_experts)?;
+    let down_meta = index.get(&moe.down_experts)?;
+    let slab = cache.slab().ok_or_else(|| {
+        EngineError::MissingTensor("the slab of the experts is not there".to_string())
+    })?;
 
     // The gate and the up projection are both computed from the one activation
     // of the token, so every expert reads the same vector. The down projection
@@ -188,7 +289,7 @@ pub(crate) fn moe_forward<B: Backend>(
     backend.gemv_gather(
         gate_meta.ty,
         slab,
-        &gate_offsets,
+        &scratch.gate_offsets[..used_count],
         shape.width,
         h,
         used_count,
@@ -199,7 +300,7 @@ pub(crate) fn moe_forward<B: Backend>(
     backend.gemv_gather(
         up_meta.ty,
         slab,
-        &up_offsets,
+        &scratch.up_offsets[..used_count],
         shape.width,
         h,
         used_count,
@@ -216,7 +317,7 @@ pub(crate) fn moe_forward<B: Backend>(
     backend.gemv_gather(
         down_meta.ty,
         slab,
-        &down_offsets,
+        &scratch.down_offsets[..used_count],
         h,
         shape.width,
         used_count,
@@ -247,10 +348,10 @@ pub(crate) fn moe_forward<B: Backend>(
             let buf = residency.take(backend, gate_input, host)?;
             backend.gemv(meta.ty, buf, 1, h, x, &mut scratch.scalar)?;
         }
-        let mut raw = [0u8; 4];
-        backend.download(&scratch.scalar, &mut raw)?;
-        let gate_value = f32::from_le_bytes(raw);
-        let gate_scale = 1.0 / (1.0 + (-gate_value).exp());
+        // The gate of the shared expert is one value the device already holds.
+        // It stays there: the kernel that scales the output takes the sigmoid
+        // of that value on the device, so the layer does not wait for every
+        // kernel before it to finish just to read four bytes back.
 
         {
             let meta = index.get(gate)?;
@@ -283,7 +384,7 @@ pub(crate) fn moe_forward<B: Backend>(
                 &mut scratch.expert_out,
             )?;
         }
-        backend.scale(gate_scale, &scratch.expert_out, h, &mut scratch.proj)?;
+        backend.sigmoid_scale(&scratch.scalar, &scratch.expert_out, h, &mut scratch.proj)?;
         if accumulated {
             backend.axpy(1.0, &scratch.proj, out, h)?;
         } else {

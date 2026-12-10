@@ -27,9 +27,10 @@
 
 use std::path::PathBuf;
 
+use engine::graph_plan::CapturePlan;
 use engine::qwen4exp_model::Qwen4ExpEngine;
 use gguf::GgufModel;
-use kernels::CudaBackend;
+use kernels::{Backend, CudaBackend};
 use model::qwen4exp::{validate, Qwen4ExpConfig};
 use tokenizer::Tokenizer;
 
@@ -146,4 +147,129 @@ fn the_logits_of_the_real_model_at_one_position_are_printed() {
         "generated text: {:?}",
         tok.decode(&produced).unwrap_or_default()
     );
+}
+
+/// Every plan records a different part of a token, and a plan must not change
+/// what a token answers.
+///
+/// The engine is the same engine under all four plans: it is reset between
+/// them, so each plan reads the same prompt from the same state. The logits of
+/// the last position of the prompt are compared with the logits of the plan
+/// that records nothing, which is the engine as it runs on a device that cannot
+/// record at all.
+#[test]
+#[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
+fn every_capture_plan_gives_the_same_logits() {
+    let Some(path) = real_model() else {
+        println!("no qwen4exp model on this machine: nothing to compare");
+        return;
+    };
+    let prompt = std::env::var("BARRACUDA_LOGITS_PROMPT")
+        .unwrap_or_else(|_| format!("{NEEDLE}\n\n{QUESTION}"));
+    let ctx = number("BARRACUDA_LOGITS_CTX", 32_768);
+    let budget_mib = number("BARRACUDA_LOGITS_BUDGET_MIB", 9913);
+
+    let model = GgufModel::open(&path).expect("the model opens");
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).expect("the configuration");
+    let map = validate(&model, &cfg).expect("the tensor map");
+    let tok = Tokenizer::from_metadata(model.metadata()).expect("the tokenizer");
+    let backend = CudaBackend::new().expect("the card opens");
+    let mut engine = Qwen4ExpEngine::with_weight_budget(
+        backend,
+        &model,
+        &cfg,
+        &map,
+        ctx,
+        budget_mib * 1024 * 1024,
+    )
+    .expect("the engine is built");
+
+    let ids = tok.encode(&prompt).expect("the prompt is tokenized");
+    println!("the prompt is {} tokens", ids.len());
+
+    let plans = [
+        CapturePlan::Nothing,
+        CapturePlan::Tail,
+        CapturePlan::TailAndBlock,
+        CapturePlan::Everything,
+    ];
+    let mut reference: Option<(Vec<f32>, u64)> = None;
+    let mut previous_launches: Option<u64> = None;
+    for plan in plans {
+        engine.reset();
+        engine.set_capture_plan(plan);
+        let before = engine.backend().stats().unwrap_or_default();
+        let mut logits = Vec::new();
+        for (pos, id) in ids.iter().enumerate() {
+            logits = engine.forward(*id, pos).expect("the forward pass");
+        }
+        let after = engine.backend().stats().unwrap_or_default();
+        let launches = after.launches - before.launches;
+        println!(
+            "{:>10}: {} launches over {} tokens, {:.0} a token",
+            plan.name(),
+            launches,
+            ids.len(),
+            launches as f64 / ids.len().max(1) as f64
+        );
+
+        // A plan that records more of a token makes fewer calls for it, so the
+        // launches fall from plan to plan. A gate that recorded what it was not
+        // asked to would show up here as a plan that did not fall.
+        if let Some(previous) = previous_launches {
+            assert!(
+                launches < previous,
+                "plan {} made {launches} launches, which is not fewer than the {previous} of the \
+                 plan before it",
+                plan.name()
+            );
+        }
+        previous_launches = Some(launches);
+
+        let mut best = 0usize;
+        for (index, value) in logits.iter().enumerate() {
+            if *value > logits[best] {
+                best = index;
+            }
+        }
+        match &reference {
+            None => {
+                println!(
+                    "{:>10}: the reference, best token {best} logit {:.6}",
+                    plan.name(),
+                    logits[best]
+                );
+                reference = Some((logits, best as u64));
+            }
+            Some((want, want_best)) => {
+                let mut worst = 0.0f32;
+                for (left, right) in want.iter().zip(&logits) {
+                    worst = worst.max((left - right).abs());
+                }
+                println!(
+                    "{:>10}: max |delta| {worst:.9}, best token {best} logit {:.6}",
+                    plan.name(),
+                    logits[best]
+                );
+                assert_eq!(
+                    want.len(),
+                    logits.len(),
+                    "plan {} answered with {} logits and the reference with {}",
+                    plan.name(),
+                    logits.len(),
+                    want.len()
+                );
+                assert!(
+                    worst <= 1e-5,
+                    "plan {} moved a logit by {worst}",
+                    plan.name()
+                );
+                assert_eq!(
+                    *want_best as usize, best,
+                    "plan {} chose token {best} and the reference token {want_best}",
+                    plan.name()
+                );
+            }
+        }
+    }
 }
