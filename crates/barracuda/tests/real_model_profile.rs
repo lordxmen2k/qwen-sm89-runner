@@ -189,6 +189,19 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
     // the tokens and of nothing else.
     engine.reset_stats();
 
+    // The regions of a token are measured only when they are asked for: a device
+    // region costs a wait before it and a wait after it, so a measured run is
+    // slower than a run that is not measured, and the table of the buckets above
+    // would be a table of a different run.
+    let regions = std::env::var("BARRACUDA_PROFILE_REGIONS").is_ok();
+    if regions {
+        engine.set_region_timing(true);
+        println!(
+            "the regions of a token are measured: the buckets below are slower than an \
+             unmeasured run, and the region table at the end is what to read"
+        );
+    }
+
     // Every bucket is printed the moment it is complete, so a sequence that is
     // stopped before its end still leaves the rows it did reach.
     let header = || {
@@ -326,6 +339,36 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         assert_eq!(
             nanos, total.download_nanos,
             "the time of the sites does not add up to the download counter of the tokens"
+        );
+    }
+
+    // What one token spends in each region of the engine, when the regions were
+    // measured. A device region is the work the device did, with the device idle
+    // before it and waited for after it; a host region is whatever the host
+    // spent in it, the copies and the waits included.
+    if regions {
+        let times = engine.region_times();
+        let total_nanos: u64 = times.iter().map(|(_, _, nanos)| *nanos).sum();
+        println!("\nthe regions of one token:");
+        println!(
+            "{:>22}  {:>9}  {:>10}  {:>10}  {:>7}",
+            "region", "runs", "ms/token", "us/run", "share"
+        );
+        for (name, calls, nanos) in &times {
+            println!(
+                "{:>22}  {:>9.2}  {:>10.3}  {:>10.1}  {:>6.2}%",
+                name,
+                *calls as f64 / total.tokens.max(1) as f64,
+                *nanos as f64 / total.tokens.max(1) as f64 / 1_000_000.0,
+                *nanos as f64 / (*calls).max(1) as f64 / 1_000.0,
+                100.0 * *nanos as f64 / total_nanos.max(1) as f64,
+            );
+        }
+        println!(
+            "the regions add up to {:.2} ms a token, and the tokens of this measured run took \
+             {:.2} ms each",
+            total_nanos as f64 / total.tokens.max(1) as f64 / 1_000_000.0,
+            total.ms_per_token(total.nanos)
         );
     }
 

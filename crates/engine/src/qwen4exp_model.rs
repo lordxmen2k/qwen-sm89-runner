@@ -21,6 +21,9 @@
 //! model crate validated, so a name that is wrong is a refusal at load rather
 //! than a silent read of something else.
 
+use std::collections::BTreeMap;
+use std::time::Instant;
+
 use gguf::GgufModel;
 use kernels::{Backend, RopeParams};
 use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4ExpMap, Qwen4ExpPle};
@@ -32,6 +35,72 @@ use crate::moe_forward::{moe_compute, moe_fetch, moe_prepare, moe_router, MoeScr
 use crate::qwen4exp::{hc_combine, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
+
+/// What a forward pass spent in each of its regions.
+///
+/// A region is a named stretch of a token: the embedding, a mixer, a token
+/// mixer, the experts, the head. Two kinds are measured and they are kept
+/// apart, because a region that mixed them would count a wait as work:
+///
+/// - a **device** region is measured with the device idle before it and waited
+///   for after it, so its time is the work the device did and nothing else;
+/// - a **host** region is measured as it runs, so its time is whatever the host
+///   spent in it, including the copies and the waits it does.
+///
+/// Measuring a device region costs two waits, so a measured run is slower than
+/// a run that is not measured. What it reports is still the time of the device
+/// and of the host, apart.
+#[derive(Debug, Default)]
+pub struct RegionTimer {
+    /// Whether the regions are measured at all.
+    on: bool,
+    /// How many times each region ran and the nanoseconds it took.
+    times: BTreeMap<String, (u64, u64)>,
+}
+
+impl RegionTimer {
+    /// Starts measuring, forgetting whatever was measured before.
+    pub fn start(&mut self) {
+        self.on = true;
+        self.times.clear();
+    }
+
+    /// Stops measuring, forgetting whatever was measured.
+    pub fn stop(&mut self) {
+        self.on = false;
+        self.times.clear();
+    }
+
+    /// Whether the regions are measured.
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Adds `nanos` to the region called `name`, and counts one more run of it.
+    ///
+    /// A timer that is off counts nothing: a region that was never measured
+    /// must not appear as a region that took no time.
+    pub fn add(&mut self, name: &str, nanos: u64) {
+        if !self.on {
+            return;
+        }
+        let entry = self.times.entry(name.to_owned()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += nanos;
+    }
+
+    /// Every region measured so far: its name, how many times it ran and the
+    /// nanoseconds it took, longest first.
+    pub fn times(&self) -> Vec<(String, u64, u64)> {
+        let mut out: Vec<(String, u64, u64)> = self
+            .times
+            .iter()
+            .map(|(name, (calls, nanos))| (name.clone(), *calls, *nanos))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+}
 
 /// The buffers one forward pass reads and writes, allocated once for a model.
 struct Scratch<B: Backend> {
@@ -215,6 +284,8 @@ pub struct Qwen4ExpEngine<B: Backend> {
     graphs: GraphPlan,
     /// Which sequences of launches this engine records at all.
     capture: CapturePlan,
+    /// What the regions of a forward pass cost, when they are measured.
+    regions: RegionTimer,
 }
 
 /// The tensors of one layer that a forward pass moves onto the device one at a
@@ -701,6 +772,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             moe: moe_scratch,
             graphs: GraphPlan::new(),
             capture: CapturePlan::default(),
+            regions: RegionTimer::default(),
         })
     }
 
@@ -806,6 +878,66 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.backend.reset_stats();
     }
 
+    /// Measures the regions of a forward pass from now on, forgetting what was
+    /// measured before; or stops measuring them.
+    ///
+    /// A region is a named stretch of a token. Measuring a device region costs
+    /// a wait before it and a wait after it, so a measured run is slower than a
+    /// run that is not measured; what it reports is the time of the device and
+    /// of the host, apart.
+    pub fn set_region_timing(&mut self, on: bool) {
+        if on {
+            self.regions.start();
+        } else {
+            self.regions.stop();
+        }
+    }
+
+    /// What the regions cost since the last [`Self::set_region_timing`]: the
+    /// name of each, how many times it ran and the nanoseconds it took, longest
+    /// first.
+    pub fn region_times(&self) -> Vec<(String, u64, u64)> {
+        self.regions.times()
+    }
+
+    /// Runs `work`, measuring it as a host region: the time it takes, whatever
+    /// the host spends in it.
+    fn timed_host<T>(
+        &mut self,
+        name: &str,
+        work: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if !self.regions.is_on() {
+            return work(self);
+        }
+        let started = Instant::now();
+        let out = work(self);
+        self.regions.add(name, started.elapsed().as_nanos() as u64);
+        out
+    }
+
+    /// Runs `work`, measuring it as a device region: the device is made idle
+    /// before it and waited for after it, so the time is the work the device
+    /// did and not the work that was queued before it.
+    fn timed_device<T>(
+        &mut self,
+        name: &str,
+        work: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        if !self.regions.is_on() {
+            return work(self);
+        }
+        self.backend.sync()?;
+        let started = Instant::now();
+        let out = work(self);
+        let waited = self.backend.sync();
+        self.regions.add(name, started.elapsed().as_nanos() as u64);
+        match out {
+            Ok(value) => waited.map_err(EngineError::from).map(|_| value),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The bytes of a device buffer as floats.
     fn download(&self, buf: &B::Buf, len: usize) -> Result<Vec<f32>, EngineError> {
         let mut raw = vec![0u8; len * 4];
@@ -884,42 +1016,49 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.tokens.push(token);
 
         // The embedding of the token is one row of the table.
-        {
-            let name = self.map.token_embd.clone();
-            let meta = self.index.get(&name)?;
-            let host = host_bytes(&self.model, &self.index, &name)?;
-            let buf = self.residency.take(&self.backend, &name, host)?;
-            self.backend.gather_row(
-                meta.ty,
-                buf,
-                meta.rows,
-                meta.cols,
-                token as usize,
-                &mut self.scratch.mixed,
-            )?;
-        }
+        self.timed_device("embed", |engine| {
+            let name = engine.map.token_embd.clone();
+            let meta = engine.index.get(&name)?;
+            let host = host_bytes(&engine.model, &engine.index, &name)?;
+            let buf = engine.residency.take(&engine.backend, &name, host)?;
+            engine
+                .backend
+                .gather_row(
+                    meta.ty,
+                    buf,
+                    meta.rows,
+                    meta.cols,
+                    token as usize,
+                    &mut engine.scratch.mixed,
+                )
+                .map_err(EngineError::from)
+        })?;
 
         // The wide residual starts as `hc` identical copies of the embedding.
-        for stream in 0..hc {
-            self.backend.copy_range(
-                &self.scratch.mixed,
-                0,
-                &mut self.scratch.residual,
-                stream * h,
-                h,
-            )?;
-        }
+        self.timed_device("embed_scatter", |engine| {
+            for stream in 0..hc {
+                engine.backend.copy_range(
+                    &engine.scratch.mixed,
+                    0,
+                    &mut engine.scratch.residual,
+                    stream * h,
+                    h,
+                )?;
+            }
+            Ok(())
+        })?;
 
         for i in 0..cfg.trunk_layers {
             let layer = self.map.layers[i].clone();
 
             if let Some(ple) = &layer.ple {
-                self.ple(i, ple)?;
+                self.timed_host("ple", |engine| engine.ple(i, ple))?;
             }
 
             // The mixer that collapses the streams for the token mixer, and the
             // two copies that hand its result to the block.
             self.record_or_replay(
+                "mix_attn",
                 layer_slot(i, MIX_ATTN),
                 |engine| {
                     engine.mix_prepared(
@@ -945,6 +1084,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             match &layer.attention {
                 Qwen4ExpAttention::Linear { .. } => {
                     self.record_or_replay(
+                        "attention_linear",
                         layer_slot(i, BLOCK),
                         |engine| {
                             engine.linear_prepare(i, &layer).map(|recordable| Prepared {
@@ -959,8 +1099,9 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                     )?;
                 }
                 Qwen4ExpAttention::Full { .. } => {
-                    self.attention(i, &layer, pos)?;
+                    self.timed_host("attention_full", |engine| engine.attention(i, &layer, pos))?;
                     self.record_or_replay(
+                        "scatter",
                         layer_slot(i, BLOCK),
                         |_engine| {
                             Ok(Prepared {
@@ -975,6 +1116,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
             // The mixer that collapses the streams for the experts.
             self.record_or_replay(
+                "mix_ffn",
                 layer_slot(i, MIX_FFN),
                 |engine| {
                     engine.mix_prepared(
@@ -1002,6 +1144,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 shared_width: cfg.shared_expert_ffn_length,
             };
             self.record_or_replay(
+                "tail",
                 layer_slot(i, TAIL),
                 |engine| engine.tail_prepare(i, &layer, &shape),
                 |engine, used| {
@@ -1016,24 +1159,31 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let head_norm = self.map.head_norm.clone();
         let head_down = self.map.head_down.clone();
         let head_up = self.map.head_up.clone();
-        self.mix(&head_norm, &head_down, &head_up, false)?;
-        self.backend
-            .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
+        self.timed_device("head_mix", |engine| {
+            engine.mix(&head_norm, &head_down, &head_up, false)?;
+            engine
+                .backend
+                .copy_range(&engine.hc.mixed, 0, &mut engine.scratch.mixed, 0, h)
+                .map_err(EngineError::from)
+        })?;
 
         let output_name = self.map.output.clone();
-        {
-            let meta = self.index.get(&output_name)?;
-            let host = host_bytes(&self.model, &self.index, &output_name)?;
-            let buf = self.residency.take(&self.backend, &output_name, host)?;
-            self.backend.gemv(
-                meta.ty,
-                buf,
-                meta.rows,
-                meta.cols,
-                &self.scratch.mixed,
-                &mut self.scratch.logits,
-            )?;
-        }
+        self.timed_device("head", |engine| {
+            let meta = engine.index.get(&output_name)?;
+            let host = host_bytes(&engine.model, &engine.index, &output_name)?;
+            let buf = engine.residency.take(&engine.backend, &output_name, host)?;
+            engine
+                .backend
+                .gemv(
+                    meta.ty,
+                    buf,
+                    meta.rows,
+                    meta.cols,
+                    &engine.scratch.mixed,
+                    &mut engine.scratch.logits,
+                )
+                .map_err(EngineError::from)
+        })?;
         Ok(())
     }
 
@@ -1191,39 +1341,49 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// ask for memory or wait for the device.
     fn record_or_replay(
         &mut self,
+        name: &'static str,
         slot: u32,
         prepare: impl FnOnce(&mut Self) -> Result<Prepared, EngineError>,
         launches: impl FnOnce(&mut Self, usize) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        let prepared = prepare(self)?;
-        if !self.backend.supports_capture()
-            || !prepared.recordable
-            || !self.capture.records(part_of(slot))
-        {
-            return launches(self, prepared.used);
-        }
+        let prepared = self.timed_host(&format!("{name}:prepare"), |engine| prepare(engine))?;
 
-        let generation = self.residency.generation();
-        if self.graphs.usable(slot, generation, prepared.used) && self.backend.replay(slot)? {
-            return Ok(());
-        }
+        // Everything below is device work: either the launches themselves or
+        // the replay of the recording that holds them. Neither asks the host
+        // for a value, so the region is measured as device time.
+        let device = move |engine: &mut Self| -> Result<(), EngineError> {
+            if !engine.backend.supports_capture()
+                || !prepared.recordable
+                || !engine.capture.records(part_of(slot))
+            {
+                return launches(engine, prepared.used);
+            }
 
-        // A recording that no longer describes the work is dropped before a new
-        // one is made, so a recording that fails to be made leaves nothing
-        // behind on the device. Nothing runs while the stream is recording:
-        // the work is done by the replay that follows.
-        self.graphs.forget(slot);
-        self.backend.forget_capture(slot);
-        self.backend.capture_begin()?;
-        let recorded = launches(self, prepared.used);
-        let ended = self.backend.capture_end(slot);
-        recorded?;
-        ended?;
-        self.graphs.record(slot, generation, prepared.used);
-        if !self.backend.replay(slot)? {
-            return Err(EngineError::EmptyRecording(format!("slot {slot}")));
-        }
-        Ok(())
+            let generation = engine.residency.generation();
+            if engine.graphs.usable(slot, generation, prepared.used)
+                && engine.backend.replay(slot)?
+            {
+                return Ok(());
+            }
+
+            // A recording that no longer describes the work is dropped before a
+            // new one is made, so a recording that fails to be made leaves
+            // nothing behind on the device. Nothing runs while the stream is
+            // recording: the work is done by the replay that follows.
+            engine.graphs.forget(slot);
+            engine.backend.forget_capture(slot);
+            engine.backend.capture_begin()?;
+            let recorded = launches(engine, prepared.used);
+            let ended = engine.backend.capture_end(slot);
+            recorded?;
+            ended?;
+            engine.graphs.record(slot, generation, prepared.used);
+            if !engine.backend.replay(slot)? {
+                return Err(EngineError::EmptyRecording(format!("slot {slot}")));
+            }
+            Ok(())
+        };
+        self.timed_device(name, device)
     }
 
     /// The scatter of a block output back into the parallel residual streams.
