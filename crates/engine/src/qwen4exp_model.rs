@@ -827,6 +827,46 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
     /// One token through the whole model: the logits of the token after it.
     pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngineError> {
+        self.forward_token(token, pos)?;
+        let vocab = self.cfg.vocab_size;
+        self.backend.sync()?;
+        self.download(&self.scratch.logits, vocab)
+    }
+
+    /// A whole prompt through the model, one token at a time, and the logits
+    /// of the token after the last one.
+    ///
+    /// Only the logits of the last token come back to the host: a prompt is
+    /// read to know what follows it, and the tokens before the last one are
+    /// never sampled. Every token does the work `forward` does for it, so the
+    /// answers are the same. What a prompt saves is the wait for the device
+    /// and the copy of the logits, once for every token but the last.
+    pub fn forward_prompt(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        let Some(last) = tokens.len().checked_sub(1) else {
+            return Err(EngineError::EmptyPrompt);
+        };
+        let last = start.saturating_add(last);
+        if last >= self.ctx {
+            return Err(EngineError::ContextExceeded {
+                pos: last,
+                ctx: self.ctx,
+            });
+        }
+        for (offset, token) in tokens.iter().enumerate() {
+            self.forward_token(*token, start + offset)?;
+        }
+        let vocab = self.cfg.vocab_size;
+        self.backend.sync()?;
+        self.download(&self.scratch.logits, vocab)
+    }
+
+    /// One token through the whole model, leaving the logits of the token
+    /// after it on the device.
+    fn forward_token(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
         if pos >= self.ctx {
             return Err(EngineError::ContextExceeded { pos, ctx: self.ctx });
         }
@@ -992,9 +1032,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut self.scratch.logits,
             )?;
         }
-        self.backend.sync()?;
-        let logits = self.download(&self.scratch.logits, cfg.vocab_size)?;
-        Ok(logits)
+        Ok(())
     }
 
     /// The hyper-connection mixer, one tensor at a time.

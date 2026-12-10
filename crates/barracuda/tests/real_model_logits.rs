@@ -273,3 +273,77 @@ fn every_capture_plan_gives_the_same_logits() {
         }
     }
 }
+
+/// A prompt read through the prompt path gives the logits of its last token,
+/// and they are the logits the decode path gives for that token.
+///
+/// The two paths differ in what they take off the device: the decode path
+/// brings the logits of every token back to the host, and the prompt path
+/// brings back the logits of the last one alone. Nothing else may change, so
+/// the answers are held to be the same.
+#[test]
+#[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
+fn a_prompt_gives_the_logits_of_its_last_token() {
+    let Some(path) = real_model() else {
+        println!("no qwen4exp model on this machine: nothing to compare");
+        return;
+    };
+    let prompt = std::env::var("BARRACUDA_LOGITS_PROMPT")
+        .unwrap_or_else(|_| format!("{NEEDLE}\n\n{QUESTION}"));
+    let ctx = number("BARRACUDA_LOGITS_CTX", 32_768);
+    let budget_mib = number("BARRACUDA_LOGITS_BUDGET_MIB", 9913);
+
+    let model = GgufModel::open(&path).expect("the model opens");
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).expect("the configuration");
+    let map = validate(&model, &cfg).expect("the tensor map");
+    let tok = Tokenizer::from_metadata(model.metadata()).expect("the tokenizer");
+    let backend = CudaBackend::new().expect("the card opens");
+    let mut engine = Qwen4ExpEngine::with_weight_budget(
+        backend,
+        &model,
+        &cfg,
+        &map,
+        ctx,
+        budget_mib * 1024 * 1024,
+    )
+    .expect("the engine is built");
+
+    let ids = tok.encode(&prompt).expect("the prompt is tokenized");
+    println!("the prompt is {} tokens", ids.len());
+
+    // The decode path, one token at a time, with the logits of every token
+    // brought back to the host.
+    let mut decode_logits = Vec::new();
+    for (pos, id) in ids.iter().enumerate() {
+        decode_logits = engine.forward(*id, pos).expect("the forward pass");
+    }
+
+    // The same prompt through the prompt path, from the same state.
+    engine.reset();
+    let prompt_logits = engine.forward_prompt(&ids, 0).expect("the prompt pass");
+
+    assert_eq!(
+        decode_logits.len(),
+        prompt_logits.len(),
+        "the prompt path answered with {} logits and the decode path with {}",
+        prompt_logits.len(),
+        decode_logits.len()
+    );
+    let mut worst = 0.0f32;
+    for (left, right) in decode_logits.iter().zip(&prompt_logits) {
+        worst = worst.max((left - right).abs());
+    }
+    println!("max |delta| between the decode path and the prompt path: {worst:.9}");
+    assert!(worst <= 1e-5, "the prompt path moved a logit by {worst}");
+
+    // A prompt that runs past the window is refused before it runs, and a
+    // prompt of no tokens has no logits to give.
+    assert!(
+        engine.forward_prompt(&ids, ctx).is_err(),
+        "a prompt that starts at the end of the window was accepted"
+    );
+    assert!(
+        engine.forward_prompt(&[], 0).is_err(),
+        "a prompt of no tokens was accepted"
+    );
+}

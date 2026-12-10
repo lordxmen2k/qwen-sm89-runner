@@ -193,13 +193,14 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
     // stopped before its end still leaves the rows it did reach.
     let header = || {
         println!(
-            "\n{:>12}  {:>8}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>7}  {:>7}  {:>9}  {:>9}  {:>9}",
+            "\n{:>12}  {:>8}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>7}  {:>7}  {:>9}  {:>9}  {:>9}",
             "positions",
             "tokens",
             "ms/token",
             "upload ms",
             "up MiB",
             "down ms",
+            "down MiB",
             "sync ms",
             "host ms",
             "syncs",
@@ -211,13 +212,14 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
     };
     let row = |label: String, bucket: &Bucket| {
         println!(
-            "{:>12}  {:>8}  {:>9.2}  {:>9.2}  {:>9.1}  {:>9.2}  {:>9.2}  {:>9.2}  {:>7.1}  {:>7.0}  {:>9.2}  {:>9.2}  {:>9.2}",
+            "{:>12}  {:>8}  {:>9.2}  {:>9.2}  {:>9.1}  {:>9.2}  {:>9.1}  {:>9.2}  {:>9.2}  {:>7.1}  {:>7.0}  {:>9.2}  {:>9.2}  {:>9.2}",
             label,
             bucket.tokens,
             bucket.ms_per_token(bucket.nanos),
             bucket.ms_per_token(bucket.upload_nanos),
             bucket.upload_bytes as f64 / bucket.tokens as f64 / 1048576.0,
             bucket.ms_per_token(bucket.download_nanos),
+            bucket.download_bytes as f64 / bucket.tokens as f64 / 1048576.0,
             bucket.ms_per_token(bucket.sync_nanos),
             bucket.host_ms_per_token(),
             bucket.syncs as f64 / bucket.tokens as f64,
@@ -291,4 +293,65 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         "\nthe whole sequence of {tokens} tokens took {:.1} s",
         total.nanos as f64 / 1e9
     );
+}
+
+/// What the prompt path is worth: the same tokens read one at a time through
+/// the decode path, and through the prompt path.
+///
+/// The two do the same work for every token. What the prompt path leaves out is
+/// the wait for the device and the copy of the logits, for every token but the
+/// last. Each path is run twice and both runs are printed, because the first
+/// run of a pair pays for whatever the page cache does not hold yet.
+#[test]
+#[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
+fn the_prompt_path_is_measured_against_the_decode_path() {
+    let Some(path) = real_model() else {
+        println!("no qwen4exp model on this machine: nothing to profile");
+        return;
+    };
+    let count = number("BARRACUDA_PROFILE_PROMPT_TOKENS", 256);
+    let ctx = number("BARRACUDA_PROFILE_CTX", 65_536);
+    let budget_mib = number("BARRACUDA_PROFILE_BUDGET_MIB", 9913);
+
+    let model = GgufModel::open(&path).expect("the model opens");
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).expect("the configuration");
+    let map = validate(&model, &cfg).expect("the tensor map");
+    let backend = CudaBackend::new().expect("the card opens");
+    let mut engine = Qwen4ExpEngine::with_weight_budget(
+        backend,
+        &model,
+        &cfg,
+        &map,
+        ctx,
+        budget_mib * 1024 * 1024,
+    )
+    .expect("the engine is built");
+
+    let vocab = cfg.vocab_size as u32;
+    let tokens: Vec<u32> = (0..count)
+        .map(|pos| 100 + (pos as u32 * 7) % (vocab - 100).max(1))
+        .collect();
+    println!("a prompt of {count} tokens, read twice through each path");
+
+    for round in 1..=2 {
+        engine.reset();
+        let started = Instant::now();
+        for (pos, token) in tokens.iter().enumerate() {
+            engine.forward(*token, pos).expect("the forward pass");
+        }
+        let decode = started.elapsed().as_secs_f64();
+
+        engine.reset();
+        let started = Instant::now();
+        engine.forward_prompt(&tokens, 0).expect("the prompt pass");
+        let prompt = started.elapsed().as_secs_f64();
+
+        println!(
+            "  round {round}: decode path {decode:.2} s ({:.1} t/s), prompt path {prompt:.2} s \
+             ({:.1} t/s), the prompt path is {:.1}% faster",
+            count as f64 / decode,
+            count as f64 / prompt,
+            100.0 * (decode - prompt) / decode
+        );
+    }
 }

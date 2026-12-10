@@ -34,4 +34,6 @@ pub enum EngineError {
     },
     #[error("the device recorded {0} and then held nothing to replay")]
     EmptyRecording(String),
+    #[error("a prompt of no tokens has no logits to give")]
+    EmptyPrompt,
 }
