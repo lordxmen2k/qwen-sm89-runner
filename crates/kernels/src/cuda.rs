@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -92,6 +92,7 @@ const KERNEL_NAMES: &[&str] = &[
     "rope_imrope",
     "indexer_score",
     "indexer_score_masked",
+    "split_q_gate",
 ];
 
 /// Block size for every kernel that uses a shared-memory tree reduction.
@@ -134,6 +135,29 @@ fn as_u32(count: usize, what: &str) -> Result<u32, KernelError> {
         .map_err(|_| KernelError::Backend(format!("{what}: {count} does not fit in a u32")))
 }
 
+/// Whether a copy of `len` elements has to go through a snapshot to keep the
+/// semantics of the host reference.
+///
+/// A device copy reads and writes in one kernel, so a range that overlaps
+/// itself would read what another thread has already written. Two ranges in
+/// different allocations can never alias, and two ranges of one allocation that
+/// do not overlap cannot either, so only a copy inside one allocation whose
+/// ranges overlap needs the snapshot — and pays a second launch for it.
+fn needs_snapshot(
+    src_allocation: u64,
+    src_start: usize,
+    dst_allocation: u64,
+    dst_start: usize,
+    len: usize,
+) -> bool {
+    if src_allocation != dst_allocation || len == 0 {
+        return false;
+    }
+    let src_end = src_start.saturating_add(len);
+    let dst_end = dst_start.saturating_add(len);
+    src_start < dst_end && dst_start < src_end
+}
+
 /// A device buffer addressed in bytes. f32 arrays are len * 4 little-endian
 /// bytes, quantized weights are raw block bytes, the KV cache is f16 bytes —
 /// the same convention as CpuBuf, so upload and download are symmetric and no
@@ -148,6 +172,10 @@ pub struct CudaBuf {
     bytes: usize,
     /// The backend's device byte counter.
     counter: Arc<AtomicUsize>,
+    /// Which allocation this buffer owns. Two buffers with the same number are
+    /// the same device memory, and two buffers with different numbers never
+    /// are: a number is never handed out twice.
+    allocation: u64,
 }
 
 impl CudaBuf {
@@ -185,10 +213,41 @@ pub struct CudaBackend {
     mask_scratch: Mutex<Option<CudaBuf>>,
     /// The buffer a range copy is snapshotted into, kept between calls.
     copy_scratch: Mutex<Option<CudaBuf>>,
+    /// The number handed to the next allocation, so that no two buffers ever
+    /// carry the same one.
+    next_allocation: AtomicU64,
     /// What this backend measured. The counters are taken, never estimated,
     /// and a reader who wants a measurement of one run calls
     /// [`Backend::reset_stats`] before it.
-    stats: Mutex<BackendStats>,
+    stats: Mutex<Measurement>,
+}
+
+/// What a backend measured: the counters, and the launches by kernel name.
+///
+/// Both are taken under one lock, so a reader never sees a launch counted in
+/// one of them and missing from the other.
+#[derive(Default)]
+struct Measurement {
+    /// The counters a reader asks for.
+    stats: BackendStats,
+    /// How many times each kernel was launched, under the name it was launched
+    /// with.
+    launches_by_name: BTreeMap<String, u64>,
+}
+
+impl Measurement {
+    /// Counts one launch of the kernel called `name`.
+    ///
+    /// The name is looked up before it is owned, so a kernel that has been
+    /// launched once costs no allocation on the launches after it.
+    fn count_launch(&mut self, name: &str) {
+        self.stats.launches += 1;
+        if let Some(count) = self.launches_by_name.get_mut(name) {
+            *count += 1;
+        } else {
+            self.launches_by_name.insert(name.to_string(), 1);
+        }
+    }
 }
 
 impl CudaBackend {
@@ -278,21 +337,28 @@ impl CudaBackend {
             gather_scratch: Mutex::new(None),
             mask_scratch: Mutex::new(None),
             copy_scratch: Mutex::new(None),
-            stats: Mutex::new(BackendStats::default()),
+            next_allocation: AtomicU64::new(0),
+            stats: Mutex::new(Measurement::default()),
         })
     }
 
-    /// Adds to one counter of the measurement.
-    fn measure(&self, add: impl FnOnce(&mut BackendStats)) {
-        if let Ok(mut stats) = self.stats.lock() {
-            add(&mut stats);
+    /// The number of the next allocation, which no other buffer carries.
+    fn next_allocation(&self) -> u64 {
+        self.next_allocation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Adds to the measurement.
+    fn measure(&self, add: impl FnOnce(&mut Measurement)) {
+        if let Ok(mut measurement) = self.stats.lock() {
+            add(&mut measurement);
         }
     }
 
     pub(crate) fn func(&self, name: &str) -> Result<&CudaFunction, KernelError> {
         // Every launch path asks for its kernel here, so counting here counts
-        // the launches of the whole backend.
-        self.measure(|stats| stats.launches += 1);
+        // the launches of the whole backend, and the name says which kernel
+        // they were spent on.
+        self.measure(|measurement| measurement.count_launch(name));
         self.funcs
             .get(name)
             .ok_or_else(|| KernelError::Backend(format!("kernel {name} is not loaded")))
@@ -312,6 +378,7 @@ impl CudaBackend {
             data,
             bytes,
             counter: Arc::clone(&self.allocated),
+            allocation: self.next_allocation(),
         })
     }
 
@@ -321,15 +388,16 @@ impl CudaBackend {
             .stream
             .clone_htod(src)
             .map_err(|e| KernelError::Backend(format!("upload {} bytes: {e}", src.len())))?;
-        self.measure(|stats| {
-            stats.upload_bytes += src.len() as u64;
-            stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        self.measure(|measurement| {
+            measurement.stats.upload_bytes += src.len() as u64;
+            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
         });
         self.allocated.fetch_add(src.len(), Ordering::Relaxed);
         Ok(CudaBuf {
             data,
             bytes: src.len(),
             counter: Arc::clone(&self.allocated),
+            allocation: self.next_allocation(),
         })
     }
 
@@ -339,9 +407,9 @@ impl CudaBackend {
             .stream
             .clone_dtoh(&src.data)
             .map_err(|e| KernelError::Backend(format!("download: {e}")))?;
-        self.measure(|stats| {
-            stats.download_bytes += host.len() as u64;
-            stats.download_nanos += started.elapsed().as_nanos() as u64;
+        self.measure(|measurement| {
+            measurement.stats.download_bytes += host.len() as u64;
+            measurement.stats.download_nanos += started.elapsed().as_nanos() as u64;
         });
         if host.len() != dst.len() {
             return Err(KernelError::BadSize {
@@ -360,9 +428,9 @@ impl CudaBackend {
             .stream
             .synchronize()
             .map_err(|e| KernelError::Backend(format!("stream synchronize: {e}")));
-        self.measure(|stats| {
-            stats.syncs += 1;
-            stats.sync_nanos += started.elapsed().as_nanos() as u64;
+        self.measure(|measurement| {
+            measurement.stats.syncs += 1;
+            measurement.stats.sync_nanos += started.elapsed().as_nanos() as u64;
         });
         outcome
     }
@@ -559,12 +627,15 @@ impl Backend for CudaBackend {
             .stream
             .clone_htod(src)
             .map_err(|e| KernelError::Backend(format!("upload {} bytes: {e}", src.len())))?;
-        self.measure(|stats| {
-            stats.upload_bytes += src.len() as u64;
-            stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        self.measure(|measurement| {
+            measurement.stats.upload_bytes += src.len() as u64;
+            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
         });
         dst.data = fresh;
         dst.bytes = src.len();
+        // The buffer owns a new allocation, so it carries a new number: no
+        // other buffer can be mistaken for this one.
+        dst.allocation = self.next_allocation();
         Ok(())
     }
 
@@ -598,9 +669,9 @@ impl Backend for CudaBackend {
         self.stream.memcpy_htod(src, &mut view).map_err(|e| {
             KernelError::Backend(format!("upload {} bytes at {offset}: {e}", src.len()))
         })?;
-        self.measure(|stats| {
-            stats.upload_bytes += src.len() as u64;
-            stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        self.measure(|measurement| {
+            measurement.stats.upload_bytes += src.len() as u64;
+            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
         });
         Ok(())
     }
@@ -910,11 +981,22 @@ impl Backend for CudaBackend {
     }
 
     fn stats(&self) -> Option<BackendStats> {
-        self.stats.lock().ok().map(|stats| *stats)
+        self.stats.lock().ok().map(|measurement| measurement.stats)
+    }
+
+    fn launch_histogram(&self) -> Option<Vec<(String, u64)>> {
+        let measurement = self.stats.lock().ok()?;
+        Some(
+            measurement
+                .launches_by_name
+                .iter()
+                .map(|(name, count)| (name.clone(), *count))
+                .collect(),
+        )
     }
 
     fn reset_stats(&self) {
-        self.measure(|stats| *stats = BackendStats::default());
+        self.measure(|measurement| *measurement = Measurement::default());
     }
 
     fn gather_row(
@@ -1524,10 +1606,15 @@ impl Backend for CudaBackend {
     /// itself reads the source as it was before the copy. A device copy that
     /// read and wrote one buffer at once would race with itself: a thread
     /// that writes an element another thread has not read yet changes what
-    /// that thread sees, and no direction of the copy avoids it. So the
-    /// device takes the same snapshot: the source range is copied into a
-    /// scratch buffer, and the destination is written from the scratch. The
-    /// two launches copy between buffers that never alias.
+    /// that thread sees, and no direction of the copy avoids it.
+    ///
+    /// So the copy is one launch when the two ranges cannot alias — which is
+    /// every copy between two buffers, and every copy inside one buffer whose
+    /// ranges do not overlap — and two launches through a scratch buffer when
+    /// they can. A buffer owns its device memory and cannot be lent as the
+    /// source and the destination of one call, so in practice every call takes
+    /// the one launch; the snapshot stays for the case a future view of a
+    /// buffer would make possible.
     fn copy_range(
         &self,
         src: &CudaBuf,
@@ -1556,6 +1643,33 @@ impl Backend for CudaBackend {
             return Ok(());
         }
 
+        let len_u32 = as_u32(len, "copy_range length")?;
+        let src_start_u32 = as_u32(src_start, "copy_range source start")?;
+        let dst_start_u32 = as_u32(dst_start, "copy_range destination start")?;
+
+        // Two ranges in different allocations cannot alias, and neither can two
+        // ranges of one allocation that do not overlap, so the copy is one
+        // launch. Only a range that overlaps itself needs the snapshot, and
+        // that is the one case the borrow checker keeps out of this call.
+        if !needs_snapshot(src.allocation, src_start, dst.allocation, dst_start, len) {
+            let f = self.func("copy_range")?;
+            let cfg = elementwise_launch_config(len_u32);
+            let mut builder = self.stream.launch_builder(f);
+            builder.arg(&src.data);
+            builder.arg(&src_start_u32);
+            builder.arg(&mut dst.data);
+            builder.arg(&dst_start_u32);
+            builder.arg(&len_u32);
+            // SAFETY: the host checked that src holds src_start + len floats
+            // and that dst holds dst_start + len floats, and the two ranges
+            // cannot alias, so every thread reads one element and writes
+            // another that no thread reads.
+            unsafe { builder.launch(cfg) }
+                .map(|_| ())
+                .map_err(|e| KernelError::Backend(format!("launch copy_range len={len}: {e}")))?;
+            return Ok(());
+        }
+
         // The scratch holds the snapshot, and it is kept between calls: the
         // device allocator is not asked for a buffer once per copy.
         let bytes = byte_count(&[len, 4], "copy_range")?;
@@ -1569,9 +1683,6 @@ impl Backend for CudaBackend {
             KernelError::Backend("copy_range: the scratch buffer is missing".into())
         })?;
 
-        let len_u32 = as_u32(len, "copy_range length")?;
-        let src_start_u32 = as_u32(src_start, "copy_range source start")?;
-        let dst_start_u32 = as_u32(dst_start, "copy_range destination start")?;
         let zero_u32 = 0u32;
         {
             // Every launch asks for the kernel on its own, so the counter of
@@ -1608,6 +1719,58 @@ impl Backend for CudaBackend {
             })?;
         }
         Ok(())
+    }
+
+    fn split_q_gate(
+        &self,
+        src: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        q: &mut CudaBuf,
+        gate: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| KernelError::Backend("split_q_gate: the sizes overflow".into()))?;
+        need(
+            src,
+            "split_q_gate src",
+            byte_count(&[total, 2, 4], "split_q_gate src")?,
+        )?;
+        need(
+            q,
+            "split_q_gate q",
+            byte_count(&[total, 4], "split_q_gate q")?,
+        )?;
+        need(
+            gate,
+            "split_q_gate gate",
+            byte_count(&[total, 4], "split_q_gate gate")?,
+        )?;
+        if total == 0 {
+            return Ok(());
+        }
+
+        let heads_u32 = as_u32(heads, "split_q_gate head count")?;
+        let head_dim_u32 = as_u32(head_dim, "split_q_gate head width")?;
+        let total_u32 = as_u32(total, "split_q_gate element count")?;
+        let f = self.func("split_q_gate")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&src.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&mut q.data);
+        builder.arg(&mut gate.data);
+        // SAFETY: the host checked that src holds 2 * heads * head_dim floats
+        // and that q and gate hold heads * head_dim floats each; one thread
+        // owns one element of each output and reads two elements of the
+        // source, and the three buffers are distinct allocations.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch split_q_gate heads={heads} head_dim={head_dim}: {e}"
+            ))
+        })
     }
 
     /// The depthwise causal convolution of a gated delta net. One thread per
@@ -1999,5 +2162,38 @@ mod tests {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(got, vec![2.0, 4.0, 6.0, 8.0]);
+    }
+
+    /// A copy needs a snapshot only when the two ranges are in one allocation
+    /// and overlap: two different allocations can never alias, and two ranges
+    /// of one allocation that do not overlap cannot either.
+    #[test]
+    fn a_copy_needs_a_snapshot_only_when_the_ranges_of_one_allocation_overlap() {
+        assert!(
+            !needs_snapshot(1, 0, 2, 0, 4),
+            "two allocations never alias, whatever the ranges"
+        );
+        assert!(
+            !needs_snapshot(1, 0, 1, 4, 2),
+            "ranges of one allocation that do not touch"
+        );
+        assert!(
+            !needs_snapshot(1, 0, 1, 2, 2),
+            "ranges of one allocation that touch without overlapping"
+        );
+        assert!(!needs_snapshot(1, 0, 1, 0, 0), "a copy of nothing");
+        assert!(
+            needs_snapshot(1, 0, 1, 2, 4),
+            "a destination that starts inside the source"
+        );
+        assert!(needs_snapshot(1, 0, 1, 0, 4), "the same range twice");
+        assert!(
+            needs_snapshot(1, 2, 1, 0, 4),
+            "a destination below the source that reaches into it"
+        );
+        assert!(
+            needs_snapshot(1, 3, 1, 0, 4),
+            "a source that starts inside the destination"
+        );
     }
 }

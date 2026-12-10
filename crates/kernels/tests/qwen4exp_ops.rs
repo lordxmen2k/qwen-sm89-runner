@@ -392,3 +392,47 @@ fn an_invisible_pool_scores_minus_infinity() {
         "an invisible pool is minus infinity: {got:?}"
     );
 }
+
+/// The query projection of an attention layer holds the query and the gate of a
+/// head one after the other, and the attention wants them apart. One call does
+/// the whole split, so the split costs one launch and not two a head.
+#[test]
+fn the_query_and_the_gate_of_every_head_are_split_apart() {
+    let b = CpuRefBackend::new();
+    // Two heads of width two: q0 g0 q1 g1.
+    let src = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let mut q = b.alloc(4 * 4).unwrap();
+    let mut gate = b.alloc(4 * 4).unwrap();
+    b.split_q_gate(&src, 2, 2, &mut q, &mut gate).unwrap();
+
+    close(&read_f32(&b, &q), &[1.0, 2.0, 5.0, 6.0]);
+    close(&read_f32(&b, &gate), &[3.0, 4.0, 7.0, 8.0]);
+}
+
+/// A split that asks for more elements than the source holds is refused rather
+/// than read out of bounds.
+#[test]
+fn a_split_refuses_a_source_it_does_not_fill() {
+    let b = CpuRefBackend::new();
+    // Two heads of width two need eight elements; the source holds three.
+    let src = f32_buf(&b, &[1.0, 2.0, 3.0]);
+    let mut q = b.alloc(4 * 4).unwrap();
+    let mut gate = b.alloc(4 * 4).unwrap();
+    assert!(
+        b.split_q_gate(&src, 2, 2, &mut q, &mut gate).is_err(),
+        "eight elements are asked of a source of three"
+    );
+}
+
+/// A split whose destination is too small for a head is refused as well.
+#[test]
+fn a_split_refuses_a_destination_it_does_not_fill() {
+    let b = CpuRefBackend::new();
+    let src = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let mut q = b.alloc(2 * 4).unwrap();
+    let mut gate = b.alloc(4 * 4).unwrap();
+    assert!(
+        b.split_q_gate(&src, 2, 2, &mut q, &mut gate).is_err(),
+        "four elements are asked of a destination of two"
+    );
+}

@@ -777,3 +777,52 @@ fn the_qwen4exp_ops_refuse_what_the_reference_refuses() {
         ),
     );
 }
+
+/// The split of the query and the gate of every head is what the reference
+/// does, and the device does the whole of it in one launch: the split used to
+/// be two range copies a head, which is thirty-two launches a layer.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn split_q_gate_matches_the_cpu_reference_in_one_launch() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let heads = 4usize;
+    let head_dim = 3usize;
+    let src = random_f32(2 * heads * head_dim, 7);
+
+    let mut want_q = c.alloc(heads * head_dim * 4).unwrap();
+    let mut want_gate = c.alloc(heads * head_dim * 4).unwrap();
+    c.split_q_gate(
+        &cpu_f32(&c, &src),
+        heads,
+        head_dim,
+        &mut want_q,
+        &mut want_gate,
+    )
+    .unwrap();
+
+    let mut got_q = g.alloc_bytes(heads * head_dim * 4).unwrap();
+    let mut got_gate = g.alloc_bytes(heads * head_dim * 4).unwrap();
+    let dev_src = g.upload_bytes(&f32_bytes(&src)).unwrap();
+    g.reset_stats();
+    g.split_q_gate(&dev_src, heads, head_dim, &mut got_q, &mut got_gate)
+        .unwrap();
+    g.sync_stream().unwrap();
+
+    assert_close(
+        "split_q_gate q",
+        &cuda_read(&g, &got_q),
+        &cpu_read(&c, &want_q),
+    );
+    assert_close(
+        "split_q_gate gate",
+        &cuda_read(&g, &got_gate),
+        &cpu_read(&c, &want_gate),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the split is one launch: {names:?}");
+}

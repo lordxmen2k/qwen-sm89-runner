@@ -434,6 +434,24 @@ pub trait Backend {
         Err(Self::unimplemented("copy_range"))
     }
 
+    /// Split the interleaved query and gate of every head into two buffers.
+    ///
+    /// `src` holds the query and the gate of a head one after the other, so it
+    /// holds `2 * heads * head_dim` elements. `q` receives the query of every
+    /// head in order and `gate` the gate of every head in order, so each holds
+    /// `heads * head_dim` elements. A buffer that is too small for its part is
+    /// refused and nothing is written.
+    fn split_q_gate(
+        &self,
+        _src: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _q: &mut Self::Buf,
+        _gate: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("split_q_gate"))
+    }
+
     /// The depthwise causal convolution of a gated delta net over `channels`,
     /// with a kernel of `taps` taps laid out `[tap][channel]` and a rolling
     /// state of the `taps - 1` previous samples of every channel.
@@ -559,6 +577,17 @@ pub trait Backend {
     /// A backend that does not measure reports nothing at all rather than
     /// zeros, so a reader never sees a number that was never taken.
     fn stats(&self) -> Option<BackendStats> {
+        None
+    }
+
+    /// How many times each kernel was launched since the counters were last
+    /// forgotten, or `None` when this backend does not measure.
+    ///
+    /// A backend that does not measure reports nothing at all rather than an
+    /// empty histogram, so a reader never reads "no kernel was launched" where
+    /// no count was taken. The names are the names the kernels were launched
+    /// under, and the counts add up to [`BackendStats::launches`].
+    fn launch_histogram(&self) -> Option<Vec<(String, u64)>> {
         None
     }
 

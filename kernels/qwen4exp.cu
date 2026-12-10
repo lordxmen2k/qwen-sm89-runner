@@ -415,3 +415,32 @@ extern "C" __global__ void indexer_score_masked(
     extern __shared__ float sdata[];
     indexer_pool(q, pooled, visible, heads, head_dim, pools, sdata, out);
 }
+
+// ---------------------------------------------------------------- split_q_gate
+
+// The query projection of an attention layer holds the query and the gate of a
+// head one after the other: head 0 query, head 0 gate, head 1 query, and so
+// on. The attention wants them apart, so this kernel writes the query of every
+// head into `q` and the gate of every head into `gate`, both in head order.
+//
+// One thread owns one element of the output, so it reads exactly two elements
+// of the source and writes exactly two elements, and no two threads write the
+// same element. The three buffers are distinct allocations, which is what
+// makes one launch enough: a thread never reads what another thread writes.
+extern "C" __global__ void split_q_gate(
+    const float* __restrict__ src,
+    unsigned int heads,
+    unsigned int head_dim,
+    float* __restrict__ q,
+    float* __restrict__ gate)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= heads * head_dim) {
+        return;
+    }
+    const unsigned int head = i / head_dim;
+    const unsigned int within = i - head * head_dim;
+    const unsigned int at = head * 2u * head_dim + within;
+    q[i] = src[at];
+    gate[i] = src[at + head_dim];
+}

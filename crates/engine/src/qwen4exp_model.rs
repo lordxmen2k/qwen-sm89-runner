@@ -1439,22 +1439,17 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut self.scratch.q_full,
             )?;
         }
-        for head in 0..heads {
-            self.backend.copy_range(
-                &self.scratch.q_full,
-                head * 2 * head_dim,
-                &mut self.scratch.q,
-                head * head_dim,
-                head_dim,
-            )?;
-            self.backend.copy_range(
-                &self.scratch.q_full,
-                head * 2 * head_dim + head_dim,
-                &mut self.scratch.gate,
-                head * head_dim,
-                head_dim,
-            )?;
-        }
+        // The query projection holds the query and the gate of a head one after
+        // the other, and the attention wants them apart. One call splits every
+        // head at once: the two range copies a head this used to do were
+        // thirty-two launches a layer.
+        self.backend.split_q_gate(
+            &self.scratch.q_full,
+            heads,
+            head_dim,
+            &mut self.scratch.q,
+            &mut self.scratch.gate,
+        )?;
         {
             let meta = self.index.get(k)?;
             let host = host_bytes(&self.model, &self.index, k)?;

@@ -154,6 +154,9 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         engine.weight_budget().unwrap_or(0) / (1024 * 1024),
         engine.expert_budget().unwrap_or(0) / (1024 * 1024)
     );
+    // The counters start here, so the histogram of the run is the histogram of
+    // the tokens and of nothing else.
+    engine.reset_stats();
 
     // Every bucket is printed the moment it is complete, so a sequence that is
     // stopped before its end still leaves the rows it did reach.
@@ -223,6 +226,30 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
     let last = BUCKETS.get(current + 1).copied().unwrap_or(tokens);
     row(format!("{}..{}", BUCKETS[current], last), &bucket);
     row("every token".to_string(), &total);
+
+    // The launches of one token, by the kernel they were spent on. The counters
+    // were forgotten before the first token and are never forgotten inside the
+    // run, so the histogram of the run divided by its tokens is the mean of one
+    // token.
+    if let Some(mut names) = engine.backend().launch_histogram() {
+        names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        println!("\nthe launches of one token, by kernel:");
+        println!("{:>28}  {:>10}  {:>7}", "kernel", "launches", "share");
+        for (name, count) in &names {
+            println!(
+                "{:>28}  {:>10.2}  {:>6.2}%",
+                name,
+                *count as f64 / total.tokens.max(1) as f64,
+                100.0 * *count as f64 / total.launches.max(1) as f64
+            );
+        }
+        let counted: u64 = names.iter().map(|(_, count)| *count).sum();
+        println!(
+            "the names add up to {counted} launches and the counter of the tokens holds {}",
+            total.launches
+        );
+    }
+
     println!(
         "\nthe whole sequence of {tokens} tokens took {:.1} s",
         total.nanos as f64 / 1e9

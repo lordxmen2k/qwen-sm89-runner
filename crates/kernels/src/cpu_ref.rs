@@ -692,6 +692,34 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn split_q_gate(
+        &self,
+        src: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        q: &mut CpuBuf,
+        gate: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| KernelError::Backend("split_q_gate: the sizes overflow".into()))?;
+        let src_len = total.checked_mul(2).ok_or_else(|| {
+            KernelError::Backend("split_q_gate: the source size overflows".into())
+        })?;
+        src.need("split_q_gate src", src_len * 4)?;
+        q.need("split_q_gate q", total * 4)?;
+        gate.need("split_q_gate gate", total * 4)?;
+        for head in 0..heads {
+            for i in 0..head_dim {
+                let from = head * 2 * head_dim + i;
+                let to = head * head_dim + i;
+                q.set_f32(to, src.f32_at(from));
+                gate.set_f32(to, src.f32_at(from + head_dim));
+            }
+        }
+        Ok(())
+    }
+
     fn conv1d_depthwise(
         &self,
         state: &mut CpuBuf,
