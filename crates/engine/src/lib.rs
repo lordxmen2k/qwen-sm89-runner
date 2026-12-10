@@ -6,6 +6,7 @@ pub mod qwen4exp;
 pub mod qwen4exp_model;
 pub mod residency;
 pub mod sample;
+pub mod sparse_attention;
 
 pub use error::EngineError;
 pub use expert_cache::ExpertCache;

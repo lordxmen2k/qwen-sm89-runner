@@ -1,0 +1,230 @@
+//! Where the time of one token goes on the real model.
+//!
+//! The speed of the model is a number; this is the breakdown that says which
+//! part of a token that number is made of. The card already counts what it
+//! copies and how long the host waits for it, so nothing here guesses: every
+//! column is either a counter of the backend or a wall clock around a whole
+//! token, and the last column is what is left of the token once the copies and
+//! the waits are taken out.
+//!
+//! One sequence is fed token by token, because the cost of a token on this
+//! architecture grows with the position: the sparse attention reads as many
+//! cells as the indexer keeps, up to its budget, and the budget is reached
+//! only deep into a sequence. The rows are buckets of position, so the growth
+//! is visible and the flat part is visible too.
+//!
+//! It is ignored because it needs the model of this machine and a free NVIDIA
+//! GPU:
+//!
+//! ```powershell
+//! cargo test --release -p barracuda --test real_model_profile -- --ignored --nocapture
+//! ```
+//!
+//! | variable | default | meaning |
+//! |---|---|---|
+//! | `BARRACUDA_PROFILE_TOKENS` | `7000` | how many tokens the sequence is |
+//! | `BARRACUDA_PROFILE_CTX` | `65536` | the window the engine is built at |
+//! | `BARRACUDA_PROFILE_BUDGET_MIB` | `9913` | the bytes of weights the device may hold |
+//!
+//! The model is `BARRACUDA_QWEN4EXP_MODEL`, then `BARRACUDA_REAL_MODEL`, then
+//! `QWEN_SM89_REAL_MODEL`, then the 35B of `G:\models\UD-IQ4_XS`.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use engine::qwen4exp_model::Qwen4ExpEngine;
+use gguf::GgufModel;
+use kernels::{Backend, BackendStats, CudaBackend};
+use model::qwen4exp::{validate, Qwen4ExpConfig};
+
+/// The edges of the buckets of position, in tokens.
+///
+/// The buckets reach past the 2048 cells the indexer keeps, because the cost
+/// that grows with the context does not stop there: the indexer scores every
+/// pool of the window and the whole score buffer comes back to the host, which
+/// is a cost of the window and not of the position.
+const BUCKETS: [usize; 9] = [0, 32, 128, 512, 1024, 1536, 2048, 4096, 7000];
+
+fn real_model() -> Option<PathBuf> {
+    for name in [
+        "BARRACUDA_QWEN4EXP_MODEL",
+        "BARRACUDA_REAL_MODEL",
+        "QWEN_SM89_REAL_MODEL",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            let path = PathBuf::from(value);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let path = PathBuf::from(r"G:\models\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    path.is_file().then_some(path)
+}
+
+fn number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+/// What one bucket of positions adds up.
+#[derive(Default, Clone, Copy)]
+struct Bucket {
+    tokens: u64,
+    nanos: u64,
+    upload_bytes: u64,
+    upload_nanos: u64,
+    download_bytes: u64,
+    download_nanos: u64,
+    sync_nanos: u64,
+    syncs: u64,
+    launches: u64,
+}
+
+impl Bucket {
+    fn add(&mut self, nanos: u64, before: BackendStats, after: BackendStats) {
+        self.tokens += 1;
+        self.nanos += nanos;
+        self.upload_bytes += after.upload_bytes - before.upload_bytes;
+        self.upload_nanos += after.upload_nanos - before.upload_nanos;
+        self.download_bytes += after.download_bytes - before.download_bytes;
+        self.download_nanos += after.download_nanos - before.download_nanos;
+        self.sync_nanos += after.sync_nanos - before.sync_nanos;
+        self.syncs += after.syncs - before.syncs;
+        self.launches += after.launches - before.launches;
+    }
+
+    /// The mean of one column, per token, in milliseconds.
+    fn ms_per_token(&self, nanos: u64) -> f64 {
+        if self.tokens == 0 {
+            return 0.0;
+        }
+        nanos as f64 / self.tokens as f64 / 1_000_000.0
+    }
+
+    /// What is left of a token once the copies and the waits are taken out:
+    /// the work the host does on its own.
+    fn host_ms_per_token(&self) -> f64 {
+        let counted = self.upload_nanos + self.download_nanos + self.sync_nanos;
+        self.ms_per_token(self.nanos.saturating_sub(counted))
+    }
+}
+
+#[test]
+#[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
+fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
+    let Some(path) = real_model() else {
+        println!("no qwen4exp model on this machine: nothing to profile");
+        return;
+    };
+    let tokens = number("BARRACUDA_PROFILE_TOKENS", 7000);
+    let ctx = number("BARRACUDA_PROFILE_CTX", 65_536);
+    let budget_mib = number("BARRACUDA_PROFILE_BUDGET_MIB", 9913);
+    println!("model: {}", path.display());
+    println!("tokens: {tokens}, window: {ctx}, device budget: {budget_mib} MiB");
+    println!(
+        "this machine has {} logical cores, and a token of this engine is computed on the one \
+         thread of its session",
+        std::thread::available_parallelism().map_or(0, |cores| cores.get())
+    );
+
+    let model = GgufModel::open(&path).expect("the model opens");
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).expect("the configuration");
+    let map = validate(&model, &cfg).expect("the tensor map");
+    println!(
+        "the model states {} experts a layer and uses {} of them, an indexer that keeps {} cells, \
+         and {} layers",
+        cfg.expert_count, cfg.expert_used_count, cfg.indexer_top_k, cfg.trunk_layers
+    );
+
+    let backend = CudaBackend::new().expect("the card opens");
+    let mut engine = Qwen4ExpEngine::with_weight_budget(
+        backend,
+        &model,
+        &cfg,
+        &map,
+        ctx,
+        budget_mib * 1024 * 1024,
+    )
+    .expect("the engine is built");
+    println!(
+        "the device holds {} MiB of weights every token uses and {} MiB of experts",
+        engine.weight_budget().unwrap_or(0) / (1024 * 1024),
+        engine.expert_budget().unwrap_or(0) / (1024 * 1024)
+    );
+
+    // Every bucket is printed the moment it is complete, so a sequence that is
+    // stopped before its end still leaves the rows it did reach.
+    let header = || {
+        println!(
+            "\n{:>12}  {:>8}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>7}  {:>7}",
+            "positions",
+            "tokens",
+            "ms/token",
+            "upload ms",
+            "up MiB",
+            "down ms",
+            "sync ms",
+            "host ms",
+            "syncs",
+            "launches"
+        );
+    };
+    let row = |label: String, bucket: &Bucket| {
+        println!(
+            "{:>12}  {:>8}  {:>9.2}  {:>9.2}  {:>9.1}  {:>9.2}  {:>9.2}  {:>9.2}  {:>7.1}  {:>7.0}",
+            label,
+            bucket.tokens,
+            bucket.ms_per_token(bucket.nanos),
+            bucket.ms_per_token(bucket.upload_nanos),
+            bucket.upload_bytes as f64 / bucket.tokens as f64 / 1048576.0,
+            bucket.ms_per_token(bucket.download_nanos),
+            bucket.ms_per_token(bucket.sync_nanos),
+            bucket.host_ms_per_token(),
+            bucket.syncs as f64 / bucket.tokens as f64,
+            bucket.launches as f64 / bucket.tokens as f64,
+        );
+    };
+
+    header();
+    let mut current = 0usize;
+    let mut bucket = Bucket::default();
+    let mut total = Bucket::default();
+    let vocab = cfg.vocab_size as u32;
+    let sequence = Instant::now();
+    for pos in 0..tokens {
+        // A token that is inside the vocabulary and changes from step to step,
+        // so the routing of one position is not the routing of the last.
+        let token = 100 + (pos as u32 * 7) % (vocab - 100).max(1);
+        let before = engine.backend().stats().unwrap_or_default();
+        let started = Instant::now();
+        engine.forward(token, pos).expect("the forward pass");
+        let nanos = started.elapsed().as_nanos() as u64;
+        let after = engine.backend().stats().unwrap_or_default();
+
+        let index = BUCKETS.iter().rposition(|edge| pos >= *edge).unwrap_or(0);
+        if index != current {
+            row(format!("{}..{}", BUCKETS[current], BUCKETS[index]), &bucket);
+            bucket = Bucket::default();
+            current = index;
+        }
+        bucket.add(nanos, before, after);
+        total.add(nanos, before, after);
+        if pos % 500 == 499 {
+            println!(
+                "  ... {pos} tokens in {:.0} s, the last one took {:.1} ms",
+                sequence.elapsed().as_secs_f64(),
+                nanos as f64 / 1_000_000.0
+            );
+        }
+    }
+    let last = BUCKETS.get(current + 1).copied().unwrap_or(tokens);
+    row(format!("{}..{}", BUCKETS[current], last), &bucket);
+    row("every token".to_string(), &total);
+    println!(
+        "\nthe whole sequence of {tokens} tokens took {:.1} s",
+        total.nanos as f64 / 1e9
+    );
+}

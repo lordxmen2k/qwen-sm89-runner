@@ -201,10 +201,23 @@ fn the_real_model_answers_the_needle_of_a_long_prompt_as_it_answers_a_short_one(
     for note in notes(&long) {
         println!("note: {note}");
     }
+    // The events are the whole trace, so the prompt of this call is the one of
+    // the last call that started, and not the one of the call before it.
+    let call_id = long
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::CallStarted { call_id, .. } => Some(*call_id),
+            _ => None,
+        })
+        .expect("the call started");
     let prompted = long
         .iter()
         .find_map(|event| match &event.kind {
-            EventKind::CallPrompted { prompt_tokens, .. } => Some(*prompt_tokens),
+            EventKind::CallPrompted {
+                call_id: id,
+                prompt_tokens,
+            } if *id == call_id => Some(*prompt_tokens),
             _ => None,
         })
         .expect("the prompt was tokenized");

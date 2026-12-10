@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# The attention of one token splits its heads across threads. The workspace
+# already pins rayon and nothing else in the workspace uses it, so no new
+# dependency enters the workspace.
+rayon.workspace = true
 gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 model = { path = "../model" }

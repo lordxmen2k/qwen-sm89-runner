@@ -1525,32 +1525,15 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.keys[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_host);
         self.values[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_host);
 
-        let group = (heads / kv_heads.max(1)).max(1);
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let mut out = vec![0.0f32; heads * head_dim];
-        for head in 0..heads {
-            let kv_head = head / group;
-            let mut scores = Vec::with_capacity(cells.len());
-            for cell in &cells {
-                let at = cell * kv_dim + kv_head * head_dim;
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q_host[head * head_dim + d] * self.keys[index_of_layer][at + d];
-                }
-                scores.push(dot * scale);
-            }
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-            let sum: f32 = exps.iter().sum();
-            for d in 0..head_dim {
-                let mut acc = 0.0f32;
-                for (weight, cell) in exps.iter().zip(cells.iter()) {
-                    acc += weight / sum
-                        * self.values[index_of_layer][cell * kv_dim + kv_head * head_dim + d];
-                }
-                out[head * head_dim + d] = acc;
-            }
-        }
+        let out = crate::sparse_attention::sparse_attention(
+            &q_host,
+            &self.keys[index_of_layer],
+            &self.values[index_of_layer],
+            &cells,
+            heads,
+            kv_heads,
+            head_dim,
+        )?;
         self.backend
             .upload(&mut self.scratch.attn_out, &f32_bytes(&out))?;
 
