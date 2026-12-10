@@ -245,6 +245,48 @@ pub trait Backend {
         ))
     }
 
+    /// Compute `y[t * rows + r] = W_e[r]·x[t * cols ..]` for every token `t`
+    /// that is routed to matrix `e`: the shape a prompt has in a
+    /// mixture-of-experts layer.
+    ///
+    /// The matrices are named by `offsets`: `count` byte offsets into `w`, one
+    /// per matrix, each a whole number of blocks of the type away from the
+    /// start of the buffer. The tokens are grouped by matrix: `starts` holds
+    /// `count + 1` positions, and the tokens of matrix `e` are
+    /// `tokens[starts[e]..starts[e + 1]]`. A matrix with no tokens is skipped,
+    /// which is what a prompt of a few tokens against hundreds of experts
+    /// looks like.
+    ///
+    /// One warp owns one row of one matrix and multiplies it by every token of
+    /// that matrix, so the row is read once for the whole group instead of
+    /// once per token. The group is walked in slices of at most
+    /// [`GEMM_MAX_BATCH`] tokens, so a matrix with more tokens than that is
+    /// read once per slice.
+    ///
+    /// `x` holds the activation of every token, `cols` floats each, and `y`
+    /// receives `rows` floats per token; a buffer that does not reach the
+    /// largest token of `tokens` is refused. A row of the answer is the same
+    /// sum, in the same order, as the gathered GEMV of the same matrix and the
+    /// same vector.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_gather(
+        &self,
+        _ty: GgmlType,
+        _w: &Self::Buf,
+        _offsets: &[u64],
+        _rows: usize,
+        _cols: usize,
+        _count: usize,
+        _starts: &[u32],
+        _tokens: &[u32],
+        _x: &Self::Buf,
+        _y: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(KernelError::Backend(
+            "gemm_gather is not implemented on this backend".into(),
+        ))
+    }
+
     /// `out[i] = Σ_e weights[e] * inputs[e * len + i]` for `count` lists of
     /// `len` f32 elements: the routed experts of a layer, each with the weight
     /// the router gave it.
@@ -536,6 +578,16 @@ pub trait Backend {
     /// have to allocate while recording refuses rather than leaving a recording
     /// that dies on its second use.
     fn reserve_gather_offsets(&self, _count: usize) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    /// Makes sure the buffer a gathered batched product copies its offsets,
+    /// its group starts and its tokens into exists and holds `count` matrices
+    /// and `tokens` tokens.
+    ///
+    /// The reason is the one [`reserve_gather_offsets`](Self::reserve_gather_offsets)
+    /// gives: a recording that allocates replays once and then fails.
+    fn reserve_gemm_gather(&self, _count: usize, _tokens: usize) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -878,4 +930,130 @@ pub(crate) fn gemm_layout(
         });
     }
     Ok(GemvLayout { row_bytes, need })
+}
+
+/// The checks every `gemm_gather` has to pass, shared by both backends so that
+/// the device refuses exactly what the CPU reference refuses.
+///
+/// Returns the bytes one matrix occupies. A request that does not fit in the
+/// buffers it names is an error, never a read past the end of an allocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_gather_layout(
+    ty: GgmlType,
+    w_len: usize,
+    offsets: &[u64],
+    rows: usize,
+    cols: usize,
+    count: usize,
+    starts: &[u32],
+    tokens: &[u32],
+    x_len: usize,
+    y_len: usize,
+) -> Result<usize, KernelError> {
+    // The kernels read whole ggml blocks, so a column count that is not a
+    // multiple of the block size is refused rather than truncated.
+    let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+    let block_bytes = quant::type_size(ty.id())?;
+    let matrix_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+        KernelError::Backend("gemm_gather: the matrix size does not fit in a usize".into())
+    })?;
+    if offsets.len() < count {
+        return Err(KernelError::BadSize {
+            name: "gemm_gather offsets",
+            got: offsets.len(),
+            want: count,
+        });
+    }
+    for offset in offsets.iter().take(count) {
+        let offset = *offset as usize;
+        let end = offset
+            .checked_add(matrix_bytes)
+            .ok_or(KernelError::BadSize {
+                name: "gemm_gather weights",
+                got: w_len,
+                want: usize::MAX,
+            })?;
+        if end > w_len {
+            return Err(KernelError::BadSize {
+                name: "gemm_gather weights",
+                got: w_len,
+                want: end,
+            });
+        }
+        // A matrix has to start on a block boundary, or the kernel would
+        // decode the wrong bytes.
+        if offset % block_bytes != 0 {
+            return Err(KernelError::Backend(format!(
+                "gemm_gather: the offset {offset} is not a multiple of the {block_bytes} bytes of a {ty:?} block"
+            )));
+        }
+    }
+
+    let want_starts = count
+        .checked_add(1)
+        .ok_or_else(|| KernelError::Backend("gemm_gather: too many matrices".into()))?;
+    if starts.len() < want_starts {
+        return Err(KernelError::BadSize {
+            name: "gemm_gather starts",
+            got: starts.len(),
+            want: want_starts,
+        });
+    }
+    if starts[0] != 0 {
+        return Err(KernelError::Backend(format!(
+            "gemm_gather: the first matrix starts at token {}, not at 0",
+            starts[0]
+        )));
+    }
+    for pair in starts.windows(2).take(count) {
+        if pair[1] < pair[0] {
+            return Err(KernelError::Backend(format!(
+                "gemm_gather: the token groups are not in order: {} comes after {}",
+                pair[1], pair[0]
+            )));
+        }
+    }
+    let used = starts[count] as usize;
+    if used > tokens.len() {
+        return Err(KernelError::BadSize {
+            name: "gemm_gather tokens",
+            got: tokens.len(),
+            want: used,
+        });
+    }
+
+    // The buffers have to reach the largest token of the groups, so a token
+    // index that names a row of `x` or `y` that is not there is refused here
+    // rather than read by a kernel.
+    let largest = tokens[..used].iter().copied().max().unwrap_or(0) as usize;
+    let reach = largest
+        .checked_add(1)
+        .ok_or_else(|| KernelError::Backend("gemm_gather: the token count overflows".into()))?;
+    let x_want = reach
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            KernelError::Backend("gemm_gather: the activation size does not fit in a usize".into())
+        })?;
+    if x_len < x_want {
+        return Err(KernelError::BadSize {
+            name: "gemm_gather x",
+            got: x_len,
+            want: x_want,
+        });
+    }
+    let y_want = reach
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            KernelError::Backend("gemm_gather: the answer size does not fit in a usize".into())
+        })?;
+    if y_len < y_want {
+        return Err(KernelError::BadSize {
+            name: "gemm_gather y",
+            got: y_len,
+            want: y_want,
+        });
+    }
+    Ok(matrix_bytes)
 }

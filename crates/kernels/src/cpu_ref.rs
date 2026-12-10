@@ -2,7 +2,9 @@ use half::f16;
 
 use quant::{dequantize, GgmlType};
 
-use crate::{gemm_layout, gemv_at_layout, Backend, KernelError, KvDType, RopeParams};
+use crate::{
+    gemm_gather_layout, gemm_layout, gemv_at_layout, Backend, KernelError, KvDType, RopeParams,
+};
 
 /// A plain byte buffer. Every backend buffer is byte-addressed: f32 arrays are
 /// len * 4 bytes in little-endian order, quantized weights are raw block bytes,
@@ -312,6 +314,63 @@ impl Backend for CpuRefBackend {
                     acc += row[c] * x.f32_at(b * cols + c);
                 }
                 y.set_f32(b * rows + r, acc);
+            }
+        }
+        Ok(())
+    }
+
+    /// The gathered batched form: every matrix against the tokens routed to
+    /// it, one pass over each row for the whole group.
+    ///
+    /// The row is dequantized once and dotted with every token of its group, in
+    /// the order the plain reference dots it, so a row of this answer and the
+    /// same row of a gathered GEMV are the same sum.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_gather(
+        &self,
+        ty: GgmlType,
+        w: &CpuBuf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        starts: &[u32],
+        tokens: &[u32],
+        x: &CpuBuf,
+        y: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if count == 0 || rows == 0 || cols == 0 || tokens.is_empty() {
+            return Ok(());
+        }
+        let _matrix_bytes = gemm_gather_layout(
+            ty,
+            w.len(),
+            offsets,
+            rows,
+            cols,
+            count,
+            starts,
+            tokens,
+            x.len(),
+            y.len(),
+        )?;
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        let src = w.as_bytes();
+        let mut row = vec![0.0f32; cols];
+        for e in 0..count {
+            let offset = offsets[e] as usize;
+            let group = &tokens[starts[e] as usize..starts[e + 1] as usize];
+            for r in 0..rows {
+                let at = offset + r * row_bytes;
+                dequantize(ty, &src[at..at + row_bytes], &mut row)?;
+                for t in group {
+                    let t = *t as usize;
+                    let mut acc = 0.0f32;
+                    for c in 0..cols {
+                        acc += row[c] * x.f32_at(t * cols + c);
+                    }
+                    y.set_f32(t * rows + r, acc);
+                }
             }
         }
         Ok(())
