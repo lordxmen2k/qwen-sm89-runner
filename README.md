@@ -412,10 +412,9 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-624 passed, 0 failed, 45 ignored at the last code change. The ignored tests need
+1077 passed, 0 failed, 101 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, the real 35B model, or the models directory of
 this machine. Two of them can be run on purpose:
-
 ```powershell
 cargo test -p model --test detect -- --ignored
 cargo test -p model --test models_on_disk -- --ignored --nocapture
@@ -425,6 +424,49 @@ cargo test --release --test real_model_run -- --ignored --nocapture
 The second reads every `.gguf` file under the models directory and holds that
 each one is read and judged for a reason that names what is wrong. The third
 runs a real model that is larger than the card, with its weights streamed.
+
+---
+
+## Measured against llama.cpp
+
+Both engines run the same 29.83 GiB file — `Qwen4-35B-A3B-UD-IQ4_XS`, 56.38 B
+parameters — on the same RTX 4070 SUPER, in the same session, each back to back
+with itself so that neither evicts the other's page cache. The model does not
+fit the card, so both read from the file on every token.
+
+| | Barracuda | llama.cpp |
+|---|---|---|
+| decode at 2048 and deeper | 29.3 t/s (34.12 ms a token) | 29.4-32.2 t/s, median 30.8 |
+| decode at 512..1024 | 34.1 t/s (29.36 ms a token) | 38.3 t/s after a 512-token prompt |
+| prompt processing | about 31 t/s | 415-863 t/s at 2048 tokens |
+| launches a token | 222 | — |
+
+Decode is at parity: llama.cpp's own spread across five runs is wider than the
+gap to Barracuda. Prompt processing is 13 to 28 times behind, because Barracuda
+reads a prompt one token at a time through the decode path and has no batched
+path yet.
+
+Recording the per-layer launch sequences is what took the launches of a token
+from 2361 to 222, and the sequence of 2500 tokens from 89.2 s to 81.3 s:
+
+| plan | launches a token | every token | the sequence |
+|---|---|---|---|
+| `none` | 2361 | 35.66 ms | 89.2 s |
+| `block+tail` | 1102 | 33.78 ms | 84.5 s |
+| `all` | 222 | 32.53 ms | 81.3 s |
+
+Every plan gives the same logits. `BARRACUDA_PROFILE_RECORDING` picks the plan
+for a profile run; a name that is not a plan stops the run rather than measuring
+something else.
+
+Two things move these numbers more than anything in the engine. A cold run of
+the same code is 63% slower, and the whole penalty is in reading the expert
+bytes. And the two engines evict each other: a Barracuda run that follows a
+llama.cpp run is 37% slower, because llama.cpp maps and touches the whole file.
+
+The full record — the commands, every run, the buckets of position, and what
+was not measured — is in
+`docs/superpowers/notes/2026-12-09-barracuda-against-llama-cpp.md`.
 
 ---
 
