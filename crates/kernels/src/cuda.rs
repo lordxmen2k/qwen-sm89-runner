@@ -38,6 +38,8 @@ const KERNEL_NAMES: &[&str] = &[
     "gemv_iq4_xs",
     "gemv_iq3_xxs",
     "gemv_iq3_s",
+    "gemv_q6_k_wide",
+    "gemv_q5_k_wide",
     "gemv_gather_f32",
     "gemv_gather_f16",
     "gemv_gather_bf16",
@@ -658,6 +660,31 @@ impl CudaBackend {
 /// Threads of one GEMV block. Eight warps, so a block covers eight rows.
 const GEMV_THREADS: u32 = 256;
 
+/// The widest row a wide GEMV kernel takes: the activation is staged in shared
+/// memory, and a block that holds more than 16 KiB of it leaves too few blocks
+/// resident on a streaming multiprocessor to hide the latency of the weights.
+const GEMV_WIDE_MAX_COLS: usize = 4096;
+
+/// The wide kernel of a GEMV, when there is one for the type and the row fits.
+///
+/// A wide kernel reads the eight elements a lane owns of a 256-element block
+/// with one 64-bit load instead of eight, and takes the activation from shared
+/// memory instead of global memory. It answers exactly what the generic kernel
+/// answers, so this only decides which of the two the host launches: `None`
+/// means the generic kernel of the type, which reads any shape.
+pub fn gemv_wide_kernel(ty: GgmlType, cols: usize) -> Option<&'static str> {
+    // The kernels give eight elements of a whole 256-element block to a lane,
+    // so a column count that is not a whole number of blocks is not theirs.
+    if cols == 0 || !cols.is_multiple_of(256) || cols > GEMV_WIDE_MAX_COLS {
+        return None;
+    }
+    match ty {
+        GgmlType::Q6K => Some("gemv_q6_k_wide"),
+        GgmlType::Q5K => Some("gemv_q5_k_wide"),
+        _ => None,
+    }
+}
+
 /// The launch of a GEMV of `rows` rows.
 ///
 /// The kernels give one warp to each row, so a block of [`GEMV_THREADS`]
@@ -671,6 +698,18 @@ fn gemv_launch_config(rows: u32) -> LaunchConfig {
         grid_dim: (blocks, 1, 1),
         block_dim: (GEMV_THREADS, 1, 1),
         shared_mem_bytes: 0,
+    }
+}
+
+/// The launch of a wide GEMV: the same grid as the generic one, and shared
+/// memory for the whole activation the block stages.
+fn gemv_wide_launch_config(rows: u32, cols: u32) -> LaunchConfig {
+    let rows_per_block = GEMV_THREADS / 32;
+    let blocks = rows.div_ceil(rows_per_block).max(1);
+    LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (GEMV_THREADS, 1, 1),
+        shared_mem_bytes: cols * 4,
     }
 }
 
@@ -880,7 +919,11 @@ impl Backend for CudaBackend {
         x: &CudaBuf,
         y: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        let name = gemv_kernel(ty);
+        // A row short enough to stage takes the kernel that reads eight elements
+        // of a block at a time; every other shape takes the generic one. Both
+        // compute the same row.
+        let wide = gemv_wide_kernel(ty, cols);
+        let name = wide.unwrap_or_else(|| gemv_kernel(ty));
         if rows == 0 || cols == 0 {
             return Ok(());
         }
@@ -906,11 +949,15 @@ impl Backend for CudaBackend {
         })?;
 
         let f = self.func(name)?;
-        let cfg = gemv_launch_config(as_u32(rows, "gemv rows")?);
-        // The builder keeps a pointer to each argument, so the scalars must
-        // live until the launch.
         let rows_u32 = as_u32(rows, "gemv rows")?;
         let cols_u32 = as_u32(cols, "gemv cols")?;
+        let cfg = if wide.is_some() {
+            gemv_wide_launch_config(rows_u32, cols_u32)
+        } else {
+            gemv_launch_config(rows_u32)
+        };
+        // The builder keeps a pointer to each argument, so the scalars must
+        // live until the launch.
         let mut builder = self.stream.launch_builder(f);
         builder.arg(&view);
         builder.arg(&x.data);

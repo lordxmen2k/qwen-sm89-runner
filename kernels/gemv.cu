@@ -708,3 +708,228 @@ BARRACUDA_GEMM_GATHER(gemm_gather_iq3_s, iq3s_elem, QK_K, 110, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_f32, f32_at, 32, 4, 1)
 BARRACUDA_GEMM_GATHER(gemm_gather_f16, f16_at, 32, 2, 1)
 BARRACUDA_GEMM_GATHER(gemm_gather_bf16, bf16_at, 32, 2, 1)
+
+// The wide kernels: eight elements of a block per lane, read as one word.
+//
+// The kernels above decode one element at a time, so a lane that owns eight
+// elements of a K-quant issues about thirty loads for them: eight quants, eight
+// high bits, eight scales, eight block scales and eight activations, most of
+// them the same byte read again. A card issues far fewer loads per second than
+// that, which is why the head of this model runs at 122 GiB/s while the same
+// kernel reaches 375 GiB/s on a shape whose decode is one load per element.
+//
+// A wide kernel reads the eight quant bytes of a lane with one 64-bit load, the
+// eight high bits with another, the scale of the lane once and the block scale
+// once, and takes its eight activations from shared memory in two 128-bit
+// loads. The additions happen in the order of the generic kernel -- the eight
+// elements of a lane in order, then the lanes of a warp -- so a row is the same
+// number.
+//
+// The activation is staged in shared memory, so the host takes this path only
+// for a column count that fits there and is a whole number of 256-element
+// blocks.
+
+/// Eight bytes at any address. The quants of a block start two bytes into a
+/// 210-byte or a 176-byte block, so the eight bytes of a lane are not aligned to
+/// a word: the load reads three aligned words and shifts them together.
+///
+/// The two words overlap in the four bytes they share, and the bytes the answer
+/// takes from them are the same bytes in both, so the or is exact.
+__device__ __forceinline__ unsigned long long barracuda_load_u64(const unsigned char* p) {
+    const unsigned int* words = (const unsigned int*)((unsigned long long)p & ~3ull);
+    const unsigned int shift = (unsigned int)((((unsigned long long)p) & 3ull) * 8ull);
+    const unsigned long long low =
+        ((unsigned long long)words[1] << 32) | (unsigned long long)words[0];
+    const unsigned long long high =
+        ((unsigned long long)words[2] << 32) | (unsigned long long)words[1];
+    return (low >> shift) | (high << (32u - shift));
+}
+
+/// The same eight bytes read one at a time, for the last block of a tensor,
+/// where the three words of the load would reach past the end of the weights.
+__device__ __forceinline__ unsigned long long barracuda_load_u64_tail(const unsigned char* p) {
+    unsigned long long value = 0ull;
+    for (int i = 7; i >= 0; --i) {
+        value = (value << 8) | (unsigned long long)p[i];
+    }
+    return value;
+}
+
+/// One quant of a block_q6_K, from the two words that hold the eight quants and
+/// the eight high-bit pairs of a lane. `quad` says which nibble of the low byte
+/// and which two bits of the high byte the quant is, as in q6k_elem.
+__device__ __forceinline__ unsigned int barracuda_q6k_quant(
+    unsigned long long ql,
+    unsigned long long qh,
+    unsigned int k,
+    unsigned int nib_shift,
+    unsigned int qh_shift)
+{
+    const unsigned int low = (unsigned int)((ql >> (8u * k)) & 0xFFull);
+    const unsigned int high = (unsigned int)((qh >> (8u * k)) & 0xFFull);
+    return ((low >> nib_shift) & 0xFu) | (((high >> qh_shift) & 3u) << 4);
+}
+
+/// The eight elements of one block_q6_K that a lane owns, times the eight
+/// activations it owns, added in order.
+///
+/// Lane `lane` owns elements `8 * lane .. 8 * lane + 7`. In the layout of
+/// q6k_elem that is one `n`, one `quad` and one run of eight positions inside
+/// the 32 of a quad, so the eight quants are eight consecutive bytes, the eight
+/// high-bit pairs are eight consecutive bytes, and the scale is one byte the
+/// lane reads once instead of eight times.
+__device__ __forceinline__ float barracuda_q6k_eight(
+    const unsigned char* blk,
+    unsigned int lane,
+    bool wide,
+    float x0,
+    float x1,
+    float x2,
+    float x3,
+    float x4,
+    float x5,
+    float x6,
+    float x7)
+{
+    const unsigned int n = lane >> 4;
+    const unsigned int quad = (lane >> 2) & 3u;
+    const unsigned int pos = (lane & 3u) * 8u;
+    const unsigned char* ql_at = blk + n * 64u + (quad & 1u) * 32u + pos;
+    const unsigned char* qh_at = blk + 128u + n * 32u + pos;
+    const unsigned long long ql =
+        wide ? barracuda_load_u64(ql_at) : barracuda_load_u64_tail(ql_at);
+    const unsigned long long qh =
+        wide ? barracuda_load_u64(qh_at) : barracuda_load_u64_tail(qh_at);
+    // `pos >> 4` is the half of the quad the lane is in, which is what the
+    // accessor adds to the scale index of the quad.
+    const int sc = (int)(signed char)blk[192u + n * 8u + (pos >> 4) + quad * 2u];
+    const float d = fp16_to_f32(blk + 208);
+    const float ds = d * (float)sc;
+    const unsigned int nib_shift = (quad & 2u) ? 4u : 0u;
+    const unsigned int qh_shift = quad * 2u;
+
+    float part = 0.0f;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 0u, nib_shift, qh_shift) - 32) * x0;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 1u, nib_shift, qh_shift) - 32) * x1;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 2u, nib_shift, qh_shift) - 32) * x2;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 3u, nib_shift, qh_shift) - 32) * x3;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 4u, nib_shift, qh_shift) - 32) * x4;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 5u, nib_shift, qh_shift) - 32) * x5;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 6u, nib_shift, qh_shift) - 32) * x6;
+    part += ds * (float)((int)barracuda_q6k_quant(ql, qh, 7u, nib_shift, qh_shift) - 32) * x7;
+    return part;
+}
+
+/// One element of a block_q5_K, from the two words that hold the eight quants
+/// and the eight high bits of a lane. `sub` says which nibble of the quant byte
+/// the element is, and `mask` which bit of the high byte is its fifth bit, as in
+/// q5k_elem.
+__device__ __forceinline__ float barracuda_q5k_one(
+    unsigned long long qs,
+    unsigned long long qh,
+    unsigned int k,
+    unsigned int nib_shift,
+    unsigned int mask,
+    float ds,
+    float dm)
+{
+    const unsigned int low = (unsigned int)((qs >> (8u * k)) & 0xFFull);
+    const unsigned int high = (unsigned int)((qh >> (8u * k)) & 0xFFull);
+    const unsigned int nib = (low >> nib_shift) & 0xFu;
+    const unsigned int fifth = (high & mask) ? 16u : 0u;
+    return ds * (float)(nib + fifth) - dm;
+}
+
+/// The eight elements of one block_q5_K that a lane owns, times the eight
+/// activations it owns, added in order. The lane owns one group of 64, one
+/// half of that group and one run of eight positions inside it, so its quants
+/// and its high bits are eight consecutive bytes each and its scale and its
+/// minimum are read once.
+__device__ __forceinline__ float barracuda_q5k_eight(
+    const unsigned char* blk,
+    unsigned int lane,
+    bool wide,
+    float x0,
+    float x1,
+    float x2,
+    float x3,
+    float x4,
+    float x5,
+    float x6,
+    float x7)
+{
+    const unsigned int group = lane >> 3;
+    const unsigned int sub = (lane >> 2) & 1u;
+    const unsigned int pos = (lane & 3u) * 8u;
+    const unsigned char* qs_at = blk + 48u + group * 32u + pos;
+    const unsigned char* qh_at = blk + 16u + pos;
+    const unsigned long long qs =
+        wide ? barracuda_load_u64(qs_at) : barracuda_load_u64_tail(qs_at);
+    const unsigned long long qh =
+        wide ? barracuda_load_u64(qh_at) : barracuda_load_u64_tail(qh_at);
+
+    int sc;
+    int m;
+    q4k_scale_min(blk + 4, (int)(group * 2u + sub), &sc, &m);
+    const float d = fp16_to_f32(blk);
+    const float dmin = fp16_to_f32(blk + 2);
+    const float ds = d * (float)sc;
+    const float dm = dmin * (float)m;
+    const unsigned int nib_shift = sub ? 4u : 0u;
+    const unsigned int mask = 1u << (2u * group + sub);
+
+    float part = 0.0f;
+    part += barracuda_q5k_one(qs, qh, 0u, nib_shift, mask, ds, dm) * x0;
+    part += barracuda_q5k_one(qs, qh, 1u, nib_shift, mask, ds, dm) * x1;
+    part += barracuda_q5k_one(qs, qh, 2u, nib_shift, mask, ds, dm) * x2;
+    part += barracuda_q5k_one(qs, qh, 3u, nib_shift, mask, ds, dm) * x3;
+    part += barracuda_q5k_one(qs, qh, 4u, nib_shift, mask, ds, dm) * x4;
+    part += barracuda_q5k_one(qs, qh, 5u, nib_shift, mask, ds, dm) * x5;
+    part += barracuda_q5k_one(qs, qh, 6u, nib_shift, mask, ds, dm) * x6;
+    part += barracuda_q5k_one(qs, qh, 7u, nib_shift, mask, ds, dm) * x7;
+    return part;
+}
+
+// One warp per row, as in the generic kernels, so a block covers the same eight
+// rows and the host launches the same grid. What differs is the read: the
+// activation is staged once for the block and each lane takes its eight floats
+// of a block with two 128-bit shared loads.
+#define BARRACUDA_GEMV_WIDE(NAME, TYPESIZE, EIGHT)                            \
+extern "C" __global__ void NAME(                                              \
+    const unsigned char* __restrict__ w,                                      \
+    const float* __restrict__ x,                                              \
+    float* __restrict__ y,                                                    \
+    unsigned int rows,                                                        \
+    unsigned int cols)                                                        \
+{                                                                             \
+    extern __shared__ float staged[];                                         \
+    for (unsigned int i = threadIdx.x; i < cols; i += blockDim.x) {           \
+        staged[i] = x[i];                                                     \
+    }                                                                         \
+    __syncthreads();                                                          \
+    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;    \
+    const unsigned int lane = threadIdx.x & 31u;                              \
+    if (row >= rows) {                                                        \
+        return;                                                               \
+    }                                                                         \
+    const unsigned int nblocks = cols / QK_K;                                 \
+    const unsigned char* weights = w + (size_t)row * nblocks * TYPESIZE;      \
+    const unsigned char* end = w + (size_t)rows * nblocks * TYPESIZE;         \
+    float acc = 0.0f;                                                         \
+    for (unsigned int b = 0; b < nblocks; ++b) {                              \
+        const unsigned char* blk = weights + (size_t)b * TYPESIZE;            \
+        const bool wide = (blk + TYPESIZE + 4u) <= end;                       \
+        const float4* xv = (const float4*)(staged + b * QK_K + lane * 8u);    \
+        const float4 xa = xv[0];                                              \
+        const float4 xb = xv[1];                                              \
+        acc += EIGHT(blk, lane, wide, xa.x, xa.y, xa.z, xa.w,                 \
+                     xb.x, xb.y, xb.z, xb.w);                                 \
+    }                                                                         \
+    acc = barracuda_warp_sum(acc);                                            \
+    if (lane == 0) {                                                          \
+        y[row] = acc;                                                         \
+    }                                                                         \
+}
+
+BARRACUDA_GEMV_WIDE(gemv_q6_k_wide, 210, barracuda_q6k_eight)
+BARRACUDA_GEMV_WIDE(gemv_q5_k_wide, 176, barracuda_q5k_eight)
