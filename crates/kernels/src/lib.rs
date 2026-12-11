@@ -744,6 +744,53 @@ pub trait Backend {
         Err(Self::unimplemented("indexer_score_masked"))
     }
 
+    /// The attention of one token over the cells a list names.
+    ///
+    /// A sparse attention reads only the cells an indexer kept, so the
+    /// attention is a loop over a list of cells and not over the whole cache.
+    /// `cells` holds the cell numbers in the order they are read; a cell named
+    /// twice is read twice, because the list is the sequence the attention runs
+    /// over and not a set.
+    ///
+    /// `q` holds `q_heads * head_dim` floats and `out` receives as many. `k_cache`
+    /// and `v_cache` hold the cache of the layer: `kv_heads * head_dim` floats
+    /// per cell, the heads of a cell one after the other. Head `h` reads key head
+    /// `h / (q_heads / kv_heads)`, so `q_heads` has to be a whole number of
+    /// groups of `kv_heads`.
+    ///
+    /// The cells are host values: a backend checks every one of them against the
+    /// cache before it launches anything, so a cell that is not inside the cache
+    /// is refused rather than read by a kernel.
+    ///
+    /// The softmax is over the kept cells alone, with the largest score taken
+    /// out first so the exponentials cannot overflow.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cells(
+        &self,
+        _q: &Self::Buf,
+        _k_cache: &Self::Buf,
+        _v_cache: &Self::Buf,
+        _cells: &[u32],
+        _q_heads: usize,
+        _kv_heads: usize,
+        _head_dim: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("attention_cells"))
+    }
+
+    /// Makes sure the scratch an attention over `cells` cells of `q_heads` heads
+    /// needs exists.
+    ///
+    /// An allocation made while a stream is recording becomes part of the
+    /// recording, and a recording that allocates replays once and then fails:
+    /// the second replay has nothing to allocate from. So a caller that is about
+    /// to record an attention asks for the scratch first, and an attention that
+    /// would have to allocate says so instead of quietly recording an allocation.
+    fn reserve_attention_cells(&self, _cells: usize, _q_heads: usize) -> Result<(), KernelError> {
+        Err(Self::unimplemented("reserve_attention_cells"))
+    }
+
     /// Device bytes this backend has allocated. Backends that do not live on a
     /// device return 0.
     fn device_bytes(&self) -> usize {

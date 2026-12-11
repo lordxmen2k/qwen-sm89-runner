@@ -133,6 +133,7 @@ const KERNEL_NAMES: &[&str] = &[
     "split_q_gate",
     "gdn_gate_beta",
     "sigmoid_scale",
+    "attention_cells_f32",
 ];
 
 /// Block size for every kernel that uses a shared-memory tree reduction.
@@ -256,6 +257,9 @@ pub struct CudaBackend {
     mask_scratch: Mutex<Option<CudaBuf>>,
     /// The buffer a range copy is snapshotted into, kept between calls.
     copy_scratch: Mutex<Option<CudaBuf>>,
+    /// The buffer the cells of a sparse attention are copied into and the
+    /// buffer its scores are kept in, kept between calls.
+    attention_scratch: Mutex<Option<(CudaBuf, CudaBuf)>>,
     /// The number handed to the next allocation, so that no two buffers ever
     /// carry the same one.
     next_allocation: AtomicU64,
@@ -430,6 +434,7 @@ impl CudaBackend {
             gather_batch_scratch: Mutex::new(None),
             mask_scratch: Mutex::new(None),
             copy_scratch: Mutex::new(None),
+            attention_scratch: Mutex::new(None),
             next_allocation: AtomicU64::new(0),
             stats: Mutex::new(Measurement::default()),
             graphs: Mutex::new(HashMap::new()),
@@ -2348,6 +2353,195 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }
             .map(|_| ())
             .map_err(|e| KernelError::Backend(format!("launch sigmoid_scale len={len}: {e}")))
+    }
+
+    fn attention_cells(
+        &self,
+        q: &CudaBuf,
+        k_cache: &CudaBuf,
+        v_cache: &CudaBuf,
+        cells: &[u32],
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if q_heads == 0 || kv_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: an attention needs heads, key heads and a head width, and this \
+                 one states {q_heads} heads, {kv_heads} key heads and a width of {head_dim}"
+            )));
+        }
+        // A head reads the key head `head / group`, so a head count that does
+        // not divide into whole groups would read a key head that is not there.
+        let group = (q_heads / kv_heads).max(1);
+        if q_heads > group * kv_heads {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: {q_heads} heads do not share {kv_heads} key heads evenly, so a \
+                 head would read a key head that is not there"
+            )));
+        }
+        need(
+            q,
+            "attention_cells q",
+            byte_count(&[q_heads, head_dim, 4], "attention_cells q")?,
+        )?;
+        need(
+            out,
+            "attention_cells out",
+            byte_count(&[q_heads, head_dim, 4], "attention_cells out")?,
+        )?;
+        let row_bytes = byte_count(&[kv_heads, head_dim, 4], "attention_cells row")?;
+        if k_cache.len() != v_cache.len() || k_cache.len() % row_bytes != 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: the cache holds {} key bytes and {} value bytes, and a row of \
+                 {row_bytes} bytes needs both to be the same whole number of rows",
+                k_cache.len(),
+                v_cache.len()
+            )));
+        }
+        // The cells are host values, so every one of them is checked here
+        // rather than read out of bounds by a kernel.
+        let rows = k_cache.len() / row_bytes;
+        if let Some(cell) = cells.iter().find(|cell| **cell as usize >= rows) {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: cell {cell} is not inside a cache of {rows} rows"
+            )));
+        }
+
+        let n_cells = cells.len();
+        let cells_bytes = byte_count(&[n_cells, 4], "attention_cells cells")?.max(4);
+        let scores_bytes = byte_count(&[q_heads, n_cells, 4], "attention_cells scores")?.max(4);
+        let mut guard = self.attention_scratch.lock().map_err(|_| {
+            KernelError::Backend("attention_cells: the scratch lock is poisoned".into())
+        })?;
+        let grows = match guard.as_ref() {
+            Some((held_cells, held_scores)) => {
+                held_cells.len() < cells_bytes || held_scores.len() < scores_bytes
+            }
+            None => true,
+        };
+        if grows {
+            // An allocation made while the stream is recording becomes part of
+            // the recording, and a recording that allocates replays once and
+            // then fails. A caller that records an attention asks for the
+            // scratch first, through `reserve_attention_cells`.
+            let status = self.stream.capture_status().map_err(|e| {
+                KernelError::Backend(format!("attention_cells: capture status: {e}"))
+            })?;
+            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(KernelError::Backend(format!(
+                    "attention_cells: the scratch for {n_cells} cells and {q_heads} heads does \
+                     not exist and cannot be allocated while the stream is recording; ask for it \
+                     with reserve_attention_cells before the recording starts"
+                )));
+            }
+            *guard = Some((
+                self.alloc_bytes(cells_bytes)?,
+                self.alloc_bytes(scores_bytes)?,
+            ));
+        }
+        let (cells_buf, scores_buf) = guard.as_mut().ok_or_else(|| {
+            KernelError::Backend("attention_cells: the scratch buffer is missing".into())
+        })?;
+
+        // The copy reads the memory of the caller's list, not a copy of it: a
+        // sequence of launches that was recorded once reads these bytes again
+        // when it replays, and the caller is the one that keeps them alive and
+        // writes the cells of the next token into them. A copy made here would
+        // be released when this call returns, and the recording would read
+        // memory that has been freed.
+        //
+        // A list that keeps no cell has no bytes to copy: the pointer of an
+        // empty slice is not a pointer to anything, and the kernel writes the
+        // answer of a head that reads nothing without reading the list at all.
+        if n_cells > 0 {
+            // SAFETY: the cells are plain 32-bit integers, which have no
+            // padding and no invalid bit patterns, so the `n_cells * 4` bytes
+            // that follow the first cell are exactly the bytes the kernel
+            // reads, in the order the kernel reads them on a little-endian
+            // target; the slice is only read, never written, and its length is
+            // the byte count of the `n_cells` cells the kernel is given.
+            let raw: &[u8] =
+                unsafe { std::slice::from_raw_parts(cells.as_ptr().cast(), n_cells * 4) };
+            let mut view = cells_buf
+                .data
+                .try_slice_mut(0..n_cells * 4)
+                .ok_or_else(|| {
+                    KernelError::Backend("attention_cells: the cell scratch is too small".into())
+                })?;
+            let started = Instant::now();
+            self.stream
+                .memcpy_htod(raw, &mut view)
+                .map_err(|e| KernelError::Backend(format!("attention_cells cells: {e}")))?;
+            self.measure(|measurement| {
+                measurement.stats.upload_bytes += (n_cells * 4) as u64;
+                measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
+            });
+        }
+
+        let f = self.func("attention_cells_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (as_u32(q_heads, "attention_cells query head count")?, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let n_cells_u32 = as_u32(n_cells, "attention_cells cell count")?;
+        let q_heads_u32 = as_u32(q_heads, "attention_cells query head count")?;
+        let kv_heads_u32 = as_u32(kv_heads, "attention_cells key value head count")?;
+        let head_dim_u32 = as_u32(head_dim, "attention_cells head dimension")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&k_cache.data);
+        builder.arg(&v_cache.data);
+        builder.arg(&cells_buf.data);
+        builder.arg(&mut scores_buf.data);
+        builder.arg(&mut out.data);
+        builder.arg(&n_cells_u32);
+        builder.arg(&q_heads_u32);
+        builder.arg(&kv_heads_u32);
+        builder.arg(&head_dim_u32);
+        // SAFETY: the host checked that every cell is inside a cache of
+        // `kv_heads * head_dim` floats per row, that q and out hold
+        // `q_heads * head_dim` floats, and that the scratch holds `n_cells`
+        // cell numbers and `q_heads * n_cells` scores; the kernel reads and
+        // writes exactly those.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch attention_cells_f32 cells={n_cells} heads={q_heads}: {e}"
+            ))
+        })
+    }
+
+    fn reserve_attention_cells(&self, cells: usize, q_heads: usize) -> Result<(), KernelError> {
+        let cells_bytes = byte_count(&[cells, 4], "reserve_attention_cells")?.max(4);
+        let scores_bytes = byte_count(&[q_heads, cells, 4], "reserve_attention_cells")?.max(4);
+        let mut guard = self.attention_scratch.lock().map_err(|_| {
+            KernelError::Backend("reserve_attention_cells: the scratch lock is poisoned".into())
+        })?;
+        let grows = match guard.as_ref() {
+            Some((held_cells, held_scores)) => {
+                held_cells.len() < cells_bytes || held_scores.len() < scores_bytes
+            }
+            None => true,
+        };
+        if grows {
+            let status = self.stream.capture_status().map_err(|e| {
+                KernelError::Backend(format!("reserve_attention_cells: capture status: {e}"))
+            })?;
+            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(KernelError::Backend(
+                    "reserve_attention_cells: the buffer cannot be allocated while the stream is \
+                     recording; ask for it before the recording starts"
+                        .into(),
+                ));
+            }
+            *guard = Some((
+                self.alloc_bytes(cells_bytes)?,
+                self.alloc_bytes(scores_bytes)?,
+            ));
+        }
+        Ok(())
     }
 
     fn reserve_gather_offsets(&self, count: usize) -> Result<(), KernelError> {

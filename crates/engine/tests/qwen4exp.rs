@@ -844,6 +844,62 @@ fn the_engine_answers_what_a_reference_written_in_plain_loops_answers() {
 }
 
 #[test]
+fn a_cache_that_grows_keeps_the_cells_it_held() {
+    // The keys and the values are held by the device and the cache grows as
+    // the sequence does, so a cell the indexer kept hundreds of tokens ago has
+    // to survive being copied into a larger buffer. A sequence long enough to
+    // grow twice is read against the reference written in plain loops, which
+    // holds its own cache in one piece and never grows it.
+    let ctx = 1024;
+    let (_keep, model, cfg, map) = fixture(11);
+    let mut engine = Qwen4ExpEngine::new(CpuRefBackend::new(), &model, &cfg, &map, ctx)
+        .expect("the engine is built");
+    let mut reference = Reference::new(&model, &cfg, &map, ctx);
+
+    // The first attention layer of the fixture, and the layer that is not one.
+    let attention = (0..cfg.trunk_layers)
+        .find(|layer| !cfg.is_recurrent(*layer))
+        .expect("the fixture has an attention layer");
+    let recurrent = (0..cfg.trunk_layers)
+        .find(|layer| cfg.is_recurrent(*layer))
+        .expect("the fixture has a linear layer");
+    assert_eq!(
+        engine.kv_rows(attention),
+        0,
+        "nothing is held before a token"
+    );
+    assert_eq!(
+        engine.kv_rows(recurrent),
+        0,
+        "a linear layer holds no cache"
+    );
+
+    let tokens: Vec<u32> = (0..600).map(|at| (at * 7 % 23 + 2) as u32).collect();
+    for (pos, token) in tokens.iter().enumerate() {
+        let want = reference.forward(*token, pos);
+        let got = engine.forward(*token, pos).expect("the forward pass");
+        let worst = distance(&want, &got);
+        assert!(
+            worst < tolerance(&want),
+            "token {token} at position {pos}: the logits differ by {worst}, and {} is allowed",
+            tolerance(&want)
+        );
+    }
+
+    // The cache of the layer grew twice, and never past the window.
+    let rows = engine.kv_rows(attention);
+    assert_eq!(
+        rows, 1024,
+        "a window of 1024 cells holds 1024 cells at most"
+    );
+    assert_eq!(engine.kv_rows(recurrent), 0);
+
+    // Giving the sequence back gives the caches back.
+    engine.reset();
+    assert_eq!(engine.kv_rows(attention), 0);
+}
+
+#[test]
 fn the_indexer_keeps_only_the_pools_it_picked() {
     // With four cells to a pool and a budget of eight cells, a sequence long
     // enough to fill five pools can only read two of them plus its tail. An
@@ -1096,6 +1152,35 @@ fn the_card_answers_what_the_reference_answers() {
             "token {token} at position {pos}: the card differs by {worst}, and {allowed} is allowed"
         );
     }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn the_card_never_takes_more_than_the_plan_promised() {
+    // The planner counts the keys and the values of the attention as buffers
+    // of the device, and a cache that grows holds the buffer it grew from
+    // while it copies. A plan that promised less room than the card takes is a
+    // plan that fails on a machine that was told it fits, so the two are held
+    // together on the card, where the bytes are real.
+    let ctx = 1024;
+    let (_keep, model, cfg, map) = fixture(11);
+    let cuda = kernels::CudaBackend::new().expect("the card is opened");
+    let mut engine =
+        Qwen4ExpEngine::new(cuda, &model, &cfg, &map, ctx).expect("the engine on the card");
+    for pos in 0..600 {
+        engine
+            .forward((pos * 7 % 23 + 2) as u32, pos)
+            .expect("the forward pass");
+    }
+    let taken = engine.backend().device_bytes();
+
+    let plan =
+        model::plan_qwen4exp(&model, &cfg, &map, ctx, 8 * 1024 * 1024 * 1024).expect("the plan");
+    let planned = plan.device.weights_bytes + plan.device.kv_bytes + plan.device.activation_bytes;
+    assert!(
+        planned >= taken,
+        "the plan holds {planned} bytes and the card took {taken}"
+    );
 }
 
 #[test]

@@ -1,0 +1,394 @@
+//! The attention over a list of cells on the CUDA backend.
+//!
+//! Every test runs the same inputs through the device and through the CPU
+//! reference and compares the two, so a test that passes says the device does
+//! what the host does. The CPU reference is the oracle: it is the
+//! implementation the trait documents.
+//!
+//! The tests need an NVIDIA GPU and the NVIDIA driver, so they are ignored by
+//! default and run with `cargo test -p kernels -- --ignored`.
+
+use kernels::{Backend, CpuBuf, CpuRefBackend, CudaBackend, KernelError};
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn read_f32(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn random_f32(n: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..n)
+        .map(|_| {
+            let u = (xorshift(&mut state) >> 40) as f32 / ((1u64 << 24) as f32);
+            u - 0.5
+        })
+        .collect()
+}
+
+fn cpu_f32(b: &CpuRefBackend, v: &[f32]) -> CpuBuf {
+    let mut buf = b.alloc(v.len() * 4).unwrap();
+    b.upload(&mut buf, &f32_bytes(v)).unwrap();
+    buf
+}
+
+fn cpu_read(b: &CpuRefBackend, buf: &CpuBuf) -> Vec<f32> {
+    let mut out = vec![0u8; buf.len()];
+    b.download(buf, &mut out).unwrap();
+    read_f32(&out)
+}
+
+fn cuda_read(g: &CudaBackend, buf: &kernels::CudaBuf) -> Vec<f32> {
+    g.sync_stream().unwrap();
+    let mut out = vec![0u8; buf.len()];
+    g.download_bytes(buf, &mut out).unwrap();
+    read_f32(&out)
+}
+
+fn assert_close(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        let tol = 1e-3 * w.abs().max(1.0);
+        assert!(
+            (g - w).abs() <= tol,
+            "{label}[{i}]: got {g}, want {w}, tol {tol}"
+        );
+    }
+}
+
+/// A refusal is a refusal: the device must not read past the end of an
+/// allocation, and it must refuse the shapes the host reference refuses.
+fn refuses(label: &str, result: Result<(), KernelError>) {
+    match result {
+        Err(KernelError::BadSize { .. }) | Err(KernelError::Backend(_)) => {}
+        other => panic!("{label}: expected a refusal, got {other:?}"),
+    }
+}
+
+/// One case on both backends: the answer of the device against the answer of
+/// the reference.
+fn both(
+    label: &str,
+    q: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    cells: &[u32],
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+
+    let cq = cpu_f32(&c, q);
+    let ck = cpu_f32(&c, keys);
+    let cv = cpu_f32(&c, values);
+    let mut want = c.alloc(q_heads * head_dim * 4).unwrap();
+    c.attention_cells(&cq, &ck, &cv, cells, q_heads, kv_heads, head_dim, &mut want)
+        .unwrap();
+
+    let mut gq = g.alloc(q.len() * 4).unwrap();
+    g.upload(&mut gq, &f32_bytes(q)).unwrap();
+    let mut gk = g.alloc(keys.len() * 4).unwrap();
+    g.upload(&mut gk, &f32_bytes(keys)).unwrap();
+    let mut gv = g.alloc(values.len() * 4).unwrap();
+    g.upload(&mut gv, &f32_bytes(values)).unwrap();
+    let mut got = g.alloc(q_heads * head_dim * 4).unwrap();
+    g.attention_cells(&gq, &gk, &gv, cells, q_heads, kv_heads, head_dim, &mut got)
+        .unwrap();
+
+    let got = cuda_read(&g, &got);
+    let want = cpu_read(&c, &want);
+    assert_close(label, &got, &want);
+    (got, want)
+}
+
+/// The shape the real model has, with the number of cells the indexer keeps.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn the_shape_of_the_real_model_matches_the_cpu_reference() {
+    let q_heads = 16;
+    let kv_heads = 2;
+    let head_dim = 256;
+    let rows = 2100;
+    let q = random_f32(q_heads * head_dim, 7);
+    let keys = random_f32(rows * kv_heads * head_dim, 11);
+    let values = random_f32(rows * kv_heads * head_dim, 13);
+    let cells: Vec<u32> = (0..2048).map(|cell| (cell * 7 % rows) as u32).collect();
+    both(
+        "the shape of the real model",
+        &q,
+        &keys,
+        &values,
+        &cells,
+        q_heads,
+        kv_heads,
+        head_dim,
+    );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn one_head_matches_the_cpu_reference() {
+    let head_dim = 8;
+    let rows = 4;
+    let q = random_f32(head_dim, 3);
+    let keys = random_f32(rows * head_dim, 5);
+    let values = random_f32(rows * head_dim, 17);
+    both(
+        "one head",
+        &q,
+        &keys,
+        &values,
+        &[0, 1, 2, 3],
+        1,
+        1,
+        head_dim,
+    );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn every_head_reads_its_own_key_head() {
+    let q_heads = 4;
+    let kv_heads = 2;
+    let head_dim = 32;
+    let rows = 6;
+    let q = random_f32(q_heads * head_dim, 23);
+    let keys = random_f32(rows * kv_heads * head_dim, 29);
+    let values = random_f32(rows * kv_heads * head_dim, 31);
+    both(
+        "four heads over two key heads",
+        &q,
+        &keys,
+        &values,
+        &[5, 0, 3],
+        q_heads,
+        kv_heads,
+        head_dim,
+    );
+}
+
+/// The list is the sequence and not a set: a cell named twice is read twice,
+/// on the device as much as on the host.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_cell_named_twice_is_read_twice() {
+    let head_dim = 16;
+    let rows = 3;
+    let q = random_f32(head_dim, 37);
+    let keys = random_f32(rows * head_dim, 41);
+    let values = random_f32(rows * head_dim, 43);
+    both(
+        "a repeated cell",
+        &q,
+        &keys,
+        &values,
+        &[1, 0, 1],
+        1,
+        1,
+        head_dim,
+    );
+}
+
+/// A list that keeps no cell has no weights to divide by, and the answer of a
+/// head that reads nothing is nothing.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn no_kept_cell_leaves_the_answer_at_zero() {
+    let head_dim = 8;
+    let q = random_f32(head_dim, 47);
+    let keys = random_f32(3 * head_dim, 53);
+    let values = random_f32(3 * head_dim, 59);
+    let (got, _) = both("no cell", &q, &keys, &values, &[], 1, 1, head_dim);
+    assert_eq!(got, vec![0.0f32; head_dim]);
+}
+
+/// A list longer than a block can hold in shared memory is still answered:
+/// the scores live in scratch, so nothing caps the length of the list.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_list_longer_than_shared_memory_can_hold_is_answered() {
+    let q_heads = 2;
+    let kv_heads = 1;
+    let head_dim = 16;
+    let rows = 20_000;
+    let q = random_f32(q_heads * head_dim, 61);
+    let keys = random_f32(rows * kv_heads * head_dim, 67);
+    let values = random_f32(rows * kv_heads * head_dim, 71);
+    let cells: Vec<u32> = (0..16_384).map(|cell| (cell * 3 % rows) as u32).collect();
+    both(
+        "a list of 16384 cells",
+        &q,
+        &keys,
+        &values,
+        &cells,
+        q_heads,
+        kv_heads,
+        head_dim,
+    );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_cell_outside_the_cache_is_refused() {
+    let g = CudaBackend::new().unwrap();
+    let head_dim = 8;
+    let mut q = g.alloc(head_dim * 4).unwrap();
+    g.upload(&mut q, &f32_bytes(&random_f32(head_dim, 73)))
+        .unwrap();
+    let mut k = g.alloc(3 * head_dim * 4).unwrap();
+    g.upload(&mut k, &f32_bytes(&random_f32(3 * head_dim, 79)))
+        .unwrap();
+    let mut v = g.alloc(3 * head_dim * 4).unwrap();
+    g.upload(&mut v, &f32_bytes(&random_f32(3 * head_dim, 83)))
+        .unwrap();
+    let mut out = g.alloc(head_dim * 4).unwrap();
+    refuses(
+        "a cell past the cache",
+        g.attention_cells(&q, &k, &v, &[0, 3], 1, 1, head_dim, &mut out),
+    );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_shape_that_does_not_add_up_is_refused() {
+    let g = CudaBackend::new().unwrap();
+    let head_dim = 8;
+    let q_heads = 2;
+    let kv_heads = 2;
+    let mut q = g.alloc(q_heads * head_dim * 4).unwrap();
+    g.upload(&mut q, &f32_bytes(&random_f32(q_heads * head_dim, 89)))
+        .unwrap();
+    let mut k = g.alloc(4 * kv_heads * head_dim * 4).unwrap();
+    g.upload(&mut k, &f32_bytes(&random_f32(4 * kv_heads * head_dim, 97)))
+        .unwrap();
+    let mut v = g.alloc(4 * kv_heads * head_dim * 4).unwrap();
+    g.upload(
+        &mut v,
+        &f32_bytes(&random_f32(4 * kv_heads * head_dim, 101)),
+    )
+    .unwrap();
+    let mut out = g.alloc(q_heads * head_dim * 4).unwrap();
+
+    assert!(g
+        .attention_cells(&q, &k, &v, &[0], q_heads, kv_heads, head_dim, &mut out)
+        .is_ok());
+
+    // More heads than the key heads can serve.
+    let mut five = g.alloc(5 * head_dim * 4).unwrap();
+    g.upload(&mut five, &f32_bytes(&random_f32(5 * head_dim, 103)))
+        .unwrap();
+    let mut five_out = g.alloc(5 * head_dim * 4).unwrap();
+    refuses(
+        "five heads over two key heads",
+        g.attention_cells(&q, &k, &v, &[0], 5, kv_heads, head_dim, &mut five_out),
+    );
+    // A width of nothing.
+    refuses(
+        "a width of nothing",
+        g.attention_cells(&q, &k, &v, &[0], q_heads, kv_heads, 0, &mut out),
+    );
+    // An answer buffer that cannot hold the answer.
+    let mut small_out = g.alloc(head_dim * 4).unwrap();
+    refuses(
+        "an answer buffer of one head",
+        g.attention_cells(
+            &q,
+            &k,
+            &v,
+            &[0],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut small_out,
+        ),
+    );
+    // A key cache that is not a whole number of rows.
+    let mut short_k = g.alloc((4 * kv_heads * head_dim - 1) * 4).unwrap();
+    g.upload(
+        &mut short_k,
+        &f32_bytes(&random_f32(4 * kv_heads * head_dim - 1, 107)),
+    )
+    .unwrap();
+    refuses(
+        "a key cache of a partial row",
+        g.attention_cells(
+            &q,
+            &short_k,
+            &v,
+            &[0],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut out,
+        ),
+    );
+}
+
+/// A caller that records an attention asks for the scratch first, and the
+/// scratch it asked for is the scratch the attention uses.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn the_scratch_can_be_asked_for_before_the_attention_runs() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let q_heads = 2;
+    let kv_heads = 1;
+    let head_dim = 16;
+    let rows = 64;
+    let q = random_f32(q_heads * head_dim, 109);
+    let keys = random_f32(rows * kv_heads * head_dim, 113);
+    let values = random_f32(rows * kv_heads * head_dim, 127);
+    let cells: Vec<u32> = (0..48).collect();
+
+    g.reserve_attention_cells(4096, q_heads).unwrap();
+
+    let mut gq = g.alloc(q.len() * 4).unwrap();
+    g.upload(&mut gq, &f32_bytes(&q)).unwrap();
+    let mut gk = g.alloc(keys.len() * 4).unwrap();
+    g.upload(&mut gk, &f32_bytes(&keys)).unwrap();
+    let mut gv = g.alloc(values.len() * 4).unwrap();
+    g.upload(&mut gv, &f32_bytes(&values)).unwrap();
+    let mut got = g.alloc(q_heads * head_dim * 4).unwrap();
+    // Everything the attention reads and writes exists, so the bytes the
+    // device holds before the call are the bytes it has to hold after it.
+    let before = g.device_bytes();
+    g.attention_cells(&gq, &gk, &gv, &cells, q_heads, kv_heads, head_dim, &mut got)
+        .unwrap();
+
+    // A list shorter than the scratch that was asked for does not allocate
+    // again, so the device holds exactly the bytes it held before the call.
+    assert_eq!(
+        g.device_bytes(),
+        before,
+        "an attention that fits its scratch allocated anyway"
+    );
+
+    let cq = cpu_f32(&c, &q);
+    let ck = cpu_f32(&c, &keys);
+    let cv = cpu_f32(&c, &values);
+    let mut want = c.alloc(q_heads * head_dim * 4).unwrap();
+    c.attention_cells(
+        &cq, &ck, &cv, &cells, q_heads, kv_heads, head_dim, &mut want,
+    )
+    .unwrap();
+    assert_close(
+        "an attention on reserved scratch",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+}

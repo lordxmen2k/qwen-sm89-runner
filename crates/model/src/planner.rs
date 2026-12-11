@@ -282,18 +282,20 @@ pub fn plan(
 ///
 /// The engine of this architecture does not keep its cache where a classic
 /// engine keeps one. A sparse attention reads only the cells its indexer kept,
-/// so the keys and the values stay in system memory and only the pooled
-/// indexer keys are buffers of the device. The table of the n-gram embedding is
-/// never moved at all: it is read row by row out of the mapped file, because it
-/// is larger than the memory of the machine.
+/// so the keys and the values are held by the device and read where the
+/// projections wrote them, and what stays in system memory is the raw indexer
+/// key, which the pooling reads once a pool is whole. The table of the n-gram
+/// embedding is never moved at all: it is read row by row out of the mapped
+/// file, because it is larger than the memory of the machine.
 ///
 /// So this says three things: what the device has to hold, what the engine
 /// keeps in system memory beside it, and how large the table is that is read
 /// from the file.
 #[derive(Debug, Clone)]
 pub struct Qwen4ExpPlan {
-    /// What the device buffers hold: the weights that can live there, the
-    /// pooled indexer keys and the activations.
+    /// What the device buffers hold: the weights that can live there, the keys
+    /// and the values of the attention, the pooled indexer keys and the
+    /// activations.
     pub device: MemoryPlan,
     /// The bytes the engine keeps in system memory beside the device.
     pub host_bytes: usize,
@@ -405,8 +407,15 @@ fn qwen4exp_activation_bytes(cfg: &Qwen4ExpConfig) -> usize {
     (scratch + mixer + experts + states) * 4
 }
 
-/// The bytes of device buffers that grow with the context: the pooled keys of
-/// every attention layer and the scores the indexer writes over them.
+/// The bytes of device buffers that grow with the context: the keys and the
+/// values of every attention layer, the pooled keys of its indexer, the scores
+/// the indexer writes over them and the scratch the attention keeps its own
+/// scores in.
+///
+/// A sparse attention reads only the cells its indexer kept, so the cache is
+/// read where the projections wrote it: the keys and the values are buffers of
+/// the device, and what stays in system memory is the raw indexer key, which
+/// the pooling reads once a pool is whole.
 fn qwen4exp_cache_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
     let kpool = cfg.indexer_kpool.max(1);
     let max_pools = ctx / kpool + 1;
@@ -416,12 +425,29 @@ fn qwen4exp_cache_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
             attention_layers += 1;
         }
     }
-    (attention_layers * max_pools * cfg.indexer_dim + max_pools) * 4
+    // One cell of keys and one cell of values, in 32 bits.
+    let kv_per_cell = 2 * cfg.head_count_kv * cfg.key_length;
+    // The cache grows by doubling rather than being taken for the whole window
+    // at once, and the buffer it grows from is alive while its cells are copied
+    // into the new one. The layers grow one at a time, so the most the device
+    // ever holds is the whole cache plus the buffer of the one layer that is
+    // growing, which is at most half the window.
+    let growing = kv_per_cell * (ctx / 2);
+    // The longest list an attention can build: the cells of the best pools and
+    // the cells of the tail. The device keeps one run of scores per head.
+    let max_cells = ctx.max(cfg.indexer_top_k.saturating_add(kpool));
+    let attention_scratch = max_cells * (1 + cfg.head_count);
+    (attention_layers * max_pools * cfg.indexer_dim
+        + attention_layers * ctx * kv_per_cell
+        + growing
+        + max_pools
+        + attention_scratch)
+        * 4
 }
 
-/// The bytes the engine keeps in system memory beside the device: the keys, the
-/// values and the raw indexer keys of every attention layer, the window of the
-/// n-gram embedding and the tokens that window reads.
+/// The bytes the engine keeps in system memory beside the device: the raw
+/// indexer keys of every attention layer, the window of the n-gram embedding
+/// and the tokens that window reads.
 ///
 /// The cache is linear in the context, so this is the fixed part plus what one
 /// token costs times the context, and the two parts are the functions a caller
@@ -433,12 +459,13 @@ fn qwen4exp_host_bytes(cfg: &Qwen4ExpConfig, ctx: usize) -> usize {
 /// The bytes of system memory one more token of context costs a qwen4exp
 /// engine.
 ///
-/// Every attention layer keeps a row of keys, a row of values and a raw
-/// indexer key for the token, and the sequence itself keeps the token, which
-/// the window of the n-gram embedding reads. All of it is 32-bit.
+/// Every attention layer keeps the raw indexer key of the token, which the
+/// pooling reads once a pool is whole, and the sequence itself keeps the token,
+/// which the window of the n-gram embedding reads. The keys and the values of
+/// the attention are not here: they are buffers of the device. All of it is
+/// 32-bit.
 pub fn qwen4exp_host_bytes_per_token(cfg: &Qwen4ExpConfig) -> usize {
-    let head_dim = cfg.key_length;
-    let per_cell = 2 * cfg.head_count_kv * head_dim + cfg.indexer_dim;
+    let per_cell = cfg.indexer_dim;
     let mut attention_layers = 0usize;
     for layer in 0..cfg.trunk_layers {
         if !cfg.is_recurrent(layer) {

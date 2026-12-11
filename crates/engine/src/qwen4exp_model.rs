@@ -184,6 +184,25 @@ struct Scratch<B: Backend> {
     logits: B::Buf,
 }
 
+/// The keys and the values of one attention layer, on the device.
+///
+/// The cache holds `rows` cells of `kv_heads * head_dim` floats each, and it
+/// grows with the sequence instead of being taken for the whole window at
+/// once: a window of 65536 cells is 2560 MiB of keys and values across the ten
+/// attention layers of this model, which is more than the device has left once
+/// the weights and the experts are on it, and a run that reads two thousand
+/// cells has no use for the other sixty-three thousand.
+struct KvCache<B: Backend> {
+    keys: B::Buf,
+    values: B::Buf,
+    /// How many cells the two buffers hold.
+    rows: usize,
+}
+
+/// How many cells a cache holds the first time it is asked for, and the least
+/// it grows by afterwards.
+const KV_MIN_ROWS: usize = 256;
+
 /// A cache of `rows` rows of `width` floats, all zero.
 ///
 /// The allocation is asked for instead of taken: a context whose cache does
@@ -259,9 +278,9 @@ pub struct Qwen4ExpEngine<B: Backend> {
     /// two small tensors the gate of the recurrence is computed from, and the
     /// device keeps them so the gate is computed there.
     gdn_consts: Vec<Option<(B::Buf, B::Buf)>>,
-    /// The keys and the values of every attention layer, one row per cell.
-    keys: Vec<Vec<f32>>,
-    values: Vec<Vec<f32>>,
+    /// The keys and the values of every attention layer, on the device: one row
+    /// per cell. A layer that is not an attention layer holds nothing.
+    kv: Vec<Option<KvCache<B>>>,
     /// The raw indexer key of every attention layer, one row per cell.
     raw_keys: Vec<Vec<f32>>,
     /// The pooled indexer keys of every attention layer.
@@ -649,6 +668,22 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let idx_heads = cfg.indexer_heads;
         let kpool = cfg.indexer_kpool.max(1);
         let max_pools = ctx / kpool + 1;
+        // The cells an attention reads are handed to the device as 32-bit
+        // numbers, so a window that cannot be counted in 32 bits is a window
+        // the device could not be asked about. It is refused here rather than
+        // truncated into a cell that is not the cell the indexer kept.
+        if ctx > u32::MAX as usize {
+            return Err(EngineError::UnsupportedShape(format!(
+                "a window of {ctx} cells cannot be named by the 32-bit cell numbers an attention \
+                 reads"
+            )));
+        }
+        // The longest list an attention can build: the cells of the best pools
+        // and the cells of the tail that is always visible. The scratch the
+        // device keeps for the scores is asked for here, so no attention has to
+        // allocate while it runs.
+        let max_cells = ctx.max(cfg.indexer_top_k.saturating_add(kpool));
+        backend.reserve_attention_cells(max_cells, heads)?;
         let ple_dim = cfg.ple_head_dim;
         let ple_heads = cfg.ple_heads;
         let trunk = cfg.trunk_layers;
@@ -657,8 +692,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let mut conv_kernel = Vec::with_capacity(trunk);
         let mut ssm_state = Vec::with_capacity(trunk);
         let mut gdn_consts = Vec::with_capacity(trunk);
-        let mut keys = Vec::with_capacity(trunk);
-        let mut values = Vec::with_capacity(trunk);
+        let mut kv = Vec::with_capacity(trunk);
         let mut raw_keys = Vec::with_capacity(trunk);
         let mut pooled = Vec::with_capacity(trunk);
         let mut pools = Vec::with_capacity(trunk);
@@ -676,13 +710,14 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 gdn_consts.push(None);
             }
             if cfg.is_recurrent(layer) {
-                keys.push(Vec::new());
-                values.push(Vec::new());
+                kv.push(None);
                 raw_keys.push(Vec::new());
                 pooled.push(None);
             } else {
-                keys.push(zeroed_rows(ctx, kv_heads * head_dim)?);
-                values.push(zeroed_rows(ctx, kv_heads * head_dim)?);
+                // The keys and the values are held by the device, and they are
+                // asked for one cell at a time as the sequence grows, so
+                // nothing is allocated here.
+                kv.push(None);
                 raw_keys.push(zeroed_rows(ctx, idx_dim)?);
                 pooled.push(Some(backend.alloc(max_pools * idx_dim * 4)?));
             }
@@ -759,8 +794,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             conv_kernel,
             ssm_state,
             gdn_consts,
-            keys,
-            values,
+            kv,
             raw_keys,
             pooled,
             pools,
@@ -805,8 +839,11 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 }
             }
             self.pools[layer] = 0;
-            self.keys[layer].fill(0.0);
-            self.values[layer].fill(0.0);
+            // The cache of the layer is given back rather than cleared: a new
+            // sequence writes every cell before it reads it, so nothing of the
+            // old one can be reached, and the memory is better used by the
+            // weights than by cells nobody reads.
+            self.kv[layer] = None;
             self.raw_keys[layer].fill(0.0);
         }
         self.ple_history.fill(0.0);
@@ -821,6 +858,19 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// Which sequences of launches this engine records.
     pub fn capture_plan(&self) -> CapturePlan {
         self.capture
+    }
+
+    /// How many cells the key and value cache of a layer holds.
+    ///
+    /// A cache grows with the sequence, so this is not the window: it is what
+    /// the device has been asked for so far. A layer that is not an attention
+    /// layer, or one whose cache has been given back by [`reset`](Self::reset),
+    /// holds none.
+    pub fn kv_rows(&self, layer: usize) -> usize {
+        self.kv
+            .get(layer)
+            .and_then(|cache| cache.as_ref())
+            .map_or(0, |cache| cache.rows)
     }
 
     /// Records the sequences this plan names, and no others.
@@ -938,6 +988,45 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         }
     }
 
+    /// Makes sure every attention layer holds a cache of at least `rows` cells.
+    ///
+    /// A cache grows with the sequence rather than being taken for the whole
+    /// window, because the window of this model is larger than the memory the
+    /// device has left. It grows by doubling, so a long sequence pays a handful
+    /// of allocations and not one per token, and the cells it already holds are
+    /// copied into the larger buffer: a cell the indexer kept an hour of
+    /// tokens ago is still a cell it can keep now.
+    fn reserve_kv_rows(&mut self, rows: usize) -> Result<(), EngineError> {
+        let kv_dim = self.cfg.head_count_kv * self.cfg.key_length;
+        let row_bytes = kv_dim * 4;
+        for layer in 0..self.cfg.trunk_layers {
+            if self.cfg.is_recurrent(layer) {
+                continue;
+            }
+            let held = self.kv[layer].as_ref().map_or(0, |cache| cache.rows);
+            if held >= rows {
+                continue;
+            }
+            let want = rows.max(held * 2).max(KV_MIN_ROWS).min(self.ctx);
+            let mut keys = self.backend.alloc(want * row_bytes)?;
+            let mut values = self.backend.alloc(want * row_bytes)?;
+            if let Some(old) = self.kv[layer].take() {
+                // The old buffers are alive until this copy is queued, so the
+                // cells they hold are still there to be copied.
+                self.backend
+                    .copy_range(&old.keys, 0, &mut keys, 0, held * kv_dim)?;
+                self.backend
+                    .copy_range(&old.values, 0, &mut values, 0, held * kv_dim)?;
+            }
+            self.kv[layer] = Some(KvCache {
+                keys,
+                values,
+                rows: want,
+            });
+        }
+        Ok(())
+    }
+
     /// The bytes of a device buffer as floats.
     fn download(&self, buf: &B::Buf, len: usize) -> Result<Vec<f32>, EngineError> {
         let mut raw = vec![0u8; len * 4];
@@ -1014,6 +1103,9 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             )));
         }
         self.tokens.push(token);
+        // The caches of the attention layers hold the cell of this token
+        // before the first layer reads one.
+        self.reserve_kv_rows(pos + 1)?;
 
         // The embedding of the token is one row of the table.
         self.timed_device("embed", |engine| {
@@ -1906,9 +1998,11 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             .rope_imrope(&mut self.scratch.idx_q, params, sections)?;
 
         // The cells this token reads: the cells of the best pools, and the
-        // incomplete tail, which is always visible.
+        // incomplete tail, which is always visible. The device names a cell
+        // with a 32-bit number, and the window was checked against that when
+        // the engine was built, so a cell of this window always fits.
         let n_pool = self.pools[index_of_layer];
-        let mut cells: Vec<usize> = Vec::new();
+        let mut cells: Vec<u32> = Vec::new();
         if n_pool > 0 && kpool > 1 {
             {
                 let pooled = self.pooled[index_of_layer].as_ref().ok_or_else(|| {
@@ -1928,15 +2022,15 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             let n_top = n_pool.min(self.cfg.indexer_top_k / kpool);
             for pool in best_pools(&scores, n_pool, n_top) {
                 for cell in pool * kpool..(pool + 1) * kpool {
-                    cells.push(cell);
+                    cells.push(cell as u32);
                 }
             }
             for cell in n_pool * kpool..=pos {
-                cells.push(cell);
+                cells.push(cell as u32);
             }
         } else {
             for cell in 0..=pos {
-                cells.push(cell);
+                cells.push(cell as u32);
             }
         }
 
@@ -2027,35 +2121,35 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.backend
             .rope_imrope(&mut self.scratch.k, k_params, sections)?;
 
-        // The attention itself reads only the cells the indexer kept, so it is
-        // a loop over them on the host.
-        let q_host = {
-            let _site = kernels::DownloadScope::new("attention.q");
-            self.download(&self.scratch.q, heads * head_dim)?
-        };
-        let k_host = {
-            let _site = kernels::DownloadScope::new("attention.k");
-            self.download(&self.scratch.k, kv_heads * head_dim)?
-        };
-        let v_host = {
-            let _site = kernels::DownloadScope::new("attention.v");
-            self.download(&self.scratch.v, kv_heads * head_dim)?
-        };
+        // The row of this token goes into the cache of the layer, and the
+        // attention reads the cache where it is: nothing about the query, the
+        // keys or the values of a token comes back to the host, and the answer
+        // never leaves the device.
         let kv_dim = kv_heads * head_dim;
-        self.keys[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_host);
-        self.values[index_of_layer][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_host);
-
-        let out = crate::sparse_attention::sparse_attention(
-            &q_host,
-            &self.keys[index_of_layer],
-            &self.values[index_of_layer],
-            &cells,
-            heads,
-            kv_heads,
-            head_dim,
-        )?;
-        self.backend
-            .upload(&mut self.scratch.attn_out, &f32_bytes(&out))?;
+        {
+            let cache = self.kv[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
+            })?;
+            self.backend
+                .copy_range(&self.scratch.k, 0, &mut cache.keys, pos * kv_dim, kv_dim)?;
+            self.backend
+                .copy_range(&self.scratch.v, 0, &mut cache.values, pos * kv_dim, kv_dim)?;
+        }
+        {
+            let cache = self.kv[index_of_layer].as_ref().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
+            })?;
+            self.backend.attention_cells(
+                &self.scratch.q,
+                &cache.keys,
+                &cache.values,
+                &cells,
+                heads,
+                kv_heads,
+                head_dim,
+                &mut self.scratch.attn_out,
+            )?;
+        }
 
         // The gate of the attention is a sigmoid, and it multiplies the output
         // before the output projection.

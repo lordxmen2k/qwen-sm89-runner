@@ -2169,9 +2169,11 @@ impl Arch {
         };
         let plan = plan_qwen4exp(model, cfg, map, ctx, 0).ok()?;
         Some(format!(
-            "this model keeps {} MiB of keys, values and n-gram window in system memory beside \
-             the device, and reads a table of {} MiB row by row out of the file",
+            "this model keeps {} MiB of raw indexer keys and n-gram window in system memory \
+             beside the device, holds {} MiB of keys and values on it, and reads a table of {} MiB \
+             row by row out of the file",
             plan.host_bytes / (1024 * 1024),
+            plan.device.kv_bytes / (1024 * 1024),
             plan.table_bytes / (1024 * 1024),
         ))
     }

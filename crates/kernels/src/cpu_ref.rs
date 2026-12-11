@@ -593,6 +593,96 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn attention_cells(
+        &self,
+        q: &CpuBuf,
+        k_cache: &CpuBuf,
+        v_cache: &CpuBuf,
+        cells: &[u32],
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if q_heads == 0 || kv_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: an attention needs heads, key heads and a head width, and this \
+                 one states {q_heads} heads, {kv_heads} key heads and a width of {head_dim}"
+            )));
+        }
+        // A head reads the key head `head / group`, so a head count that does
+        // not divide into whole groups would read a key head that is not there.
+        let group = (q_heads / kv_heads).max(1);
+        if q_heads > group * kv_heads {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: {q_heads} heads do not share {kv_heads} key heads evenly, so a \
+                 head would read a key head that is not there"
+            )));
+        }
+        q.need("attention_cells q", q_heads * head_dim * 4)?;
+        out.need("attention_cells out", q_heads * head_dim * 4)?;
+
+        let kv_dim = kv_heads * head_dim;
+        let row_bytes = kv_dim * 4;
+        if k_cache.len() != v_cache.len() || k_cache.len() % row_bytes != 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: the cache holds {} key bytes and {} value bytes, and a row of \
+                 {row_bytes} bytes needs both to be the same whole number of rows",
+                k_cache.len(),
+                v_cache.len()
+            )));
+        }
+        let rows = k_cache.len() / row_bytes;
+
+        // The list is read in the order it is written: a cell named twice is
+        // read twice, because the list is the sequence and not a set.
+        let list: Vec<usize> = cells.iter().map(|cell| *cell as usize).collect();
+        if let Some(cell) = list.iter().find(|cell| **cell >= rows) {
+            return Err(KernelError::Backend(format!(
+                "attention_cells: cell {cell} is not inside a cache of {rows} rows"
+            )));
+        }
+
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for h in 0..q_heads {
+            let kv_h = h / group;
+            let mut weights = Vec::with_capacity(list.len());
+            for cell in &list {
+                let at = cell * kv_dim + kv_h * head_dim;
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q.f32_at(h * head_dim + d) * k_cache.f32_at(at + d);
+                }
+                weights.push(dot * scale);
+            }
+
+            // The softmax is over the kept cells alone, and the largest score
+            // is taken out first so the exponentials cannot overflow.
+            let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for weight in weights.iter_mut() {
+                *weight = (*weight - max).exp();
+                sum += *weight;
+            }
+
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for (weight, cell) in weights.iter().zip(list.iter()) {
+                    let at = cell * kv_dim + kv_h * head_dim + d;
+                    acc += weight / sum * v_cache.f32_at(at);
+                }
+                out.set_f32(h * head_dim + d, acc);
+            }
+        }
+        Ok(())
+    }
+
+    /// The CPU reference keeps its scores in a vector it allocates per call, so
+    /// there is nothing to reserve and nothing that could be recorded.
+    fn reserve_attention_cells(&self, _cells: usize, _q_heads: usize) -> Result<(), KernelError> {
+        Ok(())
+    }
+
     fn softmax_inplace(&self, x: &mut CpuBuf, len: usize) -> Result<(), KernelError> {
         x.need("softmax x", len * 4)?;
         let mut max = f32::NEG_INFINITY;

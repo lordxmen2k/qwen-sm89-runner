@@ -328,6 +328,78 @@ extern "C" __global__ void attention_decode_f16(
     }
 }
 
+// One block per query head, over the cells a list names. The scores of the
+// kept cells live in the scratch the caller passes, one run of n_cells floats
+// per head, so a list longer than a block can hold in shared memory is still
+// answered and no context length is refused for want of a buffer.
+extern "C" __global__ void attention_cells_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    const unsigned int* __restrict__ cells,
+    float* __restrict__ scores,
+    float* __restrict__ out,
+    unsigned int n_cells,
+    unsigned int q_heads,
+    unsigned int kv_heads,
+    unsigned int head_dim)
+{
+    const unsigned int h = blockIdx.x;
+    if (h >= q_heads) {
+        return;
+    }
+    const unsigned int group = q_heads / kv_heads;
+    const unsigned int kv_h = h / (group == 0u ? 1u : group);
+    const unsigned int kv_stride = kv_heads * head_dim;
+    const float* qh = q + (size_t)h * head_dim;
+    float* sc = scores + (size_t)h * n_cells;
+
+    // A list that keeps no cell has no weights to divide by, and the answer of
+    // a head that reads nothing is nothing.
+    if (n_cells == 0u) {
+        for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            out[(size_t)h * head_dim + d] = 0.0f;
+        }
+        return;
+    }
+
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    for (unsigned int t = threadIdx.x; t < n_cells; t += blockDim.x) {
+        const float* krow = k_cache + (size_t)cells[t] * kv_stride + (size_t)kv_h * head_dim;
+        float dot = 0.0f;
+        for (unsigned int d = 0; d < head_dim; ++d) {
+            dot += qh[d] * krow[d];
+        }
+        sc[t] = dot * scale;
+    }
+    __syncthreads();
+
+    // The largest score is taken out first so the exponentials cannot overflow.
+    float mx = -CUDART_INF_F;
+    for (unsigned int t = 0; t < n_cells; ++t) {
+        mx = fmaxf(mx, sc[t]);
+    }
+    for (unsigned int t = threadIdx.x; t < n_cells; t += blockDim.x) {
+        sc[t] = expf(sc[t] - mx);
+    }
+    __syncthreads();
+
+    float sum = 0.0f;
+    for (unsigned int t = 0; t < n_cells; ++t) {
+        sum += sc[t];
+    }
+    const float inv = 1.0f / sum;
+
+    for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (unsigned int t = 0; t < n_cells; ++t) {
+            const float* vrow = v_cache + (size_t)cells[t] * kv_stride + (size_t)kv_h * head_dim;
+            acc += sc[t] * vrow[d];
+        }
+        out[(size_t)h * head_dim + d] = acc * inv;
+    }
+}
+
 // ------------------------------------------------------------------ softmax
 
 extern "C" __global__ void softmax_inplace(float* __restrict__ x, unsigned int len) {
