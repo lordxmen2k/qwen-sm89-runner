@@ -944,3 +944,70 @@ fn sigmoid_scale_matches_the_cpu_reference_in_one_launch() {
         g.sigmoid_scale(&empty, &dev_x, len, &mut got),
     );
 }
+
+/// A window of vectors scaled row by row is what the reference computes, in
+/// one launch, every row of it is that row scaled on its own to the last bit,
+/// and a window that does not hold every row is refused.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn sigmoid_scale_rows_matches_the_cpu_reference_in_one_launch() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let rows = 5usize;
+    let len = 37usize;
+    let scalars = random_f32(rows, 31);
+    let x = random_f32(rows * len, 32);
+
+    let mut want = c.alloc(rows * len * 4).unwrap();
+    c.sigmoid_scale_rows(
+        &cpu_f32(&c, &scalars),
+        &cpu_f32(&c, &x),
+        rows,
+        len,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got = g.alloc_bytes(rows * len * 4).unwrap();
+    let dev_scalars = g.upload_bytes(&f32_bytes(&scalars)).unwrap();
+    let dev_x = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    g.reset_stats();
+    g.sigmoid_scale_rows(&dev_scalars, &dev_x, rows, len, &mut got)
+        .unwrap();
+    g.sync_stream().unwrap();
+
+    assert_close(
+        "sigmoid_scale_rows out",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the scale of a window is one launch: {names:?}");
+
+    // The window and the single vector run the same arithmetic, so a row of
+    // the window is that row scaled alone, to the last bit.
+    let whole = cuda_read(&g, &got);
+    for row in 0..rows {
+        let dev_row = g
+            .upload_bytes(&f32_bytes(&x[row * len..(row + 1) * len]))
+            .unwrap();
+        let dev_scalar = g.upload_bytes(&f32_bytes(&scalars[row..row + 1])).unwrap();
+        let mut alone = g.alloc_bytes(len * 4).unwrap();
+        g.sigmoid_scale(&dev_scalar, &dev_row, len, &mut alone).unwrap();
+        assert_eq!(
+            &whole[row * len..(row + 1) * len],
+            &cuda_read(&g, &alone)[..],
+            "row {row} of the window is that row on its own"
+        );
+    }
+
+    let empty = g.alloc_bytes(0).unwrap();
+    refuses(
+        "sigmoid_scale_rows scalars",
+        g.sigmoid_scale_rows(&empty, &dev_x, rows, len, &mut got),
+    );
+}

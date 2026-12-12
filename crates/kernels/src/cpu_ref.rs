@@ -1082,6 +1082,30 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn sigmoid_scale_rows(
+        &self,
+        scalars: &CpuBuf,
+        x: &CpuBuf,
+        rows: usize,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = rows.checked_mul(len).ok_or_else(|| {
+            KernelError::Backend("sigmoid_scale_rows rows * len overflows".into())
+        })?;
+        scalars.need("sigmoid_scale_rows scalars", rows * 4)?;
+        x.need("sigmoid_scale_rows x", total * 4)?;
+        out.need("sigmoid_scale_rows out", total * 4)?;
+        for row in 0..rows {
+            let gate = 1.0 / (1.0 + (-scalars.f32_at(row)).exp());
+            for i in 0..len {
+                let at = row * len + i;
+                out.set_f32(at, x.f32_at(at) * gate);
+            }
+        }
+        Ok(())
+    }
+
     fn conv1d_depthwise(
         &self,
         state: &mut CpuBuf,

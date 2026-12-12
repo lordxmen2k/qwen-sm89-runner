@@ -626,3 +626,30 @@ extern "C" __global__ void sigmoid_scale(
     const float gate = 1.0f / (1.0f + expf(-scalar[0]));
     out[i] = x[i] * gate;
 }
+
+// ------------------------------------------------------ sigmoid_scale_rows
+
+// A window of vectors, each of them scaled by the sigmoid of a value of its
+// own: the gate of a shared expert, read once for the whole window instead of
+// once for every token of it.
+//
+// The arithmetic of an element is the arithmetic of `sigmoid_scale` on its own
+// row, so a window and a token at a time agree to the last bit.
+//
+// Every thread reads one scalar and one element of x and writes one element of
+// out that no other thread touches, so no two threads write the same element.
+extern "C" __global__ void sigmoid_scale_rows(
+    const float* __restrict__ scalars,
+    const float* __restrict__ x,
+    unsigned int rows,
+    unsigned int len,
+    float* __restrict__ out)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * len) {
+        return;
+    }
+    const unsigned int row = i / len;
+    const float gate = 1.0f / (1.0f + expf(-scalars[row]));
+    out[i] = x[i] * gate;
+}

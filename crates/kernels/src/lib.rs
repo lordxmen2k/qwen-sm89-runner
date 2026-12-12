@@ -673,6 +673,26 @@ pub trait Backend {
         Err(Self::unimplemented("sigmoid_scale"))
     }
 
+    /// `x` scaled row by row by the sigmoid of a value that lives on the
+    /// device: `rows` vectors of `len` elements, and one scalar for each of
+    /// them.
+    ///
+    /// `scalars` holds `rows` elements, and `x` and `out` hold `rows * len`
+    /// elements each. The arithmetic of an element is the arithmetic of
+    /// [`Self::sigmoid_scale`] on its own row, so a window of vectors and a
+    /// vector at a time agree to the last bit. A buffer that is too small for
+    /// its part is refused and nothing is written.
+    fn sigmoid_scale_rows(
+        &self,
+        _scalars: &Self::Buf,
+        _x: &Self::Buf,
+        _rows: usize,
+        _len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("sigmoid_scale_rows"))
+    }
+
     /// Makes sure the buffer a gathered projection copies its offsets into
     /// exists and holds `count` offsets.
     ///

@@ -528,3 +528,41 @@ fn a_scale_refuses_a_scalar_it_does_not_hold() {
         "a scalar of no bytes holds no value"
     );
 }
+
+/// A window of vectors is scaled row by row, each row by the sigmoid of its
+/// own gate, which is exactly what scaling every row on its own gives.
+#[test]
+fn every_row_of_a_window_is_scaled_by_its_own_gate() {
+    let b = CpuRefBackend::new();
+    let gates = [0.0f32, 2.0, -2.0];
+    let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let scalars = f32_buf(&b, &gates);
+    let x = f32_buf(&b, &values);
+    let mut out = b.alloc(6 * 4).unwrap();
+    b.sigmoid_scale_rows(&scalars, &x, 3, 2, &mut out).unwrap();
+
+    let got = read_f32(&b, &out);
+    let mut want = Vec::new();
+    for (row, gate) in gates.iter().enumerate() {
+        let one = f32_buf(&b, &[*gate]);
+        let row_x = f32_buf(&b, &values[row * 2..row * 2 + 2]);
+        let mut row_out = b.alloc(2 * 4).unwrap();
+        b.sigmoid_scale(&one, &row_x, 2, &mut row_out).unwrap();
+        want.extend(read_f32(&b, &row_out));
+    }
+    assert_eq!(got, want, "a row of the window is that row on its own");
+}
+
+/// A window that does not hold every row it is asked to scale is refused
+/// rather than read past its end.
+#[test]
+fn a_window_refuses_a_row_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let scalars = f32_buf(&b, &[0.0, 0.0]);
+    let x = f32_buf(&b, &[1.0, 2.0]);
+    let mut out = b.alloc(4 * 4).unwrap();
+    assert!(
+        b.sigmoid_scale_rows(&scalars, &x, 2, 2, &mut out).is_err(),
+        "two rows of two are asked of a window of two"
+    );
+}

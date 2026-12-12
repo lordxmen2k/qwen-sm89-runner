@@ -140,6 +140,7 @@ const KERNEL_NAMES: &[&str] = &[
     "split_q_gate",
     "gdn_gate_beta",
     "sigmoid_scale",
+    "sigmoid_scale_rows",
     "attention_cells_f32",
 ];
 
@@ -2663,6 +2664,58 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }
             .map(|_| ())
             .map_err(|e| KernelError::Backend(format!("launch sigmoid_scale len={len}: {e}")))
+    }
+
+    fn sigmoid_scale_rows(
+        &self,
+        scalars: &CudaBuf,
+        x: &CudaBuf,
+        rows: usize,
+        len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = rows.checked_mul(len).ok_or_else(|| {
+            KernelError::Backend("sigmoid_scale_rows rows * len overflows".into())
+        })?;
+        need(
+            scalars,
+            "sigmoid_scale_rows scalars",
+            byte_count(&[rows, 4], "sigmoid_scale_rows scalars")?,
+        )?;
+        need(
+            x,
+            "sigmoid_scale_rows x",
+            byte_count(&[total, 4], "sigmoid_scale_rows x")?,
+        )?;
+        need(
+            out,
+            "sigmoid_scale_rows out",
+            byte_count(&[total, 4], "sigmoid_scale_rows out")?,
+        )?;
+        if total == 0 {
+            return Ok(());
+        }
+
+        let rows_u32 = as_u32(rows, "sigmoid_scale_rows row count")?;
+        let len_u32 = as_u32(len, "sigmoid_scale_rows row length")?;
+        let total_u32 = as_u32(total, "sigmoid_scale_rows element count")?;
+        let f = self.func("sigmoid_scale_rows")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&scalars.data);
+        builder.arg(&x.data);
+        builder.arg(&rows_u32);
+        builder.arg(&len_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that scalars holds rows floats and that x
+        // and out hold rows * len floats each; one thread reads one scalar and
+        // one element of x and writes one element of out that no other thread
+        // touches, and the buffers are distinct allocations.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch sigmoid_scale_rows rows={rows} len={len}: {e}"
+            ))
+        })
     }
 
     fn attention_cells(

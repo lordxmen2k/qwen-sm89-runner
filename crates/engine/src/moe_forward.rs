@@ -611,6 +611,123 @@ pub(crate) fn moe_shared<B: Backend>(
     Ok(())
 }
 
+/// Whether the layer carries a shared expert.
+pub(crate) fn moe_has_shared(moe: &MoeTensors) -> bool {
+    moe.shared_gate_input.is_some()
+        && moe.shared_gate.is_some()
+        && moe.shared_up.is_some()
+        && moe.shared_down.is_some()
+}
+
+/// The shared expert of one layer for every token of a window.
+///
+/// The four projections read the weights of the shared expert once for the
+/// window instead of once for every token of it, and the gate of every token
+/// scales the row of that token. The arithmetic of a row is the arithmetic of
+/// [`moe_shared`] on one token, so a window and a token at a time agree to the
+/// last bit.
+///
+/// `x` holds `tokens * shape.hidden` floats and `out` holds as many, to which
+/// the function adds what the shared expert wrote. A
+/// layer with no shared expert writes nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_shared_window<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    residency: &mut Residency<B>,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    tokens: usize,
+    x: &B::Buf,
+    out: &mut B::Buf,
+    scratch: &mut WindowMoeScratch<B>,
+) -> Result<(), EngineError> {
+    let h = shape.hidden;
+    let (Some(gate_input), Some(gate), Some(up), Some(down)) = (
+        &moe.shared_gate_input,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+    ) else {
+        return Ok(());
+    };
+    let shared_width = index.get(gate)?.rows;
+    {
+        let meta = index.get(gate_input)?;
+        let host = host_bytes(model, index, gate_input)?;
+        let buf = residency.take(backend, gate_input, host)?;
+        backend.gemm(
+            meta.ty,
+            buf,
+            meta.rows,
+            meta.cols,
+            tokens,
+            x,
+            &mut scratch.shared_scalars,
+        )?;
+    }
+    {
+        let meta = index.get(gate)?;
+        let host = host_bytes(model, index, gate)?;
+        let buf = residency.take(backend, gate, host)?;
+        backend.gemm(
+            meta.ty,
+            buf,
+            meta.rows,
+            meta.cols,
+            tokens,
+            x,
+            &mut scratch.shared_gate,
+        )?;
+    }
+    {
+        let meta = index.get(up)?;
+        let host = host_bytes(model, index, up)?;
+        let buf = residency.take(backend, up, host)?;
+        backend.gemm(
+            meta.ty,
+            buf,
+            meta.rows,
+            meta.cols,
+            tokens,
+            x,
+            &mut scratch.shared_up,
+        )?;
+    }
+    backend.silu_mul(
+        &scratch.shared_gate,
+        &scratch.shared_up,
+        tokens * shared_width,
+        &mut scratch.shared_tmp,
+    )?;
+    {
+        let meta = index.get(down)?;
+        let host = host_bytes(model, index, down)?;
+        let buf = residency.take(backend, down, host)?;
+        backend.gemm(
+            meta.ty,
+            buf,
+            meta.rows,
+            meta.cols,
+            tokens,
+            &scratch.shared_tmp,
+            &mut scratch.shared_down,
+        )?;
+    }
+    backend.sigmoid_scale_rows(
+        &scratch.shared_scalars,
+        &scratch.shared_down,
+        tokens,
+        h,
+        &mut scratch.shared_out,
+    )?;
+    // The caller hands over the answer of the routed experts, which the shared
+    // expert adds to for every token of the window at once.
+    backend.axpy(1.0, &scratch.shared_out, out, tokens * h)?;
+    Ok(())
+}
+
 /// The buffers a mixture-of-experts layer needs to read a window of tokens.
 ///
 /// A window reads every expert its tokens route to once, so the buffers hold
@@ -629,6 +746,18 @@ pub(crate) struct WindowMoeScratch<B: Backend> {
     pub down: B::Buf,
     /// The routing weight of every pair, in the order of the slots.
     pub weights: B::Buf,
+    /// The gate of the shared expert for every token of the window.
+    pub shared_scalars: B::Buf,
+    /// The gate projection of the shared expert for every token.
+    pub shared_gate: B::Buf,
+    /// The up projection of the shared expert for every token.
+    pub shared_up: B::Buf,
+    /// The SwiGLU of the shared expert for every token.
+    pub shared_tmp: B::Buf,
+    /// The down projection of the shared expert for every token.
+    pub shared_down: B::Buf,
+    /// What the shared expert wrote for every token, scaled by its own gate.
+    pub shared_out: B::Buf,
     /// The down projections of the pairs of one token, and their weights, and
     /// the answer of that token.
     ///
@@ -658,6 +787,7 @@ impl<B: Backend> WindowMoeScratch<B> {
         let width = shape.width.max(1);
         let hidden = shape.hidden.max(1);
         let pairs = tokens.max(1).saturating_mul(used);
+        let shared = shape.shared_width.max(1);
         let mut zero = backend.alloc(hidden * 4)?;
         backend.upload(&mut zero, &f32_bytes(&vec![0.0f32; hidden]))?;
         Ok(WindowMoeScratch {
@@ -667,6 +797,12 @@ impl<B: Backend> WindowMoeScratch<B> {
             tmp: backend.alloc(pairs * width * 4)?,
             down: backend.alloc(pairs * hidden * 4)?,
             weights: backend.alloc(pairs * 4)?,
+            shared_scalars: backend.alloc(tokens.max(1) * 4)?,
+            shared_gate: backend.alloc(tokens.max(1) * shared.max(1) * 4)?,
+            shared_up: backend.alloc(tokens.max(1) * shared.max(1) * 4)?,
+            shared_tmp: backend.alloc(tokens.max(1) * shared.max(1) * 4)?,
+            shared_down: backend.alloc(tokens.max(1) * hidden * 4)?,
+            shared_out: backend.alloc(tokens.max(1) * hidden * 4)?,
             one_down: backend.alloc(used * hidden * 4)?,
             one_weights: backend.alloc(used * 4)?,
             one_out: backend.alloc(hidden * 4)?,

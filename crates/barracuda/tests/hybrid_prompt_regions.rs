@@ -1,0 +1,154 @@
+//! Where the time of a prompt read in windows goes, region by region.
+//!
+//! This is a measurement and not a check: the regions are printed and nothing
+//! is asserted about them. A measured run is slower than one that is not
+//! measured — every device region is made idle before it and waited for after
+//! it — so the numbers say what each region costs on its own and not what a
+//! prompt costs in the product.
+//!
+//! It is ignored because it needs the 35B of this machine and a free NVIDIA
+//! GPU:
+//!
+//! ```powershell
+//! cargo test --release -p barracuda --test hybrid_prompt_regions -- --ignored --nocapture
+//! ```
+//!
+//! | variable | default | meaning |
+//! |---|---|---|
+//! | `BARRACUDA_QWEN4EXP_MODEL` | the 35B of `G:\models\UD-IQ4_XS` | the model that is read |
+//! | `BARRACUDA_HYBRID_TOKENS` | `256` | the tokens of the prompt |
+//! | `BARRACUDA_HYBRID_WINDOW` | `64` | the tokens a window holds |
+//! | `BARRACUDA_PROFILE_BUDGET_MIB` | `9913` | the bytes of weights the device may hold |
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+
+use engine::qwen4exp_model::Qwen4ExpEngine;
+use gguf::GgufModel;
+use kernels::{Backend, CudaBackend};
+use model::qwen4exp::{validate, Qwen4ExpConfig};
+
+/// The card, which the tests of this file may only use one at a time.
+static CARD: Mutex<()> = Mutex::new(());
+
+fn card() -> MutexGuard<'static, ()> {
+    CARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn real_model() -> Option<PathBuf> {
+    for name in [
+        "BARRACUDA_QWEN4EXP_MODEL",
+        "BARRACUDA_REAL_MODEL",
+        "QWEN_SM89_REAL_MODEL",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            let path = PathBuf::from(value);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let path = PathBuf::from(r"G:\models\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    path.is_file().then_some(path)
+}
+
+fn number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+#[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
+fn the_regions_of_a_prompt_read_in_windows_are_measured() {
+    let Some(path) = real_model() else {
+        println!("no qwen4exp model on this machine: nothing was measured");
+        return;
+    };
+    let _card = card();
+    let tokens = number("BARRACUDA_HYBRID_TOKENS", 256);
+    let window = number("BARRACUDA_HYBRID_WINDOW", 64);
+    let budget_mib = number("BARRACUDA_PROFILE_BUDGET_MIB", 9913);
+    let ctx = tokens + 64;
+
+    let model = GgufModel::open(&path).expect("the model opens");
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).expect("the configuration");
+    let map = validate(&model, &cfg).expect("the tensor map");
+    let backend = CudaBackend::new().expect("the card opens");
+    let mut engine = Qwen4ExpEngine::with_weight_budget(
+        backend,
+        &model,
+        &cfg,
+        &map,
+        ctx,
+        budget_mib * 1024 * 1024,
+    )
+    .expect("the engine is built");
+    println!("model: {}", path.display());
+    println!(
+        "tokens: {tokens}, window: {window}, device budget: {budget_mib} MiB, recording: {}",
+        engine.capture_plan().name()
+    );
+
+    let vocab = cfg.vocab_size as u32;
+    let prompt: Vec<u32> = (0..tokens as u32)
+        .map(|t| 100 + (t * 7) % (vocab - 100).max(1))
+        .collect();
+
+    // A first reading of the prompt, so that what is measured is not the page
+    // cache of the file and the first upload of every weight.
+    engine
+        .forward_prompt(&prompt, 0)
+        .expect("the warm-up reads");
+    engine.reset();
+
+    engine.set_region_timing(true);
+    engine.reset_stats();
+    let start = Instant::now();
+    engine
+        .forward_prompt(&prompt, 0)
+        .expect("the prompt is read");
+    let wall = start.elapsed();
+    // The times are read before the timer is stopped: stopping it forgets them.
+    let regions = engine.region_times();
+    engine.set_region_timing(false);
+    let measured: u64 = regions.iter().map(|(_, _, nanos)| *nanos).sum();
+    println!(
+        "the measured prompt took {:.3} s of wall time and {:.3} s inside the regions",
+        wall.as_secs_f64(),
+        measured as f64 / 1e9
+    );
+    println!("region | calls | total ms | ms a call | share");
+    for (name, calls, nanos) in &regions {
+        let total = *nanos as f64 / 1e6;
+        let each = total / (*calls).max(1) as f64;
+        let share = if measured == 0 {
+            0.0
+        } else {
+            100.0 * *nanos as f64 / measured as f64
+        };
+        println!("{name} | {calls} | {total:.1} | {each:.3} | {share:.1}%");
+    }
+    println!("the prompt is {tokens} tokens in windows of {window}");
+
+    // What the device was asked to do for the whole prompt, whatever the
+    // regions measured: a launch the regions do not name is still a launch.
+    if let Some(stats) = engine.stats() {
+        println!(
+            "\nuploads: {} MiB, downloads: {} MiB in {:.1} ms, launches: {}",
+            stats.upload_bytes / (1024 * 1024),
+            stats.download_bytes / (1024 * 1024),
+            stats.download_nanos as f64 / 1e6,
+            stats.launches
+        );
+    }
+    if let Some(mut names) = engine.backend().launch_histogram() {
+        names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        println!("kernel | launches | per token");
+        for (name, count) in &names {
+            println!("{name} | {count} | {:.1}", *count as f64 / tokens as f64);
+        }
+    }
+}
