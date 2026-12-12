@@ -31,7 +31,7 @@ use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4Exp
 use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
 use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, TAIL};
-use crate::moe_forward::{moe_compute, moe_fetch, moe_prepare, moe_router, ExpertUse, MoeScratch, MoeShape};
+use crate::moe_forward::{moe_compute, moe_fetch, moe_prepare, moe_router, moe_shared, moe_window_compute, moe_window_fetch, moe_window_router, moe_window_routes, window_pairs, ExpertUse, MoeScratch, MoeShape, WindowMoeScratch};
 use crate::qwen4exp::{hc_combine, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
@@ -207,6 +207,17 @@ const KV_MIN_ROWS: usize = 256;
 /// fewer experts again and answers a stop later.
 pub const PROMPT_WINDOW: usize = 64;
 
+/// What a window of tokens and a single token exchange, row by row.
+#[derive(Debug, Clone, Copy)]
+enum Exchange {
+    /// The collapsed stream a block reads.
+    Mixed,
+    /// The scatter weights of the hyper-connection combine.
+    Inject,
+    /// What a block wrote.
+    Block,
+}
+
 /// The buffers a window of tokens is read with.
 ///
 /// A prompt is read layer by layer rather than token by token: the wide
@@ -216,7 +227,18 @@ struct Window<B: Backend> {
     /// The wide residual of every token of the window, one after the other:
     /// `tokens` rows of `hc * embedding_length` floats.
     residual: B::Buf,
-    /// How many tokens the buffer holds.
+    /// The collapsed stream every token's block reads: `tokens` rows of
+    /// `embedding_length` floats.
+    mixed: B::Buf,
+    /// The scatter weights of every token: `tokens` rows of `hc` floats.
+    inject: B::Buf,
+    /// What the mixture-of-experts layer writes for every token.
+    block: B::Buf,
+    /// One score per expert, for every token of the window.
+    router: B::Buf,
+    /// The buffers the mixture-of-experts layer reads the window with.
+    moe: WindowMoeScratch<B>,
+    /// How many tokens the buffers hold.
     tokens: usize,
 }
 
@@ -329,6 +351,10 @@ pub struct Qwen4ExpEngine<B: Backend> {
     window: Option<Window<B>>,
     /// How many tokens of a prompt are read together.
     prompt_window: usize,
+    /// How many experts the mixture-of-experts layers have asked the device
+    /// for: once for every token that chose one, or once for every expert of a
+    /// window that chose one.
+    expert_reads: usize,
 }
 
 /// The tensors of one layer that a forward pass moves onto the device one at a
@@ -831,6 +857,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             expert_use: None,
             window: None,
             prompt_window: PROMPT_WINDOW,
+            expert_reads: 0,
         })
     }
 
@@ -1003,6 +1030,15 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// tokens asks for. A window of zero is read as one.
     pub fn set_prompt_window(&mut self, window: usize) {
         self.prompt_window = window.max(1);
+    }
+
+    /// How many experts the mixture-of-experts layers have asked the device for
+    /// since the engine was built.
+    ///
+    /// A path that reads one token at a time asks for an expert once for every
+    /// token that chose it; a window asks for every expert of the window once.
+    pub fn expert_reads(&self) -> usize {
+        self.expert_reads
     }
 
     /// Runs `work`, measuring it as a host region: the time it takes, whatever
@@ -1213,32 +1249,171 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let layers = self.cfg.trunk_layers;
         for i in 0..layers {
             let layer = self.map.layers[i].clone();
+            if tokens.len() == 1 {
+                // One token is the path of a single token, recordings and all.
+                self.stage_in(0)?;
+                self.layer_of_token(i, &layer, start, base)?;
+                self.stage_out(0)?;
+                continue;
+            }
+            // The part of a layer that still reads one token at a time: the
+            // mixers, the attention and the n-gram embedding. What it leaves for
+            // every token is kept in the window, so the experts of the whole
+            // window can be read together.
             for offset in 0..tokens.len() {
                 self.stage_in(offset)?;
-                self.layer_of_token(i, &layer, start + offset, base + offset)?;
+                self.layer_until_tail(i, &layer, start + offset, base + offset)?;
                 self.stage_out(offset)?;
+                self.to_window(Exchange::Mixed, offset)?;
+                self.to_window(Exchange::Inject, offset)?;
             }
+            self.window_tail(i, &layer, tokens.len())?;
+        }
+        Ok(())
+    }
+
+    /// The mixture of experts of one layer, for every token of the window, and
+    /// the scatter of what they wrote back into the streams.
+    ///
+    /// Every expert the window routes to is read once, for all the tokens that
+    /// chose it. That is what a window saves in this layer: a path that reads
+    /// one token at a time asks the device for an expert once for every token
+    /// that chose it.
+    fn window_tail(
+        &mut self,
+        i: usize,
+        layer: &Qwen4ExpLayer,
+        tokens: usize,
+    ) -> Result<(), EngineError> {
+        let shape = MoeShape {
+            experts: self.cfg.expert_count,
+            used: self.cfg.expert_used_count,
+            width: self.cfg.expert_ffn_length,
+            hidden: self.cfg.embedding_length,
+            shared_width: self.cfg.shared_expert_ffn_length,
+        };
+        let missing =
+            || EngineError::MissingTensor("the window of a prompt is not there".to_owned());
+
+        // The routing of the whole window: one launch over the weights of the
+        // router, and one copy back of the scores of every token.
+        let routes = {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            moe_window_router(
+                &self.backend,
+                &self.model,
+                &self.index,
+                &mut self.residency,
+                &layer.moe,
+                &shape,
+                tokens,
+                &window.mixed,
+                &mut window.router,
+            )?;
+            moe_window_routes(
+                &self.backend,
+                &shape,
+                self.cfg.expert_weights_scale,
+                tokens,
+                window.tokens,
+                &window.router,
+            )?
+        };
+        let pairs = window_pairs(&routes);
+        if let Some(record) = self.expert_use.as_mut() {
+            for route in &routes {
+                record.record(i, &route.experts);
+            }
+        }
+        self.expert_reads += pairs.experts.len();
+
+        // The experts of the window, each of them once, and the products that
+        // read them: the activation of a token against every expert it routes
+        // to, in one pass over the weights of that expert.
+        {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            moe_window_fetch(
+                &self.backend,
+                &self.model,
+                &self.index,
+                &mut self.experts,
+                i,
+                &layer.moe,
+                &pairs,
+                &mut window.moe,
+            )?;
+            moe_window_compute(
+                &self.backend,
+                &self.index,
+                &self.experts,
+                &layer.moe,
+                &shape,
+                &pairs,
+                tokens,
+                &window.mixed,
+                &mut window.block,
+                &mut window.moe,
+            )?;
+        }
+
+        // The shared expert runs for every token, and so does the scatter of
+        // what the layer wrote back into the streams: both read one token.
+        for offset in 0..tokens {
+            self.to_scratch(Exchange::Mixed, offset)?;
+            self.to_scratch(Exchange::Block, offset)?;
+            self.to_scratch(Exchange::Inject, offset)?;
+            let accumulated = pairs.count_of[offset] > 0;
+            moe_shared(
+                &self.backend,
+                &self.model,
+                &self.index,
+                &mut self.residency,
+                &layer.moe,
+                &shape,
+                &self.scratch.mixed,
+                &mut self.scratch.block,
+                accumulated,
+                &mut self.moe,
+            )?;
+            self.stage_in(offset)?;
+            self.scatter()?;
+            self.stage_out(offset)?;
         }
         Ok(())
     }
 
     /// Makes the window able to hold `tokens` tokens.
     ///
-    /// The buffer is asked for rather than taken, and it is replaced rather than
-    /// grown: nothing that was recorded points into it, because the moves
-    /// between the window and the buffers of a single token are not part of any
-    /// recording.
+    /// The buffers are asked for rather than taken, and they are replaced
+    /// rather than grown: nothing that was recorded points into them, because
+    /// the moves between the window and the buffers of a single token are not
+    /// part of any recording.
     fn ensure_window(&mut self, tokens: usize) -> Result<(), EngineError> {
         let held = self.window.as_ref().map_or(0, |window| window.tokens);
         if held >= tokens {
             return Ok(());
         }
-        let hc_dim = self.cfg.hc_dim();
-        let buffer = self.backend.alloc(tokens * hc_dim * 4)?;
-        self.window = Some(Window {
-            residual: buffer,
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        let hc_dim = hc * h;
+        let shape = MoeShape {
+            experts: self.cfg.expert_count,
+            used: self.cfg.expert_used_count,
+            width: self.cfg.expert_ffn_length,
+            hidden: h,
+            shared_width: self.cfg.shared_expert_ffn_length,
+        };
+        let moe = WindowMoeScratch::new(&self.backend, &shape, tokens)?;
+        let window = Window {
+            residual: self.backend.alloc(tokens * hc_dim * 4)?,
+            mixed: self.backend.alloc(tokens * h * 4)?,
+            inject: self.backend.alloc(tokens * hc * 4)?,
+            block: self.backend.alloc(tokens * h * 4)?,
+            router: self.backend.alloc(tokens * shape.experts.max(1) * 4)?,
+            moe,
             tokens,
-        });
+        };
+        self.window = Some(window);
         Ok(())
     }
 
@@ -1297,6 +1472,65 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 row * hc_dim + stream * h,
                 h,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Moves what a single token left in `scratch` into row `row` of the
+    /// window.
+    fn to_window(&mut self, which: Exchange, row: usize) -> Result<(), EngineError> {
+        let h = self.cfg.embedding_length;
+        let hc = self.cfg.hc_count;
+        let Some(window) = self.window.as_mut() else {
+            return Err(EngineError::MissingTensor(
+                "the window of a prompt is not there".to_owned(),
+            ));
+        };
+        match which {
+            Exchange::Mixed => {
+                self.backend
+                    .copy_range(&self.scratch.mixed, 0, &mut window.mixed, row * h, h)?
+            }
+            Exchange::Inject => self.backend.copy_range(
+                &self.scratch.inject,
+                0,
+                &mut window.inject,
+                row * hc,
+                hc,
+            )?,
+            Exchange::Block => {
+                self.backend
+                    .copy_range(&self.scratch.block, 0, &mut window.block, row * h, h)?
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves row `row` of the window into the buffer a single token reads.
+    fn to_scratch(&mut self, which: Exchange, row: usize) -> Result<(), EngineError> {
+        let h = self.cfg.embedding_length;
+        let hc = self.cfg.hc_count;
+        let Some(window) = self.window.as_mut() else {
+            return Err(EngineError::MissingTensor(
+                "the window of a prompt is not there".to_owned(),
+            ));
+        };
+        match which {
+            Exchange::Mixed => {
+                self.backend
+                    .copy_range(&window.mixed, row * h, &mut self.scratch.mixed, 0, h)?
+            }
+            Exchange::Inject => self.backend.copy_range(
+                &window.inject,
+                row * hc,
+                &mut self.scratch.inject,
+                0,
+                hc,
+            )?,
+            Exchange::Block => {
+                self.backend
+                    .copy_range(&window.block, row * h, &mut self.scratch.block, 0, h)?
+            }
         }
         Ok(())
     }
@@ -1387,6 +1621,25 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         pos: usize,
         at: usize,
     ) -> Result<(), EngineError> {
+        self.layer_until_tail(i, layer, pos, at)?;
+        self.layer_tail(i, layer)?;
+        Ok(())
+    }
+
+    /// One layer of the trunk up to the mixture of experts, for the token at
+    /// `pos`, which is the token at place `at` of the sequence.
+    ///
+    /// The wide residual of the token is in `scratch.residual` when this is
+    /// called and when it returns. The collapsed stream the experts read is
+    /// left in `scratch.mixed`, and the scatter weights of the experts in
+    /// `scratch.inject`.
+    fn layer_until_tail(
+        &mut self,
+        i: usize,
+        layer: &Qwen4ExpLayer,
+        pos: usize,
+        at: usize,
+    ) -> Result<(), EngineError> {
         if let Some(ple) = &layer.ple {
             self.timed_host("ple", |engine| engine.ple(i, ple, at))?;
         }
@@ -1471,6 +1724,17 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             },
         )?;
 
+        Ok(())
+    }
+
+    /// The mixture of experts of one layer, and the scatter of its output, for
+    /// the token whose collapsed stream is in `scratch.mixed`.
+    ///
+    /// The wide residual of the token is in `scratch.residual` when this is
+    /// called and when it returns. The routing of the token and the experts it
+    /// needs are asked for here, which is why this is the part of a layer a
+    /// window of tokens reads together.
+    fn layer_tail(&mut self, i: usize, layer: &Qwen4ExpLayer) -> Result<(), EngineError> {
         // The experts the token routed to, and the scatter of their output.
         let shape = MoeShape {
             experts: self.cfg.expert_count,
@@ -1771,6 +2035,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             )
         })?;
         let used = route.experts.len();
+        self.expert_reads += used;
         if let Some(record) = self.expert_use.as_mut() {
             record.record(index_of_layer, &route.experts);
         }

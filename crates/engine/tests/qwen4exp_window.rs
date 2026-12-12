@@ -218,6 +218,53 @@ fn a_token_outside_the_vocabulary_is_refused_by_a_window() {
 }
 
 #[test]
+fn a_window_reads_every_expert_of_its_tokens_once() {
+    let ctx = 64;
+    let (_keep, model, cfg, map) = fixture(11);
+
+    // What a window is for: the mixture-of-experts layer of a window reads every
+    // expert its tokens route to once, where the path that reads one token at a
+    // time reads each of them once for every token that chose it. The record of
+    // what a run read says what that is worth, and the engine counts what it
+    // really asked the device for: the two have to be the same number.
+    let mut reads = Vec::new();
+    for window in [1usize, 4, 16] {
+        let mut engine = engine(&model, &cfg, &map, ctx, window);
+        engine.record_expert_use(true);
+        engine.forward_prompt(&TOKENS, 0).expect("the prompt");
+
+        let record = engine.expert_use().expect("the record");
+        let (one_at_a_time, distinct) = record.window_reads(window);
+        assert_eq!(
+            engine.expert_reads(),
+            distinct,
+            "a window of {window} tokens read {} experts and the routing of the \
+             prompt asks for {distinct} distinct ones",
+            engine.expert_reads()
+        );
+        assert!(
+            distinct <= one_at_a_time,
+            "a window never reads more experts than the tokens would one at a time"
+        );
+        reads.push((window, engine.expert_reads(), one_at_a_time));
+    }
+
+    // A window of one token is the path that reads one token at a time: it reads
+    // an expert once for every token that chose it.
+    assert_eq!(
+        reads[0].1, reads[0].2,
+        "a window of one token reads every expert of every token"
+    );
+    // And a larger window reads fewer, because tokens of a window share experts.
+    assert!(
+        reads[1].1 < reads[0].1,
+        "a window of four tokens read {} experts and one token at a time read {}",
+        reads[1].1,
+        reads[0].1
+    );
+}
+
+#[test]
 fn the_experts_of_a_window_are_recorded_in_the_order_of_its_tokens() {
     let ctx = 64;
     let (_keep, model, cfg, map) = fixture(11);

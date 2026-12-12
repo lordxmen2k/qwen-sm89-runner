@@ -11,12 +11,15 @@
 //! The function reads the input activation from `x` and leaves the whole
 //! feed-forward in `out`; the caller adds it to its own residual.
 
+use std::collections::HashMap;
+
 use gguf::GgufModel;
 use kernels::Backend;
 use model::MoeTensors;
 
 use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
+use crate::moe::Route;
 use crate::residency::Residency;
 use crate::{expert_layout, expert_slice, f32_bytes, host_bytes, WeightIndex};
 
@@ -113,6 +116,90 @@ fn check_shape(shape: &MoeShape) -> Result<(), EngineError> {
         )));
     }
     Ok(())
+}
+
+/// The pairs of a token and an expert, for a window of tokens.
+///
+/// A layer that reads several tokens at once asks the device for the gate, the
+/// up and the down projection of every expert against every token routed to it.
+/// The device names a pair by the row of the activation and of the answer it
+/// belongs to, so every pair has a slot of its own: a token that uses two
+/// experts has two slots, and the activation of the token is copied into each.
+/// The slots are given out token by token, so the pairs of a token are one after
+/// the other; the groups are by expert, so the pairs of an expert are one after
+/// the other too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowPairs {
+    /// The experts the window reads, each once, in the order they were met.
+    pub experts: Vec<usize>,
+    /// Where the pairs of every expert start in `slots`; one entry more than
+    /// `experts`, the first of them zero.
+    pub starts: Vec<u32>,
+    /// The slot of every pair, grouped by expert.
+    pub slots: Vec<u32>,
+    /// For every slot, the token it belongs to.
+    pub token_of: Vec<u32>,
+    /// For every slot, the weight the router gave that expert for that token.
+    pub weight_of: Vec<f32>,
+    /// For every token, the first slot of its pairs. A token that routes
+    /// nowhere starts where the next one does.
+    pub first_of: Vec<u32>,
+    /// For every token, how many pairs it has.
+    pub count_of: Vec<u32>,
+}
+
+/// The pairs of the routings of a window of tokens.
+///
+/// The order of the experts is the order they were met, and the order of the
+/// pairs inside a group is the order of the slots, so the same routings always
+/// give the same pairs: a window that read its experts in another order would
+/// give the same answers, and a reader of this list would not be able to tell
+/// one run from the next.
+pub fn window_pairs(routes: &[Route]) -> WindowPairs {
+    let mut token_of: Vec<u32> = Vec::new();
+    let mut weight_of: Vec<f32> = Vec::new();
+    let mut expert_of: Vec<usize> = Vec::new();
+    let mut first_of: Vec<u32> = Vec::with_capacity(routes.len());
+    let mut count_of: Vec<u32> = Vec::with_capacity(routes.len());
+    for (token, route) in routes.iter().enumerate() {
+        first_of.push(token_of.len() as u32);
+        count_of.push(route.experts.len() as u32);
+        for (expert, weight) in route.experts.iter().zip(route.weights.iter()) {
+            token_of.push(token as u32);
+            weight_of.push(*weight);
+            expert_of.push(*expert);
+        }
+    }
+
+    let mut experts: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    let mut place: HashMap<usize, usize> = HashMap::new();
+    for (slot, expert) in expert_of.iter().enumerate() {
+        let at = *place.entry(*expert).or_insert_with(|| {
+            experts.push(*expert);
+            groups.push(Vec::new());
+            experts.len() - 1
+        });
+        groups[at].push(slot as u32);
+    }
+
+    let mut starts: Vec<u32> = Vec::with_capacity(experts.len() + 1);
+    let mut slots: Vec<u32> = Vec::with_capacity(token_of.len());
+    starts.push(0);
+    for group in &groups {
+        slots.extend_from_slice(group);
+        starts.push(slots.len() as u32);
+    }
+
+    WindowPairs {
+        experts,
+        starts,
+        slots,
+        token_of,
+        weight_of,
+        first_of,
+        count_of,
+    }
 }
 
 /// The router of one mixture-of-experts layer: one score per expert, left on
@@ -432,8 +519,33 @@ pub(crate) fn moe_compute<B: Backend>(
         out,
     )?;
     let accumulated = used_count > 0;
+    moe_shared(
+        backend, model, index, residency, moe, shape, x, out, accumulated, scratch,
+    )
+}
 
-    // The shared expert, when the model has one, runs for every token.
+/// The shared expert of one layer, when the model has one: it runs for every
+/// token, and its output is scaled by the sigmoid of its own gate.
+///
+/// `x` holds `shape.hidden` floats and `out` receives `shape.hidden` floats.
+/// `accumulated` says whether the routed experts already wrote something into
+/// `out`, which is what decides whether the shared expert adds to it or
+/// replaces it. A layer with no shared expert leaves `out` alone, and zeroes it
+/// when nothing else wrote it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_shared<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    residency: &mut Residency<B>,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    x: &B::Buf,
+    out: &mut B::Buf,
+    accumulated: bool,
+    scratch: &mut MoeScratch<B>,
+) -> Result<(), EngineError> {
+    let h = shape.hidden;
     if let (Some(gate_input), Some(gate), Some(up), Some(down)) = (
         &moe.shared_gate_input,
         &moe.shared_gate,
@@ -496,5 +608,290 @@ pub(crate) fn moe_compute<B: Backend>(
         backend.scale(0.0, x, h, out)?;
     }
 
+    Ok(())
+}
+
+/// The buffers a mixture-of-experts layer needs to read a window of tokens.
+///
+/// A window reads every expert its tokens route to once, so the buffers hold
+/// one row per pair of a token and an expert rather than one row per expert of
+/// a single token.
+pub(crate) struct WindowMoeScratch<B: Backend> {
+    /// The activation of every pair: the activation of its token, copied.
+    pub pair_x: B::Buf,
+    /// The gate projection of every pair.
+    pub gate: B::Buf,
+    /// The up projection of every pair.
+    pub up: B::Buf,
+    /// The SwiGLU of every pair.
+    pub tmp: B::Buf,
+    /// The down projection of every pair.
+    pub down: B::Buf,
+    /// The routing weight of every pair, in the order of the slots.
+    pub weights: B::Buf,
+    /// The down projections of the pairs of one token, and their weights, and
+    /// the answer of that token.
+    ///
+    /// The weighted sum reads a list from the start of a buffer, so the pairs
+    /// of a token are gathered into one before it runs.
+    pub one_down: B::Buf,
+    pub one_weights: B::Buf,
+    pub one_out: B::Buf,
+    /// Zeros, for a token that routed nowhere.
+    pub zero: B::Buf,
+    /// Where the gate projection of every expert of the window lies in the slab.
+    pub gate_offsets: Vec<u64>,
+    /// Where the up projection of every expert of the window lies in the slab.
+    pub up_offsets: Vec<u64>,
+    /// Where the down projection of every expert of the window lies in the slab.
+    pub down_offsets: Vec<u64>,
+}
+
+impl<B: Backend> WindowMoeScratch<B> {
+    /// Allocates the buffers of a window of `tokens` tokens of this shape.
+    pub(crate) fn new(
+        backend: &B,
+        shape: &MoeShape,
+        tokens: usize,
+    ) -> Result<WindowMoeScratch<B>, EngineError> {
+        let used = shape.used.max(1);
+        let width = shape.width.max(1);
+        let hidden = shape.hidden.max(1);
+        let pairs = tokens.max(1).saturating_mul(used);
+        let mut zero = backend.alloc(hidden * 4)?;
+        backend.upload(&mut zero, &f32_bytes(&vec![0.0f32; hidden]))?;
+        Ok(WindowMoeScratch {
+            pair_x: backend.alloc(pairs * hidden * 4)?,
+            gate: backend.alloc(pairs * width * 4)?,
+            up: backend.alloc(pairs * width * 4)?,
+            tmp: backend.alloc(pairs * width * 4)?,
+            down: backend.alloc(pairs * hidden * 4)?,
+            weights: backend.alloc(pairs * 4)?,
+            one_down: backend.alloc(used * hidden * 4)?,
+            one_weights: backend.alloc(used * 4)?,
+            one_out: backend.alloc(hidden * 4)?,
+            zero,
+            gate_offsets: vec![0u64; pairs],
+            up_offsets: vec![0u64; pairs],
+            down_offsets: vec![0u64; pairs],
+        })
+    }
+}
+
+/// The router of one layer for every token of a window: `tokens` rows of one
+/// score per expert, left on the device.
+///
+/// The weights are read once for the whole window instead of once for every
+/// token of it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_window_router<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    residency: &mut Residency<B>,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    tokens: usize,
+    x: &B::Buf,
+    out: &mut B::Buf,
+) -> Result<(), EngineError> {
+    check_shape(shape)?;
+    let meta = index.get(&moe.router)?;
+    let host = host_bytes(model, index, &moe.router)?;
+    let buf = residency.take(backend, &moe.router, host)?;
+    backend.gemm(meta.ty, buf, meta.rows, meta.cols, tokens, x, out)?;
+    Ok(())
+}
+
+/// The routing of every token of a window, from the scores the router left on
+/// the device.
+///
+/// `scores` holds `rows` rows of `shape.experts` scores and the first `tokens`
+/// of them are routed: a window whose last chunk is shorter than the buffer it
+/// was given reads the whole buffer and keeps the rows it needs.
+pub(crate) fn moe_window_routes<B: Backend>(
+    backend: &B,
+    shape: &MoeShape,
+    weights_scale: f32,
+    tokens: usize,
+    rows: usize,
+    scores: &B::Buf,
+) -> Result<Vec<Route>, EngineError> {
+    check_shape(shape)?;
+    let rows = rows.max(tokens);
+    let mut raw = vec![0u8; rows * shape.experts * 4];
+    {
+        let _site = kernels::DownloadScope::new("moe.router");
+        backend.download(scores, &mut raw)?;
+    }
+    let floats: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Ok(floats
+        .chunks_exact(shape.experts)
+        .take(tokens)
+        .map(|row| crate::moe::route(row, shape.used, weights_scale))
+        .collect())
+}
+
+/// Puts on the device every expert a window of tokens routes to, once each.
+///
+/// The routing of a token picks a few experts of a layer, and the tokens of a
+/// window pick the same experts again and again: reading the window together
+/// asks the device for each of them once, where reading the tokens one at a
+/// time asks for each of them once for every token that chose it. That is the
+/// whole of what a window saves in a mixture-of-experts layer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_window_fetch<B: Backend>(
+    backend: &B,
+    model: &GgufModel,
+    index: &WeightIndex,
+    cache: &mut ExpertCache<B>,
+    layer: usize,
+    moe: &MoeTensors,
+    pairs: &WindowPairs,
+    scratch: &mut WindowMoeScratch<B>,
+) -> Result<(), EngineError> {
+    let gate_meta = index.get(&moe.gate_experts)?;
+    let up_meta = index.get(&moe.up_experts)?;
+    let down_meta = index.get(&moe.down_experts)?;
+    let layout = expert_layout(&gate_meta, &up_meta, &down_meta, moe)?;
+    let gate_bytes = gate_meta.expert_bytes()?;
+    let up_bytes = up_meta.expert_bytes()?;
+    let down_bytes = down_meta.expert_bytes()?;
+
+    let gate_host = host_bytes(model, index, &moe.gate_experts)?;
+    let up_host = host_bytes(model, index, &moe.up_experts)?;
+    let down_host = host_bytes(model, index, &moe.down_experts)?;
+
+    if pairs.experts.len() > scratch.gate_offsets.len() {
+        return Err(EngineError::UnsupportedShape(format!(
+            "the window of layer {layer} routed to {} experts and the layer was built for {}",
+            pairs.experts.len(),
+            scratch.gate_offsets.len()
+        )));
+    }
+    for (at, expert) in pairs.experts.iter().enumerate() {
+        let gate = expert_slice(gate_host, *expert, gate_bytes, &moe.gate_experts)?;
+        let up = expert_slice(up_host, *expert, up_bytes, &moe.up_experts)?;
+        let down = expert_slice(down_host, *expert, down_bytes, &moe.down_experts)?;
+
+        let slot = cache.take(backend, layer, *expert, layout.total, |buf, at| {
+            backend.upload_at(buf, at + layout.gate, gate)?;
+            backend.upload_at(buf, at + layout.up, up)?;
+            backend.upload_at(buf, at + layout.down, down)?;
+            Ok(())
+        })?;
+        scratch.gate_offsets[at] = (slot + layout.gate) as u64;
+        scratch.up_offsets[at] = (slot + layout.up) as u64;
+        scratch.down_offsets[at] = (slot + layout.down) as u64;
+    }
+    // The weight of every pair, in the order of the slots. An upload writes the
+    // whole buffer, and the buffer is larger than the pairs of a last chunk
+    // that is shorter than the window, so the list is padded to its size.
+    let mut weights = pairs.weight_of.clone();
+    weights.resize(scratch.gate_offsets.len(), 0.0);
+    backend.upload_into(&mut scratch.weights, &f32_bytes(&weights))?;
+    Ok(())
+}
+
+/// The feed-forward of the experts a window of tokens routed to.
+///
+/// `x` holds `shape.hidden` floats per token and `out` receives `shape.hidden`
+/// floats per token. Every expert of the window is read once for all the tokens
+/// routed to it, so a row of the answer is the same sum, in the same order, as
+/// the gathered product of a single token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_window_compute<B: Backend>(
+    backend: &B,
+    index: &WeightIndex,
+    cache: &ExpertCache<B>,
+    moe: &MoeTensors,
+    shape: &MoeShape,
+    pairs: &WindowPairs,
+    tokens: usize,
+    x: &B::Buf,
+    out: &mut B::Buf,
+    scratch: &mut WindowMoeScratch<B>,
+) -> Result<(), EngineError> {
+    let h = shape.hidden;
+    let gate_meta = index.get(&moe.gate_experts)?;
+    let up_meta = index.get(&moe.up_experts)?;
+    let down_meta = index.get(&moe.down_experts)?;
+    let slab = cache.slab().ok_or_else(|| {
+        EngineError::MissingTensor("the slab of the experts is not there".to_string())
+    })?;
+
+    // The activation of a pair is the activation of its token, and a token
+    // that uses several experts has one row per expert.
+    for (slot, token) in pairs.token_of.iter().enumerate() {
+        backend.copy_range(x, *token as usize * h, &mut scratch.pair_x, slot * h, h)?;
+    }
+
+    let count = pairs.experts.len();
+    let used = pairs.token_of.len();
+    backend.gemm_gather(
+        gate_meta.ty,
+        slab,
+        &scratch.gate_offsets[..count],
+        shape.width,
+        h,
+        count,
+        &pairs.starts,
+        &pairs.slots,
+        &scratch.pair_x,
+        &mut scratch.gate,
+    )?;
+    backend.gemm_gather(
+        up_meta.ty,
+        slab,
+        &scratch.up_offsets[..count],
+        shape.width,
+        h,
+        count,
+        &pairs.starts,
+        &pairs.slots,
+        &scratch.pair_x,
+        &mut scratch.up,
+    )?;
+    backend.silu_mul(
+        &scratch.gate,
+        &scratch.up,
+        used * shape.width,
+        &mut scratch.tmp,
+    )?;
+    backend.gemm_gather(
+        down_meta.ty,
+        slab,
+        &scratch.down_offsets[..count],
+        h,
+        shape.width,
+        count,
+        &pairs.starts,
+        &pairs.slots,
+        &scratch.tmp,
+        &mut scratch.down,
+    )?;
+
+    // The answer of a token is the weighted sum of the pairs of that token.
+    for token in 0..tokens {
+        let first = pairs.first_of[token] as usize;
+        let n = pairs.count_of[token] as usize;
+        if n == 0 {
+            backend.copy_range(&scratch.zero, 0, out, token * h, h)?;
+            continue;
+        }
+        backend.copy_range(&scratch.down, first * h, &mut scratch.one_down, 0, n * h)?;
+        backend.copy_range(&scratch.weights, first, &mut scratch.one_weights, 0, n)?;
+        backend.weighted_sum(
+            &scratch.one_down,
+            &scratch.one_weights,
+            h,
+            n,
+            &mut scratch.one_out,
+        )?;
+        backend.copy_range(&scratch.one_out, 0, out, token * h, h)?;
+    }
     Ok(())
 }
