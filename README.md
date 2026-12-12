@@ -18,7 +18,7 @@ Copyright (c) 2026 Tico Internet LLC. Licensed under the Apache License, 2.0.
 | Windows 11, x64 | the product is Windows-only |
 | Rust `stable-x86_64-pc-windows-msvc` | pinned by `rust-toolchain.toml`; do not override it |
 | An NVIDIA GPU and its driver | the measured path runs on CUDA. Without a card the CPU reference backend still runs, far slower |
-| A GGUF model this build runs | dense `qwen3`. Anything else is detected and refused with the reason |
+| A GGUF model this build runs | attention plus a feed-forward, dense or a mixture of experts, and the `qwen4exp` hybrid. Anything else is detected and refused with the reason |
 
 The built-in default model is `unsloth/Qwen3-0.6B-GGUF:Qwen3-0.6B-IQ4_XS.gguf`.
 
@@ -162,10 +162,13 @@ together. A repository that is private or gated needs a token: see
 [The Hugging Face token](#the-hugging-face-token).
 
 This build runs any model whose blocks are attention plus a feed-forward —
-dense or a mixture of experts — whatever its architecture calls itself, and
-whose tensors use `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
-`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL` or
-`IQ4_XS`. What decides
+dense or a mixture of experts — whatever its architecture calls itself, and the
+`qwen4exp` hybrid, whose hyper-connection mixers feed a mixture-of-experts
+feed-forward and whose token mixer is attention or linear, with an indexer on
+its attention layers and an n-gram embedding on the layer that carries one.
+Either way the tensors must use `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`,
+`Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`,
+`IQ4_NL` or `IQ4_XS`. What decides
 whether a model runs is the tensor roles it carries, not the name in its
 metadata: a model is detected from the header of its file and refused before
 anything is opened, planned or moved onto the card, with the reason — what the
@@ -181,13 +184,17 @@ tensor that is not a whole number of blocks is refused for that.
 The one thing the tensors cannot say is how the queries and keys are rotated,
 because llama.cpp decides that from the name of the architecture. This build
 holds that table: it runs the **normal** convention (consecutive pairs, as
-`llama`, `deepseek` and `granite` use) and the **NeoX** convention (pairs half
-the rotary width apart, as `qwen3`, `gptneox` and `gemma` use), and it scales
-the rotation linearly and by the attention factor when a model asks for it. A
-model whose architecture needs a convention this build does not implement —
-the multi-modal `IMROPE` and `MROPE`, or none at all — is refused by name, and
-so is a model that asks for YaRN or LongRoPE scaling, and an architecture this
-build has never heard of. Guessing would give wrong tokens and no error.
+`llama`, `deepseek` and `granite` use), the **NeoX** convention (pairs half
+the rotary width apart, as `qwen3`, `gptneox` and `gemma` use) and, for text
+tokens alone, the interleaved multi-modal **IMROPE** convention that `qwen4exp`
+asks for — a text token carries the position of the sequence on the first three
+axes and zero on the fourth, so the sections of those three axes rotate by the
+position of the token and the fourth does not rotate at all. It scales the
+rotation linearly and by the attention factor when a model asks for it. A model
+whose architecture needs a convention this build does not implement — `MROPE`,
+or none at all — is refused by name, and so is a model that asks for YaRN or
+LongRoPE scaling, and an architecture this build has never heard of. Guessing
+would give wrong tokens and no error.
 
 The tensors say nothing about what a model asks to be done to its scores,
 so that is read from the metadata as well. This build attends over the whole
@@ -556,14 +563,14 @@ cargo test --release -p barracuda --test real_model_profile the_time_of_one_toke
 - **The division line is still a placeholder**, so `legal-check` exits 6 and a
   release may not be packaged. No substitute was invented.
 - **A model whose blocks are anything else does not run, and says why.** Two
-  real models were exercised: the dense Qwen3-0.6B, which runs, and a 35B
-  hybrid mixture-of-experts, which is detected and refused with the list of
-  components this build does not run — the gated delta net, the
-  hyper-connections, the sparse-attention indexer, the per-layer embedding and
-  the next-token head — each with the number of blocks that carry it, and with
-  the `IMROPE` rotary convention it also needs. A mixture-of-experts model whose
-  blocks are attention plus experts runs; that path is checked against a
-  reference written from the arithmetic, on the CPU and on the card.
+  real models were exercised and both run: the dense Qwen3-0.6B and the 35B
+  hybrid mixture-of-experts `Qwen4-35B-A3B`. A model this build does not run is
+  refused with the list of the components it does not carry — each with the
+  number of blocks that carry it and one tensor that carries it — with what its
+  blocks are short of, and, when its rotation is what stops it, with the
+  convention it would need. A
+  mixture-of-experts model whose blocks are attention plus experts is checked
+  against a reference written from the arithmetic, on the CPU and on the card.
 - **A process that is killed leaves `endpoint.txt` behind**, naming a port
   nothing serves. A clean exit removes it; a hard kill cannot.
 - **The conversation panels do not paint the numbers of a reply.** They are the
