@@ -419,7 +419,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-1139 passed, 0 failed, 141 ignored at the last code change. The ignored tests need
+1150 passed, 0 failed, 143 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, the real 35B model, or the models directory of
 this machine. Some of them can be run on purpose:
 ```powershell
@@ -591,7 +591,14 @@ cargo test --release -p barracuda --test real_model_profile the_time_of_one_toke
   convention it would need. A
   mixture-of-experts model whose blocks are attention plus experts is checked
   against a reference written from the arithmetic, on the CPU and on the card.
-- **A prompt is read one token at a time**, so it costs what a token costs: 49
+- **A prompt of a dense model is read in windows of tokens; a prompt of the
+  hybrid is still read one token at a time.** A dense model reads its prompt in
+  windows of 16 tokens: the projections of a layer are one launch for the
+  window, so the weights are read once for it instead of once for every token
+  of it. Measured on this machine, on the card, 512 tokens of
+  `Qwen3-0.6B-IQ4_XS`: 2.267 s one token at a time, 225.9 tokens/s, against
+  1.471 s in windows, 348.2 tokens/s — 1.54 times faster, and the same logits
+  to the last bit. The hybrid still costs what a token costs: 49
   tokens a second against 413 to 491 for llama.cpp on the same file. Reading a
   window of tokens together needs the gated delta net of the 30 linear layers
   computed as a scan over the window — its state is a recurrence over tokens, so
