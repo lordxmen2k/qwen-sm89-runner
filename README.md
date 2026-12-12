@@ -412,7 +412,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-1077 passed, 0 failed, 101 ignored at the last code change. The ignored tests need
+1123 passed, 0 failed, 140 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, the real 35B model, or the models directory of
 this machine. Two of them can be run on purpose:
 ```powershell
@@ -467,6 +467,87 @@ llama.cpp run is 37% slower, because llama.cpp maps and touches the whole file.
 The full record — the commands, every run, the buckets of position, and what
 was not measured — is in
 `docs/superpowers/notes/2026-12-09-barracuda-against-llama-cpp.md`.
+
+The table above is the record of that session. It predates the four changes
+below, and llama.cpp has not been run again since, so its column is not a
+comparison with the numbers below.
+
+---
+
+## What four changes bought
+
+The same 29.83 GiB file on the same RTX 4070 SUPER, in the release profile,
+2500 tokens, warm, with the regions of a token recorded:
+
+| change | 2500 tokens | ms a token | median | tokens/s |
+|---|---|---|---|---|
+| before | 98.2 s | 39.29 | — | 25.5 |
+| the sparse attention of the ten layers on the device (`0c19cad`) | 75.0 s | 30.02 | 28.76 ms | 33.3 |
+| wide GEMV kernels and the fused mixer (`cbe71ec`, `7c1c575`) | 63.6 s | 25.43 | 24.45 ms | 39.3 |
+| the fused delta net (`7c1c575`) | 63 s | 25.09 | 24.06 ms | 39.9 |
+
+That is 25.5 to 39.9 tokens/s, 56.6% more. The last row is 1.3% over the one
+before it: the delta-net fusion was expected to buy more than the 0.34 ms a
+token the runs give it.
+
+By position, on the final tree:
+
+| positions | ms a token |
+|---|---|
+| 0..32 | 84.91 |
+| 32..128 | 29.52 |
+| 128..512 | 23.54 |
+| 512..1024 | 22.92 |
+| 1024..1536 | 23.89 |
+| 1536..2048 | 24.86 |
+| 2048..4096 | 25.29 |
+
+Where the time of a token goes now, from 300 tokens with the regions on:
+
+| region | runs a token | ms a token |
+|---|---|---|
+| `tail:prepare` (host) | 40 | 11.953 |
+| `tail` | 40 | 5.628 |
+| `attention_linear` | 30 | 5.443 |
+| `attention_full` (host) | 10 | 2.080 |
+| `mix_ffn` | 40 | 1.914 |
+| `mix_attn` | 40 | 1.889 |
+| `head` | 1 | 1.657 |
+
+The largest region left is the host `tail:prepare`, at 11.95 ms of a token.
+Measured before these changes, the head region took 3.245 ms against 1.657
+now, `attention_linear` 7.239 ms against 5.443 — a figure that also carries
+the wide GEMV — and the two mixers 58.4 and 56.8 µs a run against 47.8 and
+47.2.
+
+The kernels those changes touched, measured on their own in the release
+profile:
+
+| kernel | shape | before | after |
+|---|---|---|---|
+| head, `q6_k` | 248320 × 2048 | 3.181 ms, 122 GiB/s | 1.017 ms, 382 GiB/s |
+| `attn_qkv_gate`, `q5_k` | 12288 × 2048 | 0.121 ms, 133 GiB/s | 0.050 ms, 323 GiB/s |
+| `hc_up`, `q6_k` | 8192 × 256 | 0.016 ms, 98 GiB/s | 0.008 ms, 198 GiB/s |
+
+None of it trades an answer for speed. A row of the wide kernel is bit
+identical to the row the generic kernel computes, and the fused launches of
+the mixer and of the delta net are bit identical on the card to the launches
+they replace; `crates/kernels/tests/gemv_wide.rs`, `mixer_fused.rs` and
+`gdn_fused.rs` hold those proofs.
+
+Two cautions that belong with these numbers. A cold run of the same tree took
+126 s for the same 2500 tokens, with 512 ms of upload in the first bucket, so
+a run that follows an idle machine is not comparable with a warm one. And
+these runs launch 248 kernels a token against the 222 of the recording table
+above; that count was not re-measured change by change.
+
+To measure it again:
+
+```powershell
+$env:BARRACUDA_PROFILE_TOKENS='2500'; $env:BARRACUDA_PROFILE_CTX='65536'
+$env:BARRACUDA_PROFILE_BUDGET_MIB='9913'; $env:BARRACUDA_PROFILE_RECORDING='all'
+cargo test --release -p barracuda --test real_model_profile the_time_of_one_token -- --ignored --nocapture
+```
 
 ---
 
