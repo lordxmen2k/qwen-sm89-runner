@@ -1481,42 +1481,51 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         layer: &Qwen4ExpLayer,
         shape: &MoeShape,
     ) -> Result<Prepared, EngineError> {
-        let backend = &self.backend;
-        moe_router(
-            backend,
-            &self.model,
-            &self.index,
-            &mut self.residency,
-            &layer.moe,
-            shape,
-            &self.scratch.mixed,
-            &mut self.moe,
-        )?;
-        let used = moe_fetch(
-            backend,
-            &self.model,
-            &self.index,
-            &mut self.experts,
-            index_of_layer,
-            &layer.moe,
-            shape,
-            self.cfg.expert_weights_scale,
-            &mut self.moe,
-        )?;
-        let recordable = backend.supports_capture()
-            && moe_prepare(
-                backend,
-                &self.model,
-                &self.index,
-                &mut self.residency,
+        // The three parts of the prepare are measured apart: the router is a
+        // launch, the fetch waits for the device and moves the experts the
+        // token routed to, and the shared expert is a question of residency.
+        self.timed_host("tail:router", |engine| {
+            moe_router(
+                &engine.backend,
+                &engine.model,
+                &engine.index,
+                &mut engine.residency,
                 &layer.moe,
-            )?;
+                shape,
+                &engine.scratch.mixed,
+                &mut engine.moe,
+            )
+        })?;
+        let used = self.timed_host("tail:fetch", |engine| {
+            moe_fetch(
+                &engine.backend,
+                &engine.model,
+                &engine.index,
+                &mut engine.experts,
+                index_of_layer,
+                &layer.moe,
+                shape,
+                engine.cfg.expert_weights_scale,
+                &mut engine.moe,
+            )
+        })?;
+        let recordable = self.timed_host("tail:shared", |engine| {
+            let backend = &engine.backend;
+            Ok(backend.supports_capture()
+                && moe_prepare(
+                    backend,
+                    &engine.model,
+                    &engine.index,
+                    &mut engine.residency,
+                    &layer.moe,
+                )?)
+        })?;
         if recordable {
             // The gathers of the layer copy their offsets into a buffer of the
             // device, and a recording that allocates while it is being made
             // replays once and then fails. So the buffer is asked for before the
             // recording starts.
-            backend.reserve_gather_offsets(shape.used)?;
+            self.backend.reserve_gather_offsets(shape.used)?;
         }
         Ok(Prepared { recordable, used })
     }

@@ -521,11 +521,16 @@ Where the time of a token goes now, from 300 tokens with the regions on:
 | `mix_attn` | 40 | 1.889 |
 | `head` | 1 | 1.657 |
 
-The largest region left is the host `tail:prepare`, at 11.95 ms of a token.
-Measured before these changes, the head region took 3.245 ms against 1.657
-now, `attention_linear` 7.239 ms against 5.443 — a figure that also carries
-the wide GEMV — and the two mixers 58.4 and 56.8 µs a run against 47.8 and
-47.2.
+The largest region left is the host `tail:prepare`. Measured apart it is
+13.31 ms of a measured token over the first 300 tokens, and 12.74 ms of that
+is `tail:fetch` — the experts a token routes to, moved from the file into the
+slab the device keeps — against 0.33 ms for the router and 0.21 ms for the
+shared expert. That figure is warm-up: over 2500 tokens the uploads it waits
+for average 2.32 ms a token, so a long run pays far less for it than the
+first few hundred tokens do. Measured before these changes, the head region
+took 3.245 ms against 1.657 now, `attention_linear` 7.239 ms against 5.443 —
+a figure that also carries the wide GEMV — and the two mixers 58.4 and 56.8 µs
+a run against 47.8 and 47.2.
 
 The kernels those changes touched, measured on their own in the release
 profile:
