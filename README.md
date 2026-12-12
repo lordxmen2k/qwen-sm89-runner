@@ -419,7 +419,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-1136 passed, 0 failed, 141 ignored at the last code change. The ignored tests need
+1139 passed, 0 failed, 141 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, the real 35B model, or the models directory of
 this machine. Some of them can be run on purpose:
 ```powershell
