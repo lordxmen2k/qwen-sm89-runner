@@ -1995,17 +1995,21 @@ impl Worker {
         let mut logits = Vec::new();
         // A stop that was asked for is read between two tokens of the prompt
         // as well: a long prompt must not keep the model busy after the user
-        // asked it to stop.
+        // asked it to stop. An engine that reads a window of tokens is asked
+        // for one window at a time, so the stop is read between two windows.
         let mut stopped = false;
-        for (pos, id) in ids.iter().enumerate() {
+        let window = loaded.engine.prompt_window().max(1);
+        let mut pos = 0usize;
+        for chunk in ids.chunks(window) {
             if self.stop.load(Ordering::SeqCst) {
                 stopped = true;
                 break;
             }
             logits = loaded
                 .engine
-                .forward(*id, pos)
+                .forward_prompt(chunk, pos)
                 .map_err(|e| CallFailure::Failed(e.to_string()))?;
+            pos += chunk.len();
         }
         let prefill = prefill_start.elapsed();
         let prefill_seconds = prefill.as_secs_f64();
@@ -2220,6 +2224,31 @@ impl AnyEngine {
             AnyEngine::Cuda(engine) => engine.forward(token, pos),
             AnyEngine::Qwen4ExpCpu(engine) => engine.forward(token, pos),
             AnyEngine::Qwen4ExpCuda(engine) => engine.forward(token, pos),
+        }
+    }
+
+    /// How many tokens of a prompt this engine reads at once.
+    ///
+    /// A dense engine reads a window, so the weights of a layer are read once
+    /// for the window instead of once for every token of it. The hybrid reads
+    /// one token: the state of its linear layers is a recurrence over tokens,
+    /// so a window would only be a loop with a longer wait before a stop is
+    /// read.
+    fn prompt_window(&self) -> usize {
+        match self {
+            AnyEngine::Cpu(_) | AnyEngine::Cuda(_) => kernels::GEMM_MAX_BATCH,
+            AnyEngine::Qwen4ExpCpu(_) | AnyEngine::Qwen4ExpCuda(_) => 1,
+        }
+    }
+
+    /// A prompt, or the part of one that starts at `start`: the logits of the
+    /// token after the last one.
+    fn forward_prompt(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>, EngineError> {
+        match self {
+            AnyEngine::Cpu(engine) => engine.forward_prompt(tokens, start),
+            AnyEngine::Cuda(engine) => engine.forward_prompt(tokens, start),
+            AnyEngine::Qwen4ExpCpu(engine) => engine.forward_prompt(tokens, start),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.forward_prompt(tokens, start),
         }
     }
 

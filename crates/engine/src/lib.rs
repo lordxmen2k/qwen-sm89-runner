@@ -370,6 +370,30 @@ struct Scratch<B: Backend> {
     moe_weights: B::Buf,
 }
 
+/// The buffers a window of tokens is computed in.
+///
+/// A prompt is read in windows of at most [`kernels::GEMM_MAX_BATCH`] tokens:
+/// the projections of a layer are computed for the whole window at once, so the
+/// weights of the layer are read once for the window instead of once for every
+/// token of it.
+struct Window<B: Backend> {
+    /// The residual stream of every token of the window.
+    x: B::Buf,
+    /// The normalised stream of every token.
+    xb: B::Buf,
+    /// A second stream, so an addition never writes what it reads.
+    x_tmp: B::Buf,
+    q: B::Buf,
+    k: B::Buf,
+    v: B::Buf,
+    attn: B::Buf,
+    proj: B::Buf,
+    gate: B::Buf,
+    up: B::Buf,
+    gate_tmp: B::Buf,
+    ffn_out: B::Buf,
+}
+
 /// What a device may hold of a model.
 enum Budget {
     /// Everything the model needs.
@@ -395,6 +419,8 @@ pub struct Engine<B: Backend> {
     v_cache: Vec<B::Buf>,
     ctx: usize,
     scratch: Scratch<B>,
+    /// The buffers of a window of tokens, made when a prompt is first read.
+    window: Option<Window<B>>,
 }
 
 impl<B: Backend> Engine<B> {
@@ -653,6 +679,7 @@ impl<B: Backend> Engine<B> {
             v_cache,
             ctx,
             scratch,
+            window: None,
         })
     }
 
@@ -999,6 +1026,425 @@ impl<B: Backend> Engine<B> {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect())
+    }
+
+    /// The prompt read as windows of tokens, starting at position `start`.
+    ///
+    /// The answer is the logits of the last token, the values the same prompt
+    /// gives when it is read one token at a time: a row of a batched projection
+    /// is the sum of the row of the projection of one vector, in the same
+    /// order, and every operation that is not a projection is run for each
+    /// token at its own position.
+    ///
+    /// The weights of a layer are read once for a window instead of once for
+    /// every token of it, which is what a prompt costs: a projection reads
+    /// every byte of its weights to multiply it by one activation, and a window
+    /// multiplies each of them by all of its activations.
+    ///
+    /// A model whose feed-forward is a mixture of experts is read one token at
+    /// a time, because the experts a token routes to are fetched for that token
+    /// alone.
+    pub fn forward_prompt(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        if tokens.is_empty() {
+            return Err(EngineError::EmptyPrompt);
+        }
+        let last = start + tokens.len() - 1;
+        if last >= self.ctx {
+            return Err(EngineError::ContextExceeded {
+                pos: last,
+                ctx: self.ctx,
+            });
+        }
+        if self.map.layers.iter().any(|layer| layer.moe.is_some()) {
+            let mut logits = Vec::new();
+            for (offset, token) in tokens.iter().enumerate() {
+                logits = self.forward(*token, start + offset)?;
+            }
+            return Ok(logits);
+        }
+
+        let cfg = self.cfg.clone();
+        let h = cfg.embedding_length;
+        let q_dim = cfg.head_count * cfg.key_length;
+        let kv_dim = cfg.head_count_kv * cfg.key_length;
+        let f = cfg.feed_forward_length;
+        let most = kernels::GEMM_MAX_BATCH;
+        if self.window.is_none() {
+            let backend = &self.backend;
+            self.window = Some(Window {
+                x: backend.alloc(most * h * 4)?,
+                xb: backend.alloc(most * h * 4)?,
+                x_tmp: backend.alloc(most * h * 4)?,
+                q: backend.alloc(most * q_dim * 4)?,
+                k: backend.alloc(most * kv_dim * 4)?,
+                v: backend.alloc(most * kv_dim * 4)?,
+                attn: backend.alloc(most * q_dim * 4)?,
+                proj: backend.alloc(most * h * 4)?,
+                gate: backend.alloc(most * f * 4)?,
+                up: backend.alloc(most * f * 4)?,
+                gate_tmp: backend.alloc(most * f * 4)?,
+                ffn_out: backend.alloc(most * h * 4)?,
+            });
+        }
+
+        let mut done = 0usize;
+        let mut count = 0usize;
+        while done < tokens.len() {
+            count = (tokens.len() - done).min(most);
+            let pos0 = start + done;
+            self.window_embed(&tokens[done..done + count])?;
+            for i in 0..cfg.block_count {
+                self.window_layer(i, count, pos0)?;
+            }
+            done += count;
+        }
+
+        // Only the last token of the last window is asked for its logits: every
+        // token before it left its row in the cache and its stream in the
+        // window, which is all the next token needs.
+        {
+            let window = self
+                .window
+                .as_mut()
+                .expect("the window is made before the first token of a prompt");
+            self.backend
+                .copy_range(&window.x, (count - 1) * h, &mut self.scratch.x, 0, h)?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, &self.map.output_norm)?;
+            let buf = self
+                .residency
+                .take(&self.backend, &self.map.output_norm, host)?;
+            self.backend.rmsnorm(
+                &self.scratch.x,
+                buf,
+                h,
+                cfg.rms_norm_eps,
+                &mut self.scratch.xb,
+            )?;
+        }
+        let head_name = self
+            .map
+            .output
+            .clone()
+            .unwrap_or_else(|| self.map.token_embd.clone());
+        {
+            let meta = self.index.get(&head_name)?;
+            let host = host_bytes(&self.model, &self.index, &head_name)?;
+            let buf = self.residency.take(&self.backend, &head_name, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.xb,
+                &mut self.scratch.logits,
+            )?;
+        }
+
+        self.backend.sync()?;
+
+        let mut raw = vec![0u8; cfg.vocab_size * 4];
+        self.backend.download(&self.scratch.logits, &mut raw)?;
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// The rows of the embedding of the tokens of a window, one after the other,
+    /// in the stream of the window.
+    fn window_embed(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        let emb_name = self.map.token_embd.clone();
+        let emb = self.index.get(&emb_name)?;
+        let host = host_bytes(&self.model, &self.index, &emb_name)?;
+        let buf = self.residency.take(&self.backend, &emb_name, host)?;
+        let window = self
+            .window
+            .as_mut()
+            .expect("the window is made before the first token of a prompt");
+        for (t, token) in tokens.iter().enumerate() {
+            if *token as usize >= emb.rows {
+                return Err(EngineError::UnsupportedShape(format!(
+                    "token {token} is outside the vocabulary of {} entries",
+                    emb.rows
+                )));
+            }
+            self.backend.gather_row(
+                emb.ty,
+                buf,
+                emb.rows,
+                emb.cols,
+                *token as usize,
+                &mut self.scratch.x,
+            )?;
+            self.backend
+                .copy_range(&self.scratch.x, 0, &mut window.x, t * emb.cols, emb.cols)?;
+        }
+        Ok(())
+    }
+
+    /// One layer of a window of `count` tokens that start at position `pos0`.
+    ///
+    /// Every projection of the layer is computed for the whole window at once,
+    /// so its weights are read once; what is not a projection -- the norm of a
+    /// vector, the rotation of a token, the row it writes in the cache and the
+    /// attention it reads from it -- is run for each token at its own position.
+    fn window_layer(&mut self, i: usize, count: usize, pos0: usize) -> Result<(), EngineError> {
+        let cfg = self.cfg.clone();
+        let eps = cfg.rms_norm_eps;
+        let h = cfg.embedding_length;
+        let f = cfg.feed_forward_length;
+        let q_dim = cfg.head_count * cfg.key_length;
+        let kv_dim = cfg.head_count_kv * cfg.key_length;
+        let lt = self.map.layers[i].clone();
+        let window = self
+            .window
+            .as_mut()
+            .expect("the window is made before the first token of a prompt");
+
+        // The norm of the stream, one vector at a time: a norm is a reduction
+        // over one vector, so it is not a projection and cannot be batched.
+        {
+            let host = host_bytes(&self.model, &self.index, &lt.attn_norm)?;
+            let buf = self.residency.take(&self.backend, &lt.attn_norm, host)?;
+            for t in 0..count {
+                self.backend
+                    .copy_range(&window.x, t * h, &mut self.scratch.x, 0, h)?;
+                self.backend
+                    .rmsnorm(&self.scratch.x, buf, h, eps, &mut self.scratch.xb)?;
+                self.backend
+                    .copy_range(&self.scratch.xb, 0, &mut window.xb, t * h, h)?;
+            }
+        }
+
+        // The three projections of the attention: one launch each for the
+        // window, so the weights are read once for all of its tokens.
+        {
+            let meta = self.index.get(&lt.attn_q)?;
+            let host = host_bytes(&self.model, &self.index, &lt.attn_q)?;
+            let buf = self.residency.take(&self.backend, &lt.attn_q, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.xb,
+                &mut window.q,
+            )?;
+        }
+        {
+            let meta = self.index.get(&lt.attn_k)?;
+            let host = host_bytes(&self.model, &self.index, &lt.attn_k)?;
+            let buf = self.residency.take(&self.backend, &lt.attn_k, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.xb,
+                &mut window.k,
+            )?;
+        }
+        {
+            let meta = self.index.get(&lt.attn_v)?;
+            let host = host_bytes(&self.model, &self.index, &lt.attn_v)?;
+            let buf = self.residency.take(&self.backend, &lt.attn_v, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.xb,
+                &mut window.v,
+            )?;
+        }
+
+        // The norm of the heads: the same weight for every head of every token,
+        // so the whole window is one launch.
+        if let Some(name) = &lt.attn_q_norm {
+            let host = host_bytes(&self.model, &self.index, name)?;
+            let buf = self.residency.take(&self.backend, name, host)?;
+            self.backend.rmsnorm_heads(
+                &mut window.q,
+                buf,
+                count * cfg.head_count,
+                cfg.key_length,
+                eps,
+            )?;
+        }
+        if let Some(name) = &lt.attn_k_norm {
+            let host = host_bytes(&self.model, &self.index, name)?;
+            let buf = self.residency.take(&self.backend, name, host)?;
+            self.backend.rmsnorm_heads(
+                &mut window.k,
+                buf,
+                count * cfg.head_count_kv,
+                cfg.key_length,
+                eps,
+            )?;
+        }
+
+        // The rotation of a token, the row it writes in the cache and the
+        // attention it reads from it: one token at a time, at its own position.
+        for t in 0..count {
+            let pos = pos0 + t;
+            self.backend
+                .copy_range(&window.q, t * q_dim, &mut self.scratch.q, 0, q_dim)?;
+            self.backend
+                .copy_range(&window.k, t * kv_dim, &mut self.scratch.k, 0, kv_dim)?;
+            self.backend
+                .copy_range(&window.v, t * kv_dim, &mut self.scratch.v, 0, kv_dim)?;
+            for (buf, heads) in [
+                (&mut self.scratch.q, cfg.head_count),
+                (&mut self.scratch.k, cfg.head_count_kv),
+            ] {
+                let params = RopeParams {
+                    heads,
+                    head_dim: cfg.key_length,
+                    rope_dim: cfg.rope_dimension_count,
+                    pos,
+                    base: cfg.rope_theta,
+                    freq_scale: cfg.rope_freq_scale,
+                    mscale: cfg.rope_mscale,
+                };
+                match cfg.rotary {
+                    RotaryConvention::Norm => self.backend.rope_norm(buf, params)?,
+                    RotaryConvention::NeoX => self.backend.rope_neox(buf, params)?,
+                    other => {
+                        return Err(EngineError::Unsupported(format!(
+                            "this build does not implement the {} rotary convention",
+                            other.label()
+                        )))
+                    }
+                }
+            }
+            self.backend.kv_write(
+                &mut self.k_cache[i],
+                &mut self.v_cache[i],
+                &self.scratch.k,
+                &self.scratch.v,
+                cfg.head_count_kv,
+                cfg.key_length,
+                cfg.value_length,
+                pos,
+            )?;
+            self.backend.attention_decode(
+                &self.scratch.q,
+                &self.k_cache[i],
+                &self.v_cache[i],
+                KvDType::F16,
+                cfg.head_count,
+                cfg.head_count_kv,
+                cfg.key_length,
+                pos,
+                &mut self.scratch.attn,
+            )?;
+            self.backend
+                .copy_range(&self.scratch.attn, 0, &mut window.attn, t * q_dim, q_dim)?;
+        }
+
+        // The projection of the attention output, for the window.
+        {
+            let meta = self.index.get(&lt.attn_output)?;
+            let host = host_bytes(&self.model, &self.index, &lt.attn_output)?;
+            let buf = self.residency.take(&self.backend, &lt.attn_output, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.attn,
+                &mut window.proj,
+            )?;
+        }
+        // An addition is element-wise, so the residual of the whole window is
+        // one launch.
+        self.backend
+            .add(&window.x, &window.proj, count * h, &mut window.x_tmp)?;
+        std::mem::swap(&mut window.x, &mut window.x_tmp);
+
+        // The norm of the feed-forward input, one vector at a time.
+        {
+            let host = host_bytes(&self.model, &self.index, &lt.ffn_norm)?;
+            let buf = self.residency.take(&self.backend, &lt.ffn_norm, host)?;
+            for t in 0..count {
+                self.backend
+                    .copy_range(&window.x, t * h, &mut self.scratch.x, 0, h)?;
+                self.backend
+                    .rmsnorm(&self.scratch.x, buf, h, eps, &mut self.scratch.xb)?;
+                self.backend
+                    .copy_range(&self.scratch.xb, 0, &mut window.xb, t * h, h)?;
+            }
+        }
+
+        // The dense feed-forward of the window. A layer of experts never comes
+        // here: such a prompt is read one token at a time.
+        let (gate, up, down) = match (&lt.ffn_gate, &lt.ffn_up, &lt.ffn_down) {
+            (Some(gate), Some(up), Some(down)) => (gate.clone(), up.clone(), down.clone()),
+            _ => {
+                return Err(EngineError::UnsupportedShape(format!(
+                    "layer {i} has a feed-forward that is neither dense nor a mixture of experts"
+                )))
+            }
+        };
+        {
+            let meta = self.index.get(&gate)?;
+            let host = host_bytes(&self.model, &self.index, &gate)?;
+            let buf = self.residency.take(&self.backend, &gate, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.xb,
+                &mut window.gate,
+            )?;
+        }
+        {
+            let meta = self.index.get(&up)?;
+            let host = host_bytes(&self.model, &self.index, &up)?;
+            let buf = self.residency.take(&self.backend, &up, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.xb,
+                &mut window.up,
+            )?;
+        }
+        // The SwiGLU is element-wise, so the window is one launch.
+        self.backend
+            .silu_mul(&window.gate, &window.up, count * f, &mut window.gate_tmp)?;
+        {
+            let meta = self.index.get(&down)?;
+            let host = host_bytes(&self.model, &self.index, &down)?;
+            let buf = self.residency.take(&self.backend, &down, host)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                count,
+                &window.gate_tmp,
+                &mut window.ffn_out,
+            )?;
+        }
+        self.backend
+            .add(&window.x, &window.ffn_out, count * h, &mut window.x_tmp)?;
+        std::mem::swap(&mut window.x, &mut window.x_tmp);
+        Ok(())
     }
 
     /// The feed-forward of a mixture-of-experts layer.
