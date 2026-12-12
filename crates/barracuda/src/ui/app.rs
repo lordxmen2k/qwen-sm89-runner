@@ -456,6 +456,57 @@ fn dropdown_label(library: &[Entry], typed: &str) -> String {
         })
 }
 
+/// The dropdown of the models: the reference it picked, and its button.
+///
+/// The button is [`MODEL_DROPDOWN_WIDTH`] wide whatever the name of the model
+/// is. The width a combo box is given is a *minimum* in egui — a name longer
+/// than it grows the button — and a button that grows pushes the buttons that
+/// follow it out of the window. So the name is cut to what the button holds:
+/// the whole name is in the list, and under the pointer.
+fn model_dropdown(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    library: &[Entry],
+    current: &str,
+) -> (Option<String>, egui::Response) {
+    let shown = dropdown_label(library, current);
+    ui.allocate_ui_with_layout(
+        egui::vec2(MODEL_DROPDOWN_WIDTH, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let mut picked: Option<String> = None;
+            let response = egui::ComboBox::from_id_salt("model")
+                .width(MODEL_DROPDOWN_WIDTH)
+                .truncate()
+                .height(library_height(library.len()))
+                .selected_text(shown.clone())
+                .show_ui(ui, |ui| {
+                    if library.is_empty() {
+                        ui.label(
+                            egui::RichText::new("no model is in the list yet").color(palette.dim),
+                        );
+                    }
+                    for entry in library {
+                        let text = if entry.on_disk {
+                            entry.label.clone()
+                        } else {
+                            format!("{} (not on this machine)", entry.label)
+                        };
+                        if ui
+                            .selectable_label(entry.reference == current, text)
+                            .clicked()
+                        {
+                            picked = Some(entry.reference.clone());
+                        }
+                    }
+                })
+                .response;
+            (picked, response.on_hover_text(shown))
+        },
+    )
+    .inner
+}
+
 /// What the header of the model a reference names says about the two
 /// dropdowns, when the model is on this machine.
 ///
@@ -2235,34 +2286,8 @@ impl BarracudaApp {
                 // The models that are on this machine are picked from a
                 // dropdown, and a row shows the name of a model: the file it is
                 // made from is not spelled out a second time.
-                let mut picked: Option<String> = None;
                 let current = self.model_input.trim().to_string();
-                let shown = dropdown_label(&self.library, &current);
-                egui::ComboBox::from_id_salt("model")
-                    .width(MODEL_DROPDOWN_WIDTH)
-                    .height(library_height(self.library.len()))
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        if self.library.is_empty() {
-                            ui.label(
-                                egui::RichText::new("no model is in the list yet")
-                                    .color(palette.dim),
-                            );
-                        }
-                        for entry in &self.library {
-                            let text = if entry.on_disk {
-                                entry.label.clone()
-                            } else {
-                                format!("{} (not on this machine)", entry.label)
-                            };
-                            if ui
-                                .selectable_label(entry.reference == current, text)
-                                .clicked()
-                            {
-                                picked = Some(entry.reference.clone());
-                            }
-                        }
-                    });
+                let (picked, _dropdown) = model_dropdown(ui, &palette, &self.library, &current);
                 if let Some(reference) = picked {
                     self.model_input = reference;
                     // A model that was loaded before shows what its last load
@@ -3542,11 +3567,12 @@ fn budget_window(asked: Option<usize>, running: Option<usize>) -> Option<usize> 
 mod tests {
     use super::{
         budget_window, client_request, drain_one, drop_busy_notice, dropdown_label, library_height,
-        model_field_width, notice_colour, parse_context, parse_device, parse_max_tokens,
-        parse_temperature, parse_top_p, startup_model, watched_path, window_params, write_log,
-        BarracudaApp, ChatState, ClientTurn, Notice, NoticeKind, Turn, DEFAULT_WINDOW,
-        DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW, SIDEBAR_WIDTH, TEMPERATURE_CHOICES,
-        TOP_P_CHOICES, WINDOW_CHROME, WINDOW_ITEM_SPACING,
+        model_dropdown, model_field_width, notice_colour, parse_context, parse_device,
+        parse_max_tokens, parse_temperature, parse_top_p, startup_model, watched_path,
+        window_params, write_log, BarracudaApp, ChatState, ClientTurn, Entry, Notice, NoticeKind,
+        ThemeChoice, Turn, DEFAULT_WINDOW, DEVICE_CHOICES, LIBRARY_ROW_HEIGHT, MIN_WINDOW,
+        MODEL_DROPDOWN_WIDTH, SIDEBAR_WIDTH, TEMPERATURE_CHOICES, TOP_P_CHOICES, WINDOW_CHROME,
+        WINDOW_ITEM_SPACING,
     };
     use crate::chat;
     use crate::choices::{self, Facts};
@@ -3591,6 +3617,100 @@ mod tests {
     fn the_model_field_never_takes_more_than_the_row_has() {
         assert_eq!(model_field_width(300.0, 280.0), 300.0);
         assert_eq!(model_field_width(0.0, 280.0), 0.0);
+    }
+
+    /// Lays a row of the window out the way the window does, and gives back
+    /// what the row measured.
+    fn measure(f: impl FnOnce(&mut egui::Ui) -> egui::Response) -> egui::Rect {
+        let ctx = egui::Context::default();
+        // The harness of egui empties the fonts, and a row measured without
+        // fonts is a row whose text takes no room at all.
+        ctx.set_fonts(egui::FontDefinitions::default());
+        // A frame may be laid out more than once, and the row is measured by
+        // the first pass: what a row measures does not change between passes.
+        let mut once = Some(f);
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(f) = once.take() {
+                    rect = f(ui).rect;
+                }
+            });
+        });
+        rect
+    }
+
+    /// The name of a model of a folder of its own, which is the longest kind.
+    const LONG_MODEL: &str = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002";
+
+    #[test]
+    fn the_dropdown_of_the_models_is_as_wide_as_it_is_told_to_be() {
+        // The buttons that follow the dropdown stand in the row of the model,
+        // and a dropdown wider than it was given pushes the last of them out
+        // of the window.
+        let palette = theme::palette(ThemeChoice::Dark);
+        let library = vec![Entry {
+            reference: LONG_MODEL.to_string(),
+            label: LONG_MODEL.to_string(),
+            origin: crate::library::Origin::InFolder,
+            on_disk: true,
+        }];
+        let rect = measure(|ui| {
+            let (_picked, response) = model_dropdown(ui, &palette, &library, LONG_MODEL);
+            response
+        });
+        assert!(
+            rect.width() <= MODEL_DROPDOWN_WIDTH + 0.5,
+            "the dropdown is {} px wide and was given {MODEL_DROPDOWN_WIDTH} px",
+            rect.width()
+        );
+    }
+
+    #[test]
+    fn a_combo_box_grows_past_the_width_it_is_given() {
+        // What the dropdown above is built against: egui reads the width of a
+        // combo box as a minimum, so a name longer than it widens the button.
+        let rect = measure(|ui| {
+            egui::ComboBox::from_id_salt("probe")
+                .width(MODEL_DROPDOWN_WIDTH)
+                .selected_text(LONG_MODEL)
+                .show_ui(ui, |ui| {
+                    ui.label("a row");
+                })
+                .response
+        });
+        assert!(
+            rect.width() > MODEL_DROPDOWN_WIDTH + 1.0,
+            "the button is {} px wide and was given {MODEL_DROPDOWN_WIDTH} px",
+            rect.width()
+        );
+    }
+
+    #[test]
+    fn a_short_name_still_fills_the_dropdown() {
+        // A name that fits is not cut, and the button keeps the width it was
+        // given rather than shrinking to the name.
+        let palette = theme::palette(ThemeChoice::Dark);
+        let library = vec![Entry {
+            reference: "Qwen3-0.6B-IQ4_XS".to_string(),
+            label: "Qwen3-0.6B-IQ4_XS".to_string(),
+            origin: crate::library::Origin::InFolder,
+            on_disk: true,
+        }];
+        let rect = measure(|ui| {
+            let (_picked, response) = model_dropdown(ui, &palette, &library, "Qwen3-0.6B-IQ4_XS");
+            response
+        });
+        assert!(
+            rect.width() <= MODEL_DROPDOWN_WIDTH + 0.5,
+            "the dropdown is {} px wide",
+            rect.width()
+        );
+        assert!(
+            rect.width() > MODEL_DROPDOWN_WIDTH - 40.0,
+            "the dropdown shrank to {} px",
+            rect.width()
+        );
     }
 
     #[test]
