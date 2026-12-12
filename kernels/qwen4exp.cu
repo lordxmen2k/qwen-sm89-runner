@@ -106,6 +106,49 @@ extern "C" __global__ void sigmoid(
     out[i] = 1.0f / (1.0f + expf(-x[i]));
 }
 
+// The two halves of the merged projection of a hyper-connection mixer, in one
+// launch. This is what a scale, two copies and a silu do one after the other,
+// in the same order; the scale is a plain multiplication, as the host does it.
+extern "C" __global__ void mix_split_silu(
+    const float* __restrict__ merged,
+    float* __restrict__ low_activated,
+    float* __restrict__ inject,
+    unsigned int low_rank,
+    unsigned int streams,
+    float scale)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < low_rank) {
+        const float v = merged[i] * scale;
+        low_activated[i] = v / (1.0f + expf(-v));
+    } else if (i < low_rank + streams) {
+        inject[i - low_rank] = merged[i] * scale;
+    }
+}
+
+// The gate of a hyper-connection mixer and the mean of its streams, in one
+// launch: what sigmoid_mul and stream_mean do one after the other, with the
+// same order of the additions and the same multiplication by the reciprocal of
+// the stream count, so the two agree on the rounding of the division.
+extern "C" __global__ void mix_gate_mean(
+    const float* __restrict__ normed,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    unsigned int streams,
+    unsigned int stream_len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= stream_len) {
+        return;
+    }
+    float acc = 0.0f;
+    for (unsigned int s = 0; s < streams; ++s) {
+        const size_t at = (size_t)s * stream_len + i;
+        acc += normed[at] / (1.0f + expf(-gate[at]));
+    }
+    out[i] = acc * (1.0f / (float)streams);
+}
+
 // ------------------------------------------------------------- hyper-connection
 
 // The collapse of the parallel residual streams of a hyper-connection: the
@@ -168,6 +211,90 @@ extern "C" __global__ void copy_range(
         return;
     }
     dst[dst_start + i] = src[src_start + i];
+}
+
+// The silu of the convolution output of a gated delta net, split into the
+// query, the key and the value, in one launch. `x` holds two runs of `key_dim`
+// and one of `value_dim`: the first two runs are the query and the key, the
+// last is the value. This is what a silu and three copies do one after the
+// other, with the same arithmetic on every element.
+extern "C" __global__ void gdn_split_silu(
+    const float* __restrict__ x,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    unsigned int key_dim,
+    unsigned int value_dim)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < key_dim) {
+        const float a = x[i];
+        q[i] = a / (1.0f + expf(-a));
+        const float b = x[key_dim + i];
+        k[i] = b / (1.0f + expf(-b));
+    }
+    if (i < value_dim) {
+        const float c = x[2u * key_dim + i];
+        v[i] = c / (1.0f + expf(-c));
+    }
+}
+
+// The norm of every head and a scale of the result, in one launch: what
+// rmsnorm_heads and a scale do one after the other, with the same order of the
+// multiplications. `out` may be the buffer `x` is, because the reduction reads
+// a head before the loop that writes it.
+extern "C" __global__ void rmsnorm_heads_scaled(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    unsigned int heads,
+    unsigned int head_dim,
+    float eps,
+    float scale)
+{
+    extern __shared__ float sdata[];
+    const unsigned int h = blockIdx.x;
+    if (h >= heads) {
+        return;
+    }
+    const float* xh = x + (size_t)h * head_dim;
+    float* oh = out + (size_t)h * head_dim;
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        ss += xh[i] * xh[i];
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)head_dim + eps);
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        oh[i] = xh[i] * inv * w[i] * scale;
+    }
+}
+
+// The sigmoid gate of a gated delta net, whose second operand starts at an
+// offset of its buffer: what a copy of that range and a sigmoid_mul do one
+// after the other.
+extern "C" __global__ void sigmoid_mul_offset(
+    const float* __restrict__ x,
+    const float* __restrict__ y,
+    float* __restrict__ out,
+    unsigned int y_offset,
+    unsigned int len)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) {
+        return;
+    }
+    out[i] = x[i] / (1.0f + expf(-y[y_offset + i]));
 }
 
 // ------------------------------------------------------------------- conv1d

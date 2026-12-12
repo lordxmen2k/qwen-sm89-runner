@@ -123,6 +123,11 @@ const KERNEL_NAMES: &[&str] = &[
     "rmsnorm_grouped",
     "sigmoid_mul",
     "silu",
+    "mix_split_silu",
+    "mix_gate_mean",
+    "gdn_split_silu",
+    "rmsnorm_heads_scaled",
+    "sigmoid_mul_offset",
     "sigmoid",
     "stream_mean",
     "stream_axpy",
@@ -690,7 +695,9 @@ pub fn gemv_wide_kernel(ty: GgmlType, cols: usize) -> Option<&'static str> {
 /// The kernels give one warp to each row, so a block of [`GEMV_THREADS`]
 /// threads covers `GEMV_THREADS / 32` rows and the grid covers the rest. A
 /// launch that is wider than the rows wastes warps that return at once, which
-/// costs nothing but the threads.
+/// costs nothing but the threads: the number of warps a launch runs is the
+/// number of rows whatever the block holds them, so a narrower block buys a
+/// card nothing.
 fn gemv_launch_config(rows: u32) -> LaunchConfig {
     let rows_per_block = GEMV_THREADS / 32;
     let blocks = rows.div_ceil(rows_per_block).max(1);
@@ -1674,9 +1681,167 @@ impl Backend for CudaBackend {
             .map_err(|e| KernelError::Backend(format!("launch rmsnorm_heads heads={heads}: {e}")))
     }
 
+    fn rmsnorm_heads_scaled(
+        &self,
+        x: &CudaBuf,
+        weight: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+        scale: f32,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        need(
+            x,
+            "rmsnorm_heads_scaled x",
+            byte_count(&[heads, head_dim, 4], "rmsnorm_heads_scaled x")?,
+        )?;
+        need(
+            weight,
+            "rmsnorm_heads_scaled weight",
+            byte_count(&[head_dim, 4], "rmsnorm_heads_scaled weight")?,
+        )?;
+        need(
+            out,
+            "rmsnorm_heads_scaled out",
+            byte_count(&[heads, head_dim, 4], "rmsnorm_heads_scaled out")?,
+        )?;
+
+        let f = self.func("rmsnorm_heads_scaled")?;
+        let heads_u32 = as_u32(heads, "head count")?;
+        let head_dim_u32 = as_u32(head_dim, "head dimension")?;
+        let cfg = LaunchConfig {
+            grid_dim: (heads_u32, 1, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&weight.data);
+        builder.arg(&mut out.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&eps);
+        builder.arg(&scale);
+        // SAFETY: x and out hold heads * head_dim floats and weight holds
+        // head_dim; the kernel reduces one head inside its own block before it
+        // writes that head, so out may be the buffer x is.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch rmsnorm_heads_scaled heads={heads} head_dim={head_dim}: {e}"
+            ))
+        })
+    }
+
+    fn gdn_split_silu(
+        &self,
+        x: &CudaBuf,
+        key_dim: usize,
+        value_dim: usize,
+        q: &mut CudaBuf,
+        k: &mut CudaBuf,
+        v: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = 2 * key_dim + value_dim;
+        let widest = key_dim.max(value_dim);
+        if widest == 0 {
+            return Ok(());
+        }
+        need(
+            x,
+            "gdn_split_silu x",
+            byte_count(&[total, 4], "gdn_split_silu x")?,
+        )?;
+        need(
+            q,
+            "gdn_split_silu q",
+            byte_count(&[key_dim, 4], "gdn_split_silu q")?,
+        )?;
+        need(
+            k,
+            "gdn_split_silu k",
+            byte_count(&[key_dim, 4], "gdn_split_silu k")?,
+        )?;
+        need(
+            v,
+            "gdn_split_silu v",
+            byte_count(&[value_dim, 4], "gdn_split_silu v")?,
+        )?;
+
+        let f = self.func("gdn_split_silu")?;
+        let key_dim_u32 = as_u32(key_dim, "gdn_split_silu key width")?;
+        let value_dim_u32 = as_u32(value_dim, "gdn_split_silu value width")?;
+        let cfg = elementwise_launch_config(as_u32(widest, "gdn_split_silu width")?);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&mut q.data);
+        builder.arg(&mut k.data);
+        builder.arg(&mut v.data);
+        builder.arg(&key_dim_u32);
+        builder.arg(&value_dim_u32);
+        // SAFETY: x holds 2 * key_dim + value_dim floats, q and k hold key_dim
+        // and v holds value_dim; the kernel reads one float of x for every
+        // float it writes.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch gdn_split_silu key_dim={key_dim} value_dim={value_dim}: {e}"
+            ))
+        })
+    }
+
+    fn sigmoid_mul_offset(
+        &self,
+        x: &CudaBuf,
+        y: &CudaBuf,
+        y_offset: usize,
+        len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if len == 0 {
+            return Ok(());
+        }
+        need(
+            x,
+            "sigmoid_mul_offset x",
+            byte_count(&[len, 4], "sigmoid_mul_offset x")?,
+        )?;
+        need(
+            y,
+            "sigmoid_mul_offset y",
+            byte_count(&[y_offset + len, 4], "sigmoid_mul_offset y")?,
+        )?;
+        need(
+            out,
+            "sigmoid_mul_offset out",
+            byte_count(&[len, 4], "sigmoid_mul_offset out")?,
+        )?;
+
+        let f = self.func("sigmoid_mul_offset")?;
+        let len_u32 = as_u32(len, "sigmoid_mul_offset length")?;
+        let offset_u32 = as_u32(y_offset, "sigmoid_mul_offset offset")?;
+        let cfg = elementwise_launch_config(len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&y.data);
+        builder.arg(&mut out.data);
+        builder.arg(&offset_u32);
+        builder.arg(&len_u32);
+        // SAFETY: x and out hold len floats and y holds y_offset + len; the
+        // kernel reads one float of each input for every float it writes.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch sigmoid_mul_offset offset={y_offset} len={len}: {e}"
+            ))
+        })
+    }
+
     fn rope_norm(&self, x: &mut CudaBuf, p: RopeParams) -> Result<(), KernelError> {
         self.rope_launch(x, p, "rope_norm")
     }
+
 
     fn rope_neox(&self, x: &mut CudaBuf, p: RopeParams) -> Result<(), KernelError> {
         self.rope_launch(x, p, "rope_neox")
@@ -1994,6 +2159,104 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }
             .map(|_| ())
             .map_err(|e| KernelError::Backend(format!("launch sigmoid_mul len={len}: {e}")))
+    }
+
+    fn mix_split_silu(
+        &self,
+        merged: &CudaBuf,
+        scale: f32,
+        low_rank: usize,
+        streams: usize,
+        low_activated: &mut CudaBuf,
+        inject: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = low_rank + streams;
+        if total == 0 {
+            return Ok(());
+        }
+        need(
+            merged,
+            "mix_split_silu merged",
+            byte_count(&[total, 4], "mix_split_silu merged")?,
+        )?;
+        need(
+            low_activated,
+            "mix_split_silu low_activated",
+            byte_count(&[low_rank, 4], "mix_split_silu low_activated")?,
+        )?;
+        need(
+            inject,
+            "mix_split_silu inject",
+            byte_count(&[streams, 4], "mix_split_silu inject")?,
+        )?;
+
+        let f = self.func("mix_split_silu")?;
+        let total_u32 = as_u32(total, "mix_split_silu length")?;
+        let low_rank_u32 = as_u32(low_rank, "mix_split_silu low rank")?;
+        let streams_u32 = as_u32(streams, "mix_split_silu stream count")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&merged.data);
+        builder.arg(&mut low_activated.data);
+        builder.arg(&mut inject.data);
+        builder.arg(&low_rank_u32);
+        builder.arg(&streams_u32);
+        builder.arg(&scale);
+        // SAFETY: merged holds low_rank + streams floats, low_activated holds
+        // low_rank and inject holds streams; the kernel reads the merged floats
+        // once each and writes one float of one of the two outputs.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch mix_split_silu low_rank={low_rank} streams={streams}: {e}"
+            ))
+        })
+    }
+
+    fn mix_gate_mean(
+        &self,
+        normed: &CudaBuf,
+        gate: &CudaBuf,
+        streams: usize,
+        stream_len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = streams * stream_len;
+        if stream_len == 0 || streams == 0 {
+            return Ok(());
+        }
+        need(
+            normed,
+            "mix_gate_mean normed",
+            byte_count(&[total, 4], "mix_gate_mean normed")?,
+        )?;
+        need(
+            gate,
+            "mix_gate_mean gate",
+            byte_count(&[total, 4], "mix_gate_mean gate")?,
+        )?;
+        need(
+            out,
+            "mix_gate_mean out",
+            byte_count(&[stream_len, 4], "mix_gate_mean out")?,
+        )?;
+
+        let f = self.func("mix_gate_mean")?;
+        let streams_u32 = as_u32(streams, "mix_gate_mean stream count")?;
+        let stream_len_u32 = as_u32(stream_len, "mix_gate_mean stream length")?;
+        let cfg = elementwise_launch_config(stream_len_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&normed.data);
+        builder.arg(&gate.data);
+        builder.arg(&mut out.data);
+        builder.arg(&streams_u32);
+        builder.arg(&stream_len_u32);
+        // SAFETY: normed and gate hold streams * stream_len floats and out
+        // holds stream_len; the kernel reads the first two and writes the third.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch mix_gate_mean streams={streams} stream_len={stream_len}: {e}"
+            ))
+        })
     }
 
     /// `out[i] = x[i] * sigmoid(x[i])`.

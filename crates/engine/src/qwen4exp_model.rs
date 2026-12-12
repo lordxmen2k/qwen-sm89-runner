@@ -118,12 +118,8 @@ struct Scratch<B: Backend> {
     qkvz: B::Buf,
     /// The beta and the alpha of a linear layer.
     ba: B::Buf,
-    /// What the convolution of a linear layer reads.
-    conv_in: B::Buf,
     /// What the convolution of a linear layer writes, before the silu.
     conv_out: B::Buf,
-    /// The same, after the silu.
-    conv_silu: B::Buf,
     /// The convolved query of a linear layer, before and after its norm.
     q_lin: B::Buf,
     q_scaled: B::Buf,
@@ -132,8 +128,6 @@ struct Scratch<B: Backend> {
     k_scaled: B::Buf,
     /// The convolved value.
     v_lin: B::Buf,
-    /// The gate of the gated norm of a linear layer.
-    z: B::Buf,
     /// The output of the delta rule.
     gdn_out: B::Buf,
     /// The same, after the gated norm.
@@ -733,15 +727,12 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             inject: backend.alloc(hc * 4)?,
             qkvz: backend.alloc((conv_dim + value_dim) * 4)?,
             ba: backend.alloc(2 * v_heads * 4)?,
-            conv_in: backend.alloc(conv_dim * 4)?,
             conv_out: backend.alloc(conv_dim * 4)?,
-            conv_silu: backend.alloc(conv_dim * 4)?,
             q_lin: backend.alloc(key_dim * 4)?,
             q_scaled: backend.alloc(key_dim * 4)?,
             k_lin: backend.alloc(key_dim * 4)?,
             k_scaled: backend.alloc(key_dim * 4)?,
             v_lin: backend.alloc(value_dim * 4)?,
-            z: backend.alloc(value_dim * 4)?,
             gdn_out: backend.alloc(value_dim * 4)?,
             normed: backend.alloc(value_dim * 4)?,
             gate_lin: backend.alloc(v_heads * 4)?,
@@ -1252,11 +1243,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let head_down = self.map.head_down.clone();
         let head_up = self.map.head_up.clone();
         self.timed_device("head_mix", |engine| {
-            engine.mix(&head_norm, &head_down, &head_up, false)?;
-            engine
-                .backend
-                .copy_range(&engine.hc.mixed, 0, &mut engine.scratch.mixed, 0, h)
-                .map_err(EngineError::from)
+            engine.mix(&head_norm, &head_down, &head_up, false)
         })?;
 
         let output_name = self.map.output.clone();
@@ -1289,8 +1276,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// multiplies the normalised residual; the streams are collapsed by their
     /// mean.
     ///
-    /// The result is left in `hc.mixed`, and the injection rows in `hc.inject`
-    /// when there are any.
+    /// The result is left in `scratch.mixed`, and the injection rows in
+    /// `scratch.inject` when there are any.
     fn mix(&mut self, norm: &str, down: &str, up: &str, inject: bool) -> Result<(), EngineError> {
         self.mix_prepare(norm, down, up)?;
         self.mix_launches(norm, down, up, inject)
@@ -1323,7 +1310,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         })
     }
 
-    /// A mixer and the two copies that hand its result to the block.
+    /// A mixer, which leaves its result where the block reads it.
     fn mix_and_scatter(
         &mut self,
         norm: &str,
@@ -1331,16 +1318,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         up: &str,
         inject: bool,
     ) -> Result<(), EngineError> {
-        let hc = self.cfg.hc_count;
-        let h = self.cfg.embedding_length;
-        self.mix_launches(norm, down, up, inject)?;
-        self.backend
-            .copy_range(&self.hc.mixed, 0, &mut self.scratch.mixed, 0, h)?;
-        if inject {
-            self.backend
-                .copy_range(&self.hc.inject, 0, &mut self.scratch.inject, 0, hc)?;
-        }
-        Ok(())
+        self.mix_launches(norm, down, up, inject)
     }
 
     /// The launches of a mixer, and nothing else: no weight is moved, no memory
@@ -1384,25 +1362,17 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &self.hc.normed,
                 &mut self.hc.merged,
             )?;
-            self.backend.scale(
-                1.0 / hc as f32,
+            // The scale, the split of the two halves and the silu, in one
+            // launch: the low-rank rows go to the gate projection and the
+            // injection rows straight to where the scatter reads them.
+            self.backend.mix_split_silu(
                 &self.hc.merged,
-                rows,
-                &mut self.hc.merged_scaled,
+                1.0 / hc as f32,
+                low_rank,
+                if inject { hc } else { 0 },
+                &mut self.hc.low_activated,
+                &mut self.scratch.inject,
             )?;
-            self.backend
-                .copy_range(&self.hc.merged_scaled, 0, &mut self.hc.low, 0, low_rank)?;
-            if inject {
-                self.backend.copy_range(
-                    &self.hc.merged_scaled,
-                    low_rank,
-                    &mut self.hc.inject,
-                    0,
-                    hc,
-                )?;
-            }
-            self.backend
-                .silu(&self.hc.low, low_rank, &mut self.hc.low_activated)?;
         }
         {
             let meta = self.index.get(up)?;
@@ -1417,10 +1387,15 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut self.hc.gate,
             )?;
         }
-        self.backend
-            .sigmoid_mul(&self.hc.normed, &self.hc.gate, hc_dim, &mut self.hc.gated)?;
-        self.backend
-            .stream_mean(&self.hc.gated, hc, h, &mut self.hc.mixed)?;
+        // The sigmoid gate and the mean of the streams, in one launch, written
+        // where the block reads it.
+        self.backend.mix_gate_mean(
+            &self.hc.normed,
+            &self.hc.gate,
+            hc,
+            h,
+            &mut self.scratch.mixed,
+        )?;
         Ok(())
     }
 
@@ -1718,14 +1693,9 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         }
 
         // The convolution reads the history and the new sample, and tap zero
-        // belongs to the oldest sample of the window.
-        self.backend.copy_range(
-            &self.scratch.qkvz,
-            0,
-            &mut self.scratch.conv_in,
-            0,
-            conv_dim,
-        )?;
+        // belongs to the oldest sample of the window. The new sample is the
+        // first `conv_dim` floats of the projection, so the convolution reads
+        // them where they are.
         {
             let kernel = self.conv_kernel[index_of_layer].as_ref().ok_or_else(|| {
                 EngineError::MissingTensor(format!("the convolution of layer {index_of_layer}"))
@@ -1737,70 +1707,46 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             })?;
             self.backend.conv1d_depthwise(
                 history,
-                &self.scratch.conv_in,
+                &self.scratch.qkvz,
                 kernel,
                 conv_dim,
                 taps,
                 &mut self.scratch.conv_out,
             )?;
         }
-        self.backend.silu(
+        // The silu of the convolution output, split into the query, the key and
+        // the value, in one launch.
+        self.backend.gdn_split_silu(
             &self.scratch.conv_out,
-            conv_dim,
-            &mut self.scratch.conv_silu,
-        )?;
-        self.backend.copy_range(
-            &self.scratch.conv_silu,
-            0,
-            &mut self.scratch.q_lin,
-            0,
             key_dim,
-        )?;
-        self.backend.copy_range(
-            &self.scratch.conv_silu,
-            key_dim,
-            &mut self.scratch.k_lin,
-            0,
-            key_dim,
-        )?;
-        self.backend.copy_range(
-            &self.scratch.conv_silu,
-            2 * key_dim,
-            &mut self.scratch.v_lin,
-            0,
             value_dim,
+            &mut self.scratch.q_lin,
+            &mut self.scratch.k_lin,
+            &mut self.scratch.v_lin,
         )?;
 
         // The query and the key reach the recurrence as unit vectors: the norm
         // of the reference is an RMS norm over one head with the epsilon divided
         // by the width, scaled by the reciprocal of the square root of the
         // width, which is a division by the square root of the sum of the
-        // squares plus the epsilon.
-        self.backend.rmsnorm_heads(
-            &mut self.scratch.q_lin,
-            &self.ones,
-            k_heads,
-            state,
-            eps / state as f32,
-        )?;
-        self.backend.rmsnorm_heads(
-            &mut self.scratch.k_lin,
-            &self.ones,
-            k_heads,
-            state,
-            eps / state as f32,
-        )?;
+        // squares plus the epsilon. The norm and that scale are one launch.
         let unit = 1.0 / (state as f32).sqrt();
-        self.backend.scale(
-            unit,
+        self.backend.rmsnorm_heads_scaled(
             &self.scratch.q_lin,
-            key_dim,
+            &self.ones,
+            k_heads,
+            state,
+            eps / state as f32,
+            unit,
             &mut self.scratch.q_scaled,
         )?;
-        self.backend.scale(
-            unit,
+        self.backend.rmsnorm_heads_scaled(
             &self.scratch.k_lin,
-            key_dim,
+            &self.ones,
+            k_heads,
+            state,
+            eps / state as f32,
+            unit,
             &mut self.scratch.k_scaled,
         )?;
 
@@ -1829,16 +1775,12 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             self.backend
                 .rmsnorm_heads(&mut self.scratch.gdn_out, buf, v_heads, state, eps)?;
         }
-        self.backend.copy_range(
+        // The gate of the output norm is a range of the projection the
+        // convolution read the first half of, so it is read where it is.
+        self.backend.sigmoid_mul_offset(
+            &self.scratch.gdn_out,
             &self.scratch.qkvz,
             conv_dim,
-            &mut self.scratch.z,
-            0,
-            value_dim,
-        )?;
-        self.backend.sigmoid_mul(
-            &self.scratch.gdn_out,
-            &self.scratch.z,
             value_dim,
             &mut self.scratch.normed,
         )?;

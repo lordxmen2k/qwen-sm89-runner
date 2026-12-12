@@ -804,6 +804,124 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn mix_split_silu(
+        &self,
+        merged: &CpuBuf,
+        scale: f32,
+        low_rank: usize,
+        streams: usize,
+        low_activated: &mut CpuBuf,
+        inject: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        merged.need("mix_split_silu merged", (low_rank + streams) * 4)?;
+        low_activated.need("mix_split_silu low_activated", low_rank * 4)?;
+        inject.need("mix_split_silu inject", streams * 4)?;
+        for i in 0..low_rank {
+            let v = merged.f32_at(i) * scale;
+            low_activated.set_f32(i, v / (1.0 + (-v).exp()));
+        }
+        for i in 0..streams {
+            inject.set_f32(i, merged.f32_at(low_rank + i) * scale);
+        }
+        Ok(())
+    }
+
+    fn mix_gate_mean(
+        &self,
+        normed: &CpuBuf,
+        gate: &CpuBuf,
+        streams: usize,
+        stream_len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        normed.need("mix_gate_mean normed", streams * stream_len * 4)?;
+        gate.need("mix_gate_mean gate", streams * stream_len * 4)?;
+        out.need("mix_gate_mean out", stream_len * 4)?;
+        for i in 0..stream_len {
+            let mut acc = 0.0f32;
+            for s in 0..streams {
+                let at = s * stream_len + i;
+                let g = gate.f32_at(at);
+                acc += normed.f32_at(at) / (1.0 + (-g).exp());
+            }
+            out.set_f32(i, acc * (1.0 / streams as f32));
+        }
+        Ok(())
+    }
+
+    fn gdn_split_silu(
+        &self,
+        x: &CpuBuf,
+        key_dim: usize,
+        value_dim: usize,
+        q: &mut CpuBuf,
+        k: &mut CpuBuf,
+        v: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = 2 * key_dim + value_dim;
+        x.need("gdn_split_silu x", total * 4)?;
+        q.need("gdn_split_silu q", key_dim * 4)?;
+        k.need("gdn_split_silu k", key_dim * 4)?;
+        v.need("gdn_split_silu v", value_dim * 4)?;
+        for i in 0..key_dim {
+            let a = x.f32_at(i);
+            q.set_f32(i, a / (1.0 + (-a).exp()));
+            let b = x.f32_at(key_dim + i);
+            k.set_f32(i, b / (1.0 + (-b).exp()));
+        }
+        for i in 0..value_dim {
+            let c = x.f32_at(2 * key_dim + i);
+            v.set_f32(i, c / (1.0 + (-c).exp()));
+        }
+        Ok(())
+    }
+
+    fn rmsnorm_heads_scaled(
+        &self,
+        x: &CpuBuf,
+        weight: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+        scale: f32,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        x.need("rmsnorm_heads_scaled x", heads * head_dim * 4)?;
+        weight.need("rmsnorm_heads_scaled weight", head_dim * 4)?;
+        out.need("rmsnorm_heads_scaled out", heads * head_dim * 4)?;
+        for h in 0..heads {
+            let off = h * head_dim;
+            let mut sum_sq = 0.0f32;
+            for d in 0..head_dim {
+                let v = x.f32_at(off + d);
+                sum_sq += v * v;
+            }
+            let inv = 1.0 / (sum_sq / head_dim as f32 + eps).sqrt();
+            for d in 0..head_dim {
+                out.set_f32(off + d, x.f32_at(off + d) * inv * weight.f32_at(d) * scale);
+            }
+        }
+        Ok(())
+    }
+
+    fn sigmoid_mul_offset(
+        &self,
+        x: &CpuBuf,
+        y: &CpuBuf,
+        y_offset: usize,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        x.need("sigmoid_mul_offset x", len * 4)?;
+        y.need("sigmoid_mul_offset y", (y_offset + len) * 4)?;
+        out.need("sigmoid_mul_offset out", len * 4)?;
+        for i in 0..len {
+            let g = y.f32_at(y_offset + i);
+            out.set_f32(i, x.f32_at(i) / (1.0 + (-g).exp()));
+        }
+        Ok(())
+    }
+
     fn sigmoid(&self, x: &CpuBuf, len: usize, out: &mut CpuBuf) -> Result<(), KernelError> {
         x.need("sigmoid x", len * 4)?;
         out.need("sigmoid out", len * 4)?;

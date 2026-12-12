@@ -131,19 +131,18 @@ pub fn hc_mix<B: Backend>(
         &scratch.normed,
         &mut scratch.merged,
     )?;
-    backend.scale(
-        1.0 / hc as f32,
+
+    // The scale, the split of the two halves and the silu of the low-rank rows,
+    // in one launch. The low-rank rows are the first `low_rank`, the injection
+    // the last `hc`.
+    backend.mix_split_silu(
         &scratch.merged,
-        low_rank + hc,
-        &mut scratch.merged_scaled,
+        1.0 / hc as f32,
+        low_rank,
+        hc,
+        &mut scratch.low_activated,
+        &mut scratch.inject,
     )?;
-
-    // The low-rank rows are the first `low_rank`, the injection the last `hc`.
-    backend.copy_range(&scratch.merged_scaled, 0, &mut scratch.low, 0, low_rank)?;
-    backend.copy_range(&scratch.merged_scaled, low_rank, &mut scratch.inject, 0, hc)?;
-
-    // 3. only the low-rank rows are activated.
-    backend.silu(&scratch.low, low_rank, &mut scratch.low_activated)?;
 
     // 4. the gate over the whole wide residual.
     backend.gemv(
@@ -155,11 +154,15 @@ pub fn hc_mix<B: Backend>(
         &mut scratch.gate,
     )?;
 
-    // 5. a sigmoid gate, not a silu gate.
-    backend.sigmoid_mul(&scratch.normed, &scratch.gate, hc_dim, &mut scratch.gated)?;
-
-    // 6. the mean of the streams.
-    backend.stream_mean(&scratch.gated, hc, n_embd, &mut scratch.mixed)?;
+    // 5. a sigmoid gate, not a silu gate, and 6. the mean of the streams: one
+    // launch, with the additions in the order the two kernels used.
+    backend.mix_gate_mean(
+        &scratch.normed,
+        &scratch.gate,
+        hc,
+        n_embd,
+        &mut scratch.mixed,
+    )?;
 
     Ok(())
 }

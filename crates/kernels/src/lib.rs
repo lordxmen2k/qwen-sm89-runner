@@ -460,6 +460,109 @@ pub trait Backend {
         Err(Self::unimplemented("silu"))
     }
 
+    /// The two halves of the merged projection of a hyper-connection mixer, in
+    /// one launch.
+    ///
+    /// `merged` holds `low_rank + streams` floats. The first `low_rank` are
+    /// scaled and go through a silu into `low_activated`; the last `streams`
+    /// are scaled into `inject`, which is how the injection rows of a mixer
+    /// reach the scatter. A mixer with no injection passes `streams` of zero
+    /// and writes nothing into `inject`.
+    ///
+    /// This is what a scale, two copies and a silu do one after the other, in
+    /// the same order, so the answers are the same to the last bit; what it
+    /// saves is three launches of a few hundred floats each.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_split_silu(
+        &self,
+        _merged: &Self::Buf,
+        _scale: f32,
+        _low_rank: usize,
+        _streams: usize,
+        _low_activated: &mut Self::Buf,
+        _inject: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("mix_split_silu"))
+    }
+
+    /// The gate of a hyper-connection mixer and the mean of its streams, in one
+    /// launch: `out[i] = (1 / streams) * Σ_s normed[s * stream_len + i] *
+    /// sigmoid(gate[s * stream_len + i])`.
+    ///
+    /// This is what a sigmoid gate and a stream mean do one after the other, in
+    /// the same order, so the answers are the same to the last bit; what it
+    /// saves is a launch over the whole wide residual and the buffer the gate
+    /// used to be written into.
+    fn mix_gate_mean(
+        &self,
+        _normed: &Self::Buf,
+        _gate: &Self::Buf,
+        _streams: usize,
+        _stream_len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("mix_gate_mean"))
+    }
+
+    /// The silu of the convolution output of a gated delta net, split into the
+    /// query, the key and the value, in one launch.
+    ///
+    /// `x` holds `2 * key_dim + value_dim` floats: the first run is the query,
+    /// the second the key and the last the value. Each of the three outputs
+    /// receives the silu of its own run.
+    ///
+    /// This is what a silu and three copies do one after the other, so the
+    /// answers are the same to the last bit; what it saves is three launches of
+    /// a few thousand floats each.
+    fn gdn_split_silu(
+        &self,
+        _x: &Self::Buf,
+        _key_dim: usize,
+        _value_dim: usize,
+        _q: &mut Self::Buf,
+        _k: &mut Self::Buf,
+        _v: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gdn_split_silu"))
+    }
+
+    /// The norm of every head and a scale of the result, in one launch:
+    /// `out[h * head_dim + d] = x[h * head_dim + d] * inv * weight[d] * scale`,
+    /// where `inv` is the reciprocal of the root mean square of the head.
+    ///
+    /// `out` may be the buffer `x` is. This is what `rmsnorm_heads` and a scale
+    /// do one after the other, with the same order of the multiplications.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_heads_scaled(
+        &self,
+        _x: &Self::Buf,
+        _weight: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _eps: f32,
+        _scale: f32,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rmsnorm_heads_scaled"))
+    }
+
+    /// `out[i] = x[i] * sigmoid(y[y_offset + i])` for `len` f32 elements: the
+    /// gate of a gated delta net, whose second operand is a range of a larger
+    /// projection.
+    ///
+    /// This is what a copy of that range and a `sigmoid_mul` do one after the
+    /// other, so the answers are the same to the last bit.
+    fn sigmoid_mul_offset(
+        &self,
+        _x: &Self::Buf,
+        _y: &Self::Buf,
+        _y_offset: usize,
+        _len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("sigmoid_mul_offset"))
+    }
+
     /// `out[i] = 1 / (1 + exp(-x[i]))` for `len` f32 elements.
     ///
     /// The injection weights of a hyper-connection are turned into scatter
