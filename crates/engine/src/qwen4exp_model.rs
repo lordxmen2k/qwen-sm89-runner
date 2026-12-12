@@ -197,6 +197,29 @@ struct KvCache<B: Backend> {
 /// it grows by afterwards.
 const KV_MIN_ROWS: usize = 256;
 
+/// How many tokens of a prompt this engine reads together.
+///
+/// The number is a trade the routing of the model decides: a window reads every
+/// expert its tokens route to once, where a path that reads one token at a time
+/// reads each of them once for every token that chose it. On the 35B, measured
+/// over a prompt of real text, a window of 16 tokens reads 3.10 times fewer
+/// experts and a window of 64 reads 6.86 times fewer. A larger window reads
+/// fewer experts again and answers a stop later.
+pub const PROMPT_WINDOW: usize = 64;
+
+/// The buffers a window of tokens is read with.
+///
+/// A prompt is read layer by layer rather than token by token: the wide
+/// residual of every token of the window is in place before a layer reads any
+/// of them, which is what lets a layer work on several tokens at once.
+struct Window<B: Backend> {
+    /// The wide residual of every token of the window, one after the other:
+    /// `tokens` rows of `hc * embedding_length` floats.
+    residual: B::Buf,
+    /// How many tokens the buffer holds.
+    tokens: usize,
+}
+
 /// A cache of `rows` rows of `width` floats, all zero.
 ///
 /// The allocation is asked for instead of taken: a context whose cache does
@@ -301,6 +324,11 @@ pub struct Qwen4ExpEngine<B: Backend> {
     regions: RegionTimer,
     /// The experts every token routes to, when a caller asked for them.
     expert_use: Option<ExpertUse>,
+    /// The buffers of the window a prompt is read with, asked for the first
+    /// time a prompt is read.
+    window: Option<Window<B>>,
+    /// How many tokens of a prompt are read together.
+    prompt_window: usize,
 }
 
 /// The tensors of one layer that a forward pass moves onto the device one at a
@@ -801,6 +829,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             capture: CapturePlan::default(),
             regions: RegionTimer::default(),
             expert_use: None,
+            window: None,
+            prompt_window: PROMPT_WINDOW,
         })
     }
 
@@ -961,6 +991,20 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.regions.times()
     }
 
+    /// How many tokens of a prompt this engine reads together.
+    pub fn prompt_window(&self) -> usize {
+        self.prompt_window
+    }
+
+    /// Reads a prompt `window` tokens at a time from now on.
+    ///
+    /// A window of one token is the path that reads a prompt one token at a
+    /// time, and it is what a caller that has to answer a stop between two
+    /// tokens asks for. A window of zero is read as one.
+    pub fn set_prompt_window(&mut self, window: usize) {
+        self.prompt_window = window.max(1);
+    }
+
     /// Runs `work`, measuring it as a host region: the time it takes, whatever
     /// the host spends in it.
     fn timed_host<T>(
@@ -1066,14 +1110,15 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.download(&self.scratch.logits, vocab)
     }
 
-    /// A whole prompt through the model, one token at a time, and the logits
-    /// of the token after the last one.
+    /// A whole prompt through the model, and the logits of the token after the
+    /// last one.
     ///
-    /// Only the logits of the last token come back to the host: a prompt is
-    /// read to know what follows it, and the tokens before the last one are
-    /// never sampled. Every token does the work `forward` does for it, so the
-    /// answers are the same. What a prompt saves is the wait for the device
-    /// and the copy of the logits, once for every token but the last.
+    /// The prompt is read `prompt_window` tokens at a time. Only the logits of
+    /// the last token come back to the host: a prompt is read to know what
+    /// follows it, and the tokens before the last one are never sampled, so the
+    /// projection of the vocabulary runs once for the whole prompt and not once
+    /// for every token of it. Every token does the work `forward` does for it,
+    /// so the answers are the same.
     pub fn forward_prompt(
         &mut self,
         tokens: &[u32],
@@ -1089,13 +1134,171 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 ctx: self.ctx,
             });
         }
-        for (offset, token) in tokens.iter().enumerate() {
-            self.forward_token(*token, start + offset)?;
+        let window = self.prompt_window.max(1);
+        let mut rows_of_last = 0usize;
+        for (at, chunk) in tokens.chunks(window).enumerate() {
+            self.forward_window(chunk, start + at * window)?;
+            rows_of_last = chunk.len();
         }
+        // The head reads the wide residual of the last token, which the last
+        // window left in its last row.
+        self.stage_in(rows_of_last - 1)?;
+        self.head()?;
         let vocab = self.cfg.vocab_size;
         self.backend.sync()?;
         let _site = kernels::DownloadScope::new("logits");
         self.download(&self.scratch.logits, vocab)
+    }
+
+    /// The layers of the trunk for several tokens at once, which leaves the
+    /// wide residual of every token of the window in the window.
+    ///
+    /// The tokens are read layer by layer and not token by token: the residual
+    /// of every token of the window is in place before a layer reads any of
+    /// them, which is what lets a layer work on several tokens at once. A layer
+    /// that cannot yet read several tokens reads them one at a time, through
+    /// the same launches the path of a single token uses, so a window computes
+    /// what the tokens compute.
+    fn forward_window(&mut self, tokens: &[u32], start: usize) -> Result<(), EngineError> {
+        if tokens.is_empty() {
+            return Err(EngineError::EmptyPrompt);
+        }
+        let vocab = self.cfg.vocab_size;
+        for (offset, token) in tokens.iter().enumerate() {
+            if start + offset >= self.ctx {
+                return Err(EngineError::ContextExceeded {
+                    pos: start + offset,
+                    ctx: self.ctx,
+                });
+            }
+            if *token as usize >= vocab {
+                return Err(EngineError::UnsupportedShape(format!(
+                    "the token {token} is outside the vocabulary of {vocab} tokens"
+                )));
+            }
+        }
+        // The caches of the attention layers hold the cells of the window
+        // before the first layer reads one.
+        self.reserve_kv_rows(start + tokens.len())?;
+        self.ensure_window(tokens.len())?;
+
+        // The tokens of the window are in the sequence before the first layer
+        // reads one: the n-gram embedding of a token reads the tokens before it.
+        let base = self.tokens.len();
+        self.tokens.extend_from_slice(tokens);
+
+        // The embedding of every token is one row of the table, and the wide
+        // residual of a token starts as `hc` identical copies of it.
+        for (offset, token) in tokens.iter().enumerate() {
+            self.timed_device("embed", |engine| {
+                let name = engine.map.token_embd.clone();
+                let meta = engine.index.get(&name)?;
+                let host = host_bytes(&engine.model, &engine.index, &name)?;
+                let buf = engine.residency.take(&engine.backend, &name, host)?;
+                engine
+                    .backend
+                    .gather_row(
+                        meta.ty,
+                        buf,
+                        meta.rows,
+                        meta.cols,
+                        *token as usize,
+                        &mut engine.scratch.mixed,
+                    )
+                    .map_err(EngineError::from)
+            })?;
+            self.scatter_embedding(offset)?;
+        }
+
+        let layers = self.cfg.trunk_layers;
+        for i in 0..layers {
+            let layer = self.map.layers[i].clone();
+            for offset in 0..tokens.len() {
+                self.stage_in(offset)?;
+                self.layer_of_token(i, &layer, start + offset, base + offset)?;
+                self.stage_out(offset)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the window able to hold `tokens` tokens.
+    ///
+    /// The buffer is asked for rather than taken, and it is replaced rather than
+    /// grown: nothing that was recorded points into it, because the moves
+    /// between the window and the buffers of a single token are not part of any
+    /// recording.
+    fn ensure_window(&mut self, tokens: usize) -> Result<(), EngineError> {
+        let held = self.window.as_ref().map_or(0, |window| window.tokens);
+        if held >= tokens {
+            return Ok(());
+        }
+        let hc_dim = self.cfg.hc_dim();
+        let buffer = self.backend.alloc(tokens * hc_dim * 4)?;
+        self.window = Some(Window {
+            residual: buffer,
+            tokens,
+        });
+        Ok(())
+    }
+
+    /// Moves the wide residual of row `row` of the window into `scratch`.
+    fn stage_in(&mut self, row: usize) -> Result<(), EngineError> {
+        let hc_dim = self.cfg.hc_dim();
+        let Some(window) = self.window.as_mut() else {
+            return Err(EngineError::MissingTensor(
+                "the window of a prompt is not there".to_owned(),
+            ));
+        };
+        self.backend.copy_range(
+            &window.residual,
+            row * hc_dim,
+            &mut self.scratch.residual,
+            0,
+            hc_dim,
+        )?;
+        Ok(())
+    }
+
+    /// Moves the wide residual of `scratch` into row `row` of the window.
+    fn stage_out(&mut self, row: usize) -> Result<(), EngineError> {
+        let hc_dim = self.cfg.hc_dim();
+        let Some(window) = self.window.as_mut() else {
+            return Err(EngineError::MissingTensor(
+                "the window of a prompt is not there".to_owned(),
+            ));
+        };
+        self.backend.copy_range(
+            &self.scratch.residual,
+            0,
+            &mut window.residual,
+            row * hc_dim,
+            hc_dim,
+        )?;
+        Ok(())
+    }
+
+    /// Scatters the embedding in `scratch.mixed` into the streams of row `row`
+    /// of the window.
+    fn scatter_embedding(&mut self, row: usize) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        let hc_dim = hc * h;
+        let Some(window) = self.window.as_mut() else {
+            return Err(EngineError::MissingTensor(
+                "the window of a prompt is not there".to_owned(),
+            ));
+        };
+        for stream in 0..hc {
+            self.backend.copy_range(
+                &self.scratch.mixed,
+                0,
+                &mut window.residual,
+                row * hc_dim + stream * h,
+                h,
+            )?;
+        }
+        Ok(())
     }
 
     /// One token through the whole model, leaving the logits of the token
@@ -1151,112 +1354,150 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             Ok(())
         })?;
 
-        for i in 0..cfg.trunk_layers {
+        let at = self.tokens.len() - 1;
+        self.trunk(pos, at)?;
+        self.head()?;
+        Ok(())
+    }
+
+    /// The layers of the trunk, for the token at `pos`, which is the token at
+    /// place `at` of the sequence.
+    ///
+    /// The wide residual of the token is in `scratch.residual` when this is
+    /// called and when it returns.
+    fn trunk(&mut self, pos: usize, at: usize) -> Result<(), EngineError> {
+        let layers = self.cfg.trunk_layers;
+        for i in 0..layers {
             let layer = self.map.layers[i].clone();
+            self.layer_of_token(i, &layer, pos, at)?;
+        }
+        Ok(())
+    }
 
-            if let Some(ple) = &layer.ple {
-                self.timed_host("ple", |engine| engine.ple(i, ple))?;
-            }
-
-            // The mixer that collapses the streams for the token mixer, and the
-            // two copies that hand its result to the block.
-            self.record_or_replay(
-                "mix_attn",
-                layer_slot(i, MIX_ATTN),
-                |engine| {
-                    engine.mix_prepared(
-                        &layer.hc_attn_norm,
-                        &layer.hc_attn_down_inject,
-                        &layer.hc_attn_up,
-                    )
-                },
-                |engine, _| {
-                    engine.mix_and_scatter(
-                        &layer.hc_attn_norm,
-                        &layer.hc_attn_down_inject,
-                        &layer.hc_attn_up,
-                        true,
-                    )
-                },
-            )?;
-
-            // The token mixer and the scatter of its output back into the
-            // streams. A gated delta net is the same sequence of launches for
-            // every token, so it is recorded with its scatter; a sparse
-            // attention reads the host, so its scatter is a sequence of its own.
-            match &layer.attention {
-                Qwen4ExpAttention::Linear { .. } => {
-                    self.record_or_replay(
-                        "attention_linear",
-                        layer_slot(i, BLOCK),
-                        |engine| {
-                            engine.linear_prepare(i, &layer).map(|recordable| Prepared {
-                                recordable,
-                                used: 0,
-                            })
-                        },
-                        |engine, _| {
-                            engine.linear_launches(i, &layer)?;
-                            engine.scatter()
-                        },
-                    )?;
-                }
-                Qwen4ExpAttention::Full { .. } => {
-                    self.timed_host("attention_full", |engine| engine.attention(i, &layer, pos))?;
-                    self.record_or_replay(
-                        "scatter",
-                        layer_slot(i, BLOCK),
-                        |_engine| {
-                            Ok(Prepared {
-                                recordable: true,
-                                used: 0,
-                            })
-                        },
-                        |engine, _| engine.scatter(),
-                    )?;
-                }
-            }
-
-            // The mixer that collapses the streams for the experts.
-            self.record_or_replay(
-                "mix_ffn",
-                layer_slot(i, MIX_FFN),
-                |engine| {
-                    engine.mix_prepared(
-                        &layer.hc_ffn_norm,
-                        &layer.hc_ffn_down_inject,
-                        &layer.hc_ffn_up,
-                    )
-                },
-                |engine, _| {
-                    engine.mix_and_scatter(
-                        &layer.hc_ffn_norm,
-                        &layer.hc_ffn_down_inject,
-                        &layer.hc_ffn_up,
-                        true,
-                    )
-                },
-            )?;
-
-            // The experts the token routed to, and the scatter of their output.
-            let shape = MoeShape {
-                experts: cfg.expert_count,
-                used: cfg.expert_used_count,
-                width: cfg.expert_ffn_length,
-                hidden: h,
-                shared_width: cfg.shared_expert_ffn_length,
-            };
-            self.record_or_replay(
-                "tail",
-                layer_slot(i, TAIL),
-                |engine| engine.tail_prepare(i, &layer, &shape),
-                |engine, used| {
-                    engine.tail_launches(&layer, &shape, used)?;
-                    engine.scatter()
-                },
-            )?;
+    /// One layer of the trunk, for the token at `pos`, which is the token at
+    /// place `at` of the sequence.
+    ///
+    /// The wide residual of the token is in `scratch.residual` when this is
+    /// called and when it returns, so a caller that reads several tokens
+    /// together moves the residual of each of them into place around this.
+    fn layer_of_token(
+        &mut self,
+        i: usize,
+        layer: &Qwen4ExpLayer,
+        pos: usize,
+        at: usize,
+    ) -> Result<(), EngineError> {
+        if let Some(ple) = &layer.ple {
+            self.timed_host("ple", |engine| engine.ple(i, ple, at))?;
         }
 
+        // The mixer that collapses the streams for the token mixer, and the
+        // two copies that hand its result to the block.
+        self.record_or_replay(
+            "mix_attn",
+            layer_slot(i, MIX_ATTN),
+            |engine| {
+                engine.mix_prepared(
+                    &layer.hc_attn_norm,
+                    &layer.hc_attn_down_inject,
+                    &layer.hc_attn_up,
+                )
+            },
+            |engine, _| {
+                engine.mix_and_scatter(
+                    &layer.hc_attn_norm,
+                    &layer.hc_attn_down_inject,
+                    &layer.hc_attn_up,
+                    true,
+                )
+            },
+        )?;
+
+        // The token mixer and the scatter of its output back into the
+        // streams. A gated delta net is the same sequence of launches for
+        // every token, so it is recorded with its scatter; a sparse
+        // attention reads the host, so its scatter is a sequence of its own.
+        match &layer.attention {
+            Qwen4ExpAttention::Linear { .. } => {
+                self.record_or_replay(
+                    "attention_linear",
+                    layer_slot(i, BLOCK),
+                    |engine| {
+                        engine.linear_prepare(i, &layer).map(|recordable| Prepared {
+                            recordable,
+                            used: 0,
+                        })
+                    },
+                    |engine, _| {
+                        engine.linear_launches(i, &layer)?;
+                        engine.scatter()
+                    },
+                )?;
+            }
+            Qwen4ExpAttention::Full { .. } => {
+                self.timed_host("attention_full", |engine| engine.attention(i, &layer, pos))?;
+                self.record_or_replay(
+                    "scatter",
+                    layer_slot(i, BLOCK),
+                    |_engine| {
+                        Ok(Prepared {
+                            recordable: true,
+                            used: 0,
+                        })
+                    },
+                    |engine, _| engine.scatter(),
+                )?;
+            }
+        }
+
+        // The mixer that collapses the streams for the experts.
+        self.record_or_replay(
+            "mix_ffn",
+            layer_slot(i, MIX_FFN),
+            |engine| {
+                engine.mix_prepared(
+                    &layer.hc_ffn_norm,
+                    &layer.hc_ffn_down_inject,
+                    &layer.hc_ffn_up,
+                )
+            },
+            |engine, _| {
+                engine.mix_and_scatter(
+                    &layer.hc_ffn_norm,
+                    &layer.hc_ffn_down_inject,
+                    &layer.hc_ffn_up,
+                    true,
+                )
+            },
+        )?;
+
+        // The experts the token routed to, and the scatter of their output.
+        let shape = MoeShape {
+            experts: self.cfg.expert_count,
+            used: self.cfg.expert_used_count,
+            width: self.cfg.expert_ffn_length,
+            hidden: self.cfg.embedding_length,
+            shared_width: self.cfg.shared_expert_ffn_length,
+        };
+        self.record_or_replay(
+            "tail",
+            layer_slot(i, TAIL),
+            |engine| engine.tail_prepare(i, &layer, &shape),
+            |engine, used| {
+                engine.tail_launches(&layer, &shape, used)?;
+                engine.scatter()
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The final mixer and the projection of the vocabulary, which leave the
+    /// logits of the token after this one in `scratch.logits`.
+    ///
+    /// The wide residual of the token is read from `scratch.residual`. A prompt
+    /// is read to know what follows it, and the tokens before the last one are
+    /// never sampled, so a prompt runs this for its last token alone.
+    fn head(&mut self) -> Result<(), EngineError> {
         // The final mixer is the output norm of this architecture: there is no
         // separate one, and the head mixer carries no injection rows.
         let head_norm = self.map.head_norm.clone();
@@ -2151,7 +2392,16 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     }
 
     /// The n-gram embedding of the layer that carries one.
-    fn ple(&mut self, index_of_layer: usize, ple: &Qwen4ExpPle) -> Result<(), EngineError> {
+    ///
+    /// `at` is the place of the token in the sequence: the tokens before it are
+    /// the ones the n-gram reads, and a window of tokens holds all of them
+    /// before the first layer reads one.
+    fn ple(
+        &mut self,
+        index_of_layer: usize,
+        ple: &Qwen4ExpPle,
+        at: usize,
+    ) -> Result<(), EngineError> {
         let hc = self.cfg.hc_count;
         let h = self.cfg.embedding_length;
         let hc_dim = hc * h;
@@ -2166,7 +2416,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         // resets everything at or before it, and a predecessor that is not
         // there reads as one; the token's own end-of-sequence does not cut its
         // own context.
-        let pos = self.tokens.len() - 1;
+        let pos = at;
         let mut window = vec![eos as u64; ngram];
         window[0] = self.tokens[pos] as u64;
         let mut cut = false;

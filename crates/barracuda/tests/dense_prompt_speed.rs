@@ -63,8 +63,14 @@ fn a_prompt_read_as_windows_is_measured_against_the_same_prompt_one_token_at_a_t
     let model = GgufModel::open(&path).expect("the model opens");
     let cfg = ArchConfig::from_metadata(model.metadata(), &model).expect("the model is read");
     let map = validate(&model, &cfg).expect("the model is one this build runs");
-    let mut engine =
-        Engine::new(CudaBackend::new().expect("the card"), &model, &cfg, &map, ctx).expect("the engine");
+    let mut engine = Engine::new(
+        CudaBackend::new().expect("the card"),
+        &model,
+        &cfg,
+        &map,
+        ctx,
+    )
+    .expect("the engine");
 
     // Tokens of the vocabulary, in no order a reader would recognise: what is
     // measured is the cost of reading a prompt, not the answer it gives.
@@ -73,7 +79,9 @@ fn a_prompt_read_as_windows_is_measured_against_the_same_prompt_one_token_at_a_t
 
     // A warm-up, so the first measurement does not pay for the page cache of
     // the file and the first upload of every weight.
-    engine.forward_prompt(&prompt[..prompt.len().min(32)], 0).expect("the warm-up reads");
+    engine
+        .forward_prompt(&prompt[..prompt.len().min(32)], 0)
+        .expect("the warm-up reads");
 
     let start = Instant::now();
     let mut want = Vec::new();
@@ -83,7 +91,9 @@ fn a_prompt_read_as_windows_is_measured_against_the_same_prompt_one_token_at_a_t
     let one_at_a_time = start.elapsed();
 
     let start = Instant::now();
-    let got = engine.forward_prompt(&prompt, 0).expect("the prompt is read");
+    let got = engine
+        .forward_prompt(&prompt, 0)
+        .expect("the prompt is read");
     let windowed = start.elapsed();
 
     let single_rate = prompt.len() as f64 / one_at_a_time.as_secs_f64();
@@ -98,7 +108,10 @@ fn a_prompt_read_as_windows_is_measured_against_the_same_prompt_one_token_at_a_t
         "windows of tokens:   {:.3} s, {window_rate:.1} tokens/s",
         windowed.as_secs_f64()
     );
-    println!("the windows are {:.2} times faster", window_rate / single_rate);
+    println!(
+        "the windows are {:.2} times faster",
+        window_rate / single_rate
+    );
 
     assert_eq!(
         got, want,
