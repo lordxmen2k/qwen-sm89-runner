@@ -419,18 +419,21 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-1123 passed, 0 failed, 140 ignored at the last code change. The ignored tests need
+1136 passed, 0 failed, 141 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, the real 35B model, or the models directory of
-this machine. Two of them can be run on purpose:
+this machine. Some of them can be run on purpose:
 ```powershell
 cargo test -p model --test detect -- --ignored
 cargo test -p model --test models_on_disk -- --ignored --nocapture
 cargo test --release --test real_model_run -- --ignored --nocapture
+cargo test --release -p barracuda --test real_model_experts -- --ignored --nocapture
 ```
 
 The second reads every `.gguf` file under the models directory and holds that
 each one is read and judged for a reason that names what is wrong. The third
-runs a real model that is larger than the card, with its weights streamed.
+runs a real model that is larger than the card, with its weights streamed. The
+fourth reads real text through that model and prints what a window of tokens
+would read together that a token at a time reads again.
 
 ---
 
@@ -443,41 +446,53 @@ fit the card, so both read from the file on every token.
 
 | | Barracuda | llama.cpp |
 |---|---|---|
-| decode at 2048 and deeper | 29.3 t/s (34.12 ms a token) | 29.4-32.2 t/s, median 30.8 |
-| decode at 512..1024 | 34.1 t/s (29.36 ms a token) | 38.3 t/s after a 512-token prompt |
-| prompt processing | about 31 t/s | 415-863 t/s at 2048 tokens |
-| launches a token | 222 | — |
+| decode at 2048 and deeper | 40.9 t/s (24.46 ms a token) | 45.4-45.7 t/s, median 45.5 |
+| decode at 512..1024 | 45.3 t/s (22.09 ms a token) | not measured at that depth |
+| prompt processing | 49.0 t/s (256 tokens) | 413-491 t/s at 2048, 361-404 at 512 |
+| launches a token | 248 | — |
 
-Decode is at parity: llama.cpp's own spread across five runs is wider than the
-gap to Barracuda. Prompt processing is 13 to 28 times behind, because Barracuda
-reads a prompt one token at a time through the decode path and has no batched
-path yet.
+Decode is 11% behind llama.cpp at depth, and the spread of llama.cpp's own
+three runs — 45.38 to 45.74 t/s — is far narrower than that gap. Prompt
+processing is 7 to 10 times behind, because Barracuda reads a prompt one token
+at a time through the decode path: the state of a gated delta net is a
+recurrence over tokens, so the layers of one token have to finish before the
+input of the next one exists, and a window of tokens cannot be read together
+until that state is computed as a scan over the window.
+
+What a window would save on the expert bytes is small, and measured. On 436
+tokens of real text a window of 64 tokens needs 6.87 times fewer expert reads
+than the same tokens one at a time, but the device already held 4650 of the
+5306 (layer, expert) pairs the prompt needed when the prompt was done, and a
+token moves 6.2 MiB against the 520 MiB it would move if the device held no
+expert at all. The cost of a token is its compute, not its bytes.
 
 Recording the per-layer launch sequences is what took the launches of a token
-from 2361 to 222, and the sequence of 2500 tokens from 89.2 s to 81.3 s:
+from 1698 to 248, and the sequence of 2500 tokens from 65.4 s to 60.4 s:
 
 | plan | launches a token | every token | the sequence |
 |---|---|---|---|
-| `none` | 2361 | 35.66 ms | 89.2 s |
-| `block+tail` | 1102 | 33.78 ms | 84.5 s |
-| `all` | 222 | 32.53 ms | 81.3 s |
+| `none` | 1698 | 26.15 ms | 65.4 s |
+| `block+tail` | 648 | 24.91 ms | 62.3 s |
+| `all` | 248 | 24.16 ms | 60.4 s |
 
 Every plan gives the same logits. `BARRACUDA_PROFILE_RECORDING` picks the plan
 for a profile run; a name that is not a plan stops the run rather than measuring
 something else.
 
-Two things move these numbers more than anything in the engine. A cold run of
-the same code is 63% slower, and the whole penalty is in reading the expert
-bytes. And the two engines evict each other: a Barracuda run that follows a
-llama.cpp run is 37% slower, because llama.cpp maps and touches the whole file.
+Two things move these numbers more than anything in the engine. The two engines
+evict each other: a Barracuda run that follows the llama.cpp runs is 58% slower
+(95.4 s against 60.4 s), because llama.cpp maps and touches the whole file. And
+a prompt of 2048 tokens costs llama.cpp between 413 and 491 tokens a second
+across three runs of the same command, because the 24 blocks of experts it
+keeps on the CPU do not fit the memory this machine has free — 18 GiB when the
+session of 2026-12-09 measured it.
 
-The full record — the commands, every run, the buckets of position, and what
-was not measured — is in
+The full record — the commands, every run, the buckets of position, what a
+prompt reads and what was not measured — is in
+`docs/superpowers/notes/2026-12-12-barracuda-against-llama-cpp.md`. The record
+of the session before, whose command also asked llama.cpp to fit for itself and
+so measured a larger context, is in
 `docs/superpowers/notes/2026-12-09-barracuda-against-llama-cpp.md`.
-
-The table above is the record of that session. It predates the four changes
-below, and llama.cpp has not been run again since, so its column is not a
-comparison with the numbers below.
 
 ---
 
@@ -576,6 +591,15 @@ cargo test --release -p barracuda --test real_model_profile the_time_of_one_toke
   convention it would need. A
   mixture-of-experts model whose blocks are attention plus experts is checked
   against a reference written from the arithmetic, on the CPU and on the card.
+- **A prompt is read one token at a time**, so it costs what a token costs: 49
+  tokens a second against 413 to 491 for llama.cpp on the same file. Reading a
+  window of tokens together needs the gated delta net of the 30 linear layers
+  computed as a scan over the window — its state is a recurrence over tokens, so
+  the layers of one token have to finish before the input of the next one exists
+  — and that scan does not exist yet. The expert bytes are not what it would
+  save: on 436 tokens of real text the device still held 4650 of the 5306
+  (layer, expert) pairs the prompt needed, and a token moves 6.2 MiB against the
+  520 MiB it would move with nothing held.
 - **A process that is killed leaves `endpoint.txt` behind** until the next
   start. A clean exit removes it and a hard kill cannot, so between the kill
   and the next start the file can still name a port nothing serves. The next
