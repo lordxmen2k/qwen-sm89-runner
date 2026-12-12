@@ -34,6 +34,7 @@
 //! `QWEN_SM89_REAL_MODEL`, then the 35B of `G:\models\UD-IQ4_XS`.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use engine::graph_plan::CapturePlan;
@@ -41,6 +42,24 @@ use engine::qwen4exp_model::Qwen4ExpEngine;
 use gguf::GgufModel;
 use kernels::{Backend, BackendStats, CudaBackend};
 use model::qwen4exp::{validate, Qwen4ExpConfig};
+
+/// The card, which the tests of this file may only use one at a time.
+///
+/// Each test here builds an engine of its own, and an engine of this model asks
+/// the card for most of what it has. The harness runs the tests of one binary
+/// at the same time, so two engines at once ask for more than the card holds and
+/// the second one fails to allocate. A test takes this lock before it opens the
+/// card and keeps it until its engine is gone.
+static CARD: Mutex<()> = Mutex::new(());
+
+/// The lock that keeps two real-model engines off the card at once.
+///
+/// A test that failed while it held the lock leaves it poisoned, and the next
+/// test takes it anyway: the lock is here to keep the engines apart, not to
+/// report that a test failed.
+fn card() -> MutexGuard<'static, ()> {
+    CARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// The edges of the buckets of position, in tokens.
 ///
@@ -137,6 +156,7 @@ impl Bucket {
 #[test]
 #[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
 fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
+    let _card = card();
     let Some(path) = real_model() else {
         println!("no qwen4exp model on this machine: nothing to profile");
         return;
@@ -388,6 +408,7 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
 #[test]
 #[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
 fn the_prompt_path_is_measured_against_the_decode_path() {
+    let _card = card();
     let Some(path) = real_model() else {
         println!("no qwen4exp model on this machine: nothing to profile");
         return;

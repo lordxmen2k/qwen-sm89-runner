@@ -26,6 +26,7 @@
 //! `QWEN_SM89_REAL_MODEL`, then the 35B of `G:\models\UD-IQ4_XS`.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use engine::graph_plan::CapturePlan;
 use engine::qwen4exp_model::Qwen4ExpEngine;
@@ -36,6 +37,24 @@ use tokenizer::Tokenizer;
 
 const NEEDLE: &str = "The vault code of the harbour office is 7391.";
 const QUESTION: &str = "What is the vault code of the harbour office? Answer with the number only.";
+
+/// The card, which the tests of this file may only use one at a time.
+///
+/// Each test here builds an engine of its own, and an engine of this model asks
+/// the card for most of what it has. The harness runs the tests of one binary
+/// at the same time, so two engines at once ask for more than the card holds and
+/// the second one fails to allocate. A test takes this lock before it opens the
+/// card and keeps it until its engine is gone.
+static CARD: Mutex<()> = Mutex::new(());
+
+/// The lock that keeps two real-model engines off the card at once.
+///
+/// A test that failed while it held the lock leaves it poisoned, and the next
+/// test takes it anyway: the lock is here to keep the engines apart, not to
+/// report that a test failed.
+fn card() -> MutexGuard<'static, ()> {
+    CARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn real_model() -> Option<PathBuf> {
     for name in [
@@ -64,6 +83,7 @@ fn number(name: &str, default: usize) -> usize {
 #[test]
 #[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
 fn the_logits_of_the_real_model_at_one_position_are_printed() {
+    let _card = card();
     let Some(path) = real_model() else {
         println!("no qwen4exp model on this machine: nothing to print");
         return;
@@ -160,6 +180,7 @@ fn the_logits_of_the_real_model_at_one_position_are_printed() {
 #[test]
 #[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
 fn every_capture_plan_gives_the_same_logits() {
+    let _card = card();
     let Some(path) = real_model() else {
         println!("no qwen4exp model on this machine: nothing to compare");
         return;
@@ -284,6 +305,7 @@ fn every_capture_plan_gives_the_same_logits() {
 #[test]
 #[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
 fn a_prompt_gives_the_logits_of_its_last_token() {
+    let _card = card();
     let Some(path) = real_model() else {
         println!("no qwen4exp model on this machine: nothing to compare");
         return;
