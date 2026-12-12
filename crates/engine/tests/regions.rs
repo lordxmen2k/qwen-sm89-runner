@@ -148,10 +148,14 @@ fn a_measured_token_reports_the_regions_it_ran() {
 
     let times = engine.region_times();
     assert!(!times.is_empty(), "a measured token reported no region");
-    for (name, calls, nanos) in &times {
+    for (name, calls, _) in &times {
         assert!(*calls > 0, "the region {name} was counted no times");
-        assert!(*nanos > 0, "the region {name} took no time at all");
     }
+    // A region that does almost nothing can fall between two ticks of the
+    // clock and measure no time at all, so what is asserted is that the token
+    // as a whole took time, not that each one of its regions did.
+    let total: u64 = times.iter().map(|(_, _, nanos)| *nanos).sum();
+    assert!(total > 0, "a measured token took no time at all: {times:?}");
     let calls = |wanted: &str| {
         times
             .iter()
