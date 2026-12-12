@@ -884,6 +884,65 @@ pub fn read_endpoint_file(path: &Path) -> Option<String> {
     Some(text)
 }
 
+/// Removes an endpoint file that names an address nothing serves.
+///
+/// A process that is killed cannot remove the file it wrote, so the file can
+/// outlive the endpoint it names and leave a script with an address that
+/// refuses the connection. An endpoint that starts sweeps such a file away
+/// before it writes its own, so a file that is there is a file that answers.
+///
+/// A file whose address answers is left alone: an endpoint that is running
+/// keeps the address its clients read. A file that holds no address, or one
+/// this build cannot read as one, is left alone too — it may not be ours, and
+/// a file that is not understood is never deleted.
+///
+/// The address that was removed is given back, so a caller can say what it
+/// removed; `None` means nothing was removed.
+pub fn remove_stale_endpoint_file(path: &Path) -> Option<String> {
+    let url = read_endpoint_file(path)?;
+    let address = address_of(&url)?;
+    if answers(&address) {
+        return None;
+    }
+    std::fs::remove_file(path).ok()?;
+    Some(url)
+}
+
+/// The `host:port` of a base URL, or `None` when the text is not one.
+///
+/// A URL without a port names no address this build can ask anything of, and
+/// a port that is not a number is not a port.
+fn address_of(base_url: &str) -> Option<String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let port = authority.rsplit(':').next()?;
+    let port: u16 = port.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let host = authority.strip_suffix(&format!(":{port}"))?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// Whether something accepts a connection at `address`.
+///
+/// The wait is short and bounded: an address that nothing serves must not
+/// hold the start of an endpoint for longer than a reader would wait for it.
+fn answers(address: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let Ok(mut addrs) = address.to_socket_addrs() else {
+        return false;
+    };
+    addrs.any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok())
+}
+
 /// A directory of the environment, or the working directory when the
 /// environment does not name one.
 fn base_directory(variable: &str) -> PathBuf {

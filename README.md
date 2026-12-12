@@ -571,8 +571,12 @@ cargo test --release -p barracuda --test real_model_profile the_time_of_one_toke
   convention it would need. A
   mixture-of-experts model whose blocks are attention plus experts is checked
   against a reference written from the arithmetic, on the CPU and on the card.
-- **A process that is killed leaves `endpoint.txt` behind**, naming a port
-  nothing serves. A clean exit removes it; a hard kill cannot.
+- **A process that is killed leaves `endpoint.txt` behind** until the next
+  start. A clean exit removes it and a hard kill cannot, so between the kill
+  and the next start the file can still name a port nothing serves. The next
+  endpoint to start removes a file whose address nothing serves, and says which
+  address it removed; a file whose address answers is never removed, and a file
+  this build cannot read as an address is left alone.
 - **The conversation panels do not paint the numbers of a reply.** They are the
   facts of the trace the call belongs to, in the tab of that trace. A reply that
   was cut short says so in the conversation; a whole one has no line under it.

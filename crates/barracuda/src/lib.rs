@@ -227,6 +227,12 @@ pub fn run_serve() -> Result<(), BarracudaError> {
     let server = server::Server::start(Arc::clone(&runtime), endpoint)
         .map_err(|e| BarracudaError::Message(e.to_string()))?;
 
+    // A file that named an address nothing served was removed by the start of
+    // the endpoint: saying so tells a reader why their script lost its URL.
+    if let Some(stale) = server.stale_endpoint_removed() {
+        eprintln!("barracuda: removed endpoint.txt, which named {stale} and nothing served it");
+    }
+
     // The first line is the URL the endpoint really bound.
     println!("{}", server.base_url());
     println!("barracuda: serving {model} at {}", server.base_url());

@@ -259,6 +259,8 @@ pub struct Server {
     runtime: Arc<Runtime>,
     /// The file the base URL is written to.
     file: Option<PathBuf>,
+    /// The address a stale endpoint file named, which this endpoint removed.
+    stale_removed: Option<String>,
     /// Whether the endpoint is still running.
     running: Arc<AtomicBool>,
     /// The thread the endpoint runs on.
@@ -278,6 +280,10 @@ impl Server {
         endpoint: Endpoint,
         file: PathBuf,
     ) -> Result<Server, ServerError> {
+        // A process that was killed cannot remove the file it wrote, so a file
+        // that names an address nothing serves is swept away before anything
+        // else: a start that fails must not leave that address behind either.
+        let stale_removed = persist::remove_stale_endpoint_file(&file);
         let address = format!("{}:{}", endpoint.bind, endpoint.port.unwrap_or(0));
         let listener = TcpListener::bind(&address).map_err(|e| ServerError::Bind {
             address: address.clone(),
@@ -321,9 +327,20 @@ impl Server {
             local,
             runtime,
             file: Some(file),
+            stale_removed,
             running,
             thread: Some(thread),
         })
+    }
+
+    /// The address an endpoint file named that nothing served, which this
+    /// endpoint removed when it started.
+    ///
+    /// It is `None` when there was no such file, when the file named an
+    /// endpoint that answers, or when the file held nothing this build could
+    /// read as an address.
+    pub fn stale_endpoint_removed(&self) -> Option<&str> {
+        self.stale_removed.as_deref()
     }
 
     /// The address the endpoint really bound.
