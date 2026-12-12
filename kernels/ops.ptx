@@ -3021,6 +3021,7 @@ $L__BB21_20:
 	@%p16 bra 	$L__BB21_20;
 
 $L__BB21_21:
+	bar.sync 	0;
 	@%p3 bra 	$L__BB21_24;
 
 	mov.u32 	%r31, %ntid.x;
@@ -3489,6 +3490,7 @@ $L__BB22_20:
 	@%p16 bra 	$L__BB22_20;
 
 $L__BB22_21:
+	bar.sync 	0;
 	@%p4 bra 	$L__BB22_24;
 
 	mov.u32 	%r28, %ntid.x;

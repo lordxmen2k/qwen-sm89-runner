@@ -349,6 +349,83 @@ fn attention_over_a_long_history_matches_the_cpu_reference() {
     );
 }
 
+/// The same history answers the same thing every time.
+///
+/// The kernel takes the largest score over every position and then writes the
+/// exponential of a score in place, so a thread that has finished reading can
+/// write a score another thread has not read yet, and that thread takes the
+/// largest of a list that already holds exponentials. A barrier between the two
+/// is what makes the answer of a head independent of the order the threads ran
+/// in, and without it a history of more than 128 positions was answered
+/// differently from one run to the next.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn the_same_history_answers_the_same_thing_every_time() {
+    let g = CudaBackend::new().unwrap();
+    let (q_heads, kv_heads, head_dim, ctx) = (16usize, 8usize, 128usize, 320usize);
+    let kv_dim = kv_heads * head_dim;
+    let q_dim = q_heads * head_dim;
+
+    let mut dev_k = g.alloc_bytes(ctx * kv_dim * 2).unwrap();
+    let mut dev_v = g.alloc_bytes(ctx * kv_dim * 2).unwrap();
+    for pos in 0..ctx {
+        let k = random_f32(kv_dim, 4000 + pos as u64);
+        let v = random_f32(kv_dim, 5000 + pos as u64);
+        g.kv_write(
+            &mut dev_k,
+            &mut dev_v,
+            &g.upload_bytes(&f32_bytes(&k)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&v)).unwrap(),
+            kv_heads,
+            head_dim,
+            head_dim,
+            pos,
+        )
+        .unwrap();
+    }
+
+    let q = g
+        .upload_bytes(&f32_bytes(&random_f32(q_dim, 6000)))
+        .unwrap();
+    let mut got = g.alloc_bytes(q_dim * 4).unwrap();
+    for pos in [0usize, 63, 127, 128, 129, 200, 255, 256, 300] {
+        g.attention_decode(
+            &q,
+            &dev_k,
+            &dev_v,
+            KvDType::F16,
+            q_heads,
+            kv_heads,
+            head_dim,
+            pos,
+            &mut got,
+        )
+        .unwrap();
+        let first = cuda_read(&g, &got);
+        for run in 1..40 {
+            g.attention_decode(
+                &q,
+                &dev_k,
+                &dev_v,
+                KvDType::F16,
+                q_heads,
+                kv_heads,
+                head_dim,
+                pos,
+                &mut got,
+            )
+            .unwrap();
+            let again = cuda_read(&g, &got);
+            assert_eq!(
+                again,
+                first,
+                "a history of {} positions: run {run} answered differently from the first",
+                pos + 1
+            );
+        }
+    }
+}
+
 /// The KV cache is f16, so both backends round the key and value vectors the
 /// same way before the attention sees them. The cache bytes themselves must be
 /// identical, not merely close.

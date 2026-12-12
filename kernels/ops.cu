@@ -307,6 +307,12 @@ extern "C" __global__ void attention_decode_f16(
     for (unsigned int t = 0; t < n; ++t) {
         mx = fmaxf(mx, scores[t]);
     }
+    // Every thread reads every score above and writes its own below. Without a
+    // barrier between the two a thread that has finished reading writes a score
+    // another thread has not read yet, and that thread takes the largest of a
+    // list that already holds exponentials: the answer of a head then depends on
+    // which thread ran first, and two runs of the same cells disagree.
+    __syncthreads();
     for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
         scores[t] = expf(scores[t] - mx);
     }
@@ -379,6 +385,14 @@ extern "C" __global__ void attention_cells_f32(
     for (unsigned int t = 0; t < n_cells; ++t) {
         mx = fmaxf(mx, sc[t]);
     }
+    // Every thread reads every score above and writes its own below. Without a
+    // barrier between the two a thread that has finished reading writes a score
+    // another thread has not read yet, and that thread takes the largest of a
+    // list that already holds exponentials: the answer of a head then depends on
+    // which thread ran first, and two runs of the same cells disagree. That was
+    // measured: a list of 128 cells answers the same thing every time and a list
+    // of 129 answered differently on 39 runs out of 39.
+    __syncthreads();
     for (unsigned int t = threadIdx.x; t < n_cells; t += blockDim.x) {
         sc[t] = expf(sc[t] - mx);
     }

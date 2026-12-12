@@ -392,3 +392,53 @@ fn the_scratch_can_be_asked_for_before_the_attention_runs() {
         &cpu_read(&c, &want),
     );
 }
+
+/// The same cells answer the same thing every time.
+///
+/// The kernel takes the largest score over every cell and then writes the
+/// exponential of a score in place, so a thread that has finished reading can
+/// write a score another thread has not read yet, and that thread takes the
+/// largest of a list that already holds exponentials. A barrier between the two
+/// is what makes the answer of a head independent of the order the threads ran
+/// in. Without it a list of 128 cells answered the same thing on 39 runs out of
+/// 39 and a list of 129 answered differently on 39 out of 39, which made every
+/// prompt longer than 128 cells unrepeatable.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn the_same_cells_answer_the_same_thing_every_time() {
+    let g = CudaBackend::new().unwrap();
+    let q_heads = 16;
+    let kv_heads = 4;
+    let head_dim = 64;
+    let rows = 1024;
+    let q = random_f32(q_heads * head_dim, 7);
+    let keys = random_f32(rows * kv_heads * head_dim, 11);
+    let values = random_f32(rows * kv_heads * head_dim, 13);
+
+    let mut gq = g.alloc(q.len() * 4).unwrap();
+    g.upload(&mut gq, &f32_bytes(&q)).unwrap();
+    let mut gk = g.alloc(keys.len() * 4).unwrap();
+    g.upload(&mut gk, &f32_bytes(&keys)).unwrap();
+    let mut gv = g.alloc(values.len() * 4).unwrap();
+    g.upload(&mut gv, &f32_bytes(&values)).unwrap();
+    let mut got = g.alloc(q_heads * head_dim * 4).unwrap();
+    // The scratch is asked for at its largest, so that no allocation of a
+    // scratch is part of what this measures.
+    g.reserve_attention_cells(rows, q_heads).unwrap();
+
+    for n_cells in [1usize, 64, 128, 129, 130, 200, 256, 257, 512, 700] {
+        let cells: Vec<u32> = (0..n_cells as u32).collect();
+        g.attention_cells(&gq, &gk, &gv, &cells, q_heads, kv_heads, head_dim, &mut got)
+            .unwrap();
+        let first = cuda_read(&g, &got);
+        for run in 1..40 {
+            g.attention_cells(&gq, &gk, &gv, &cells, q_heads, kv_heads, head_dim, &mut got)
+                .unwrap();
+            let again = cuda_read(&g, &got);
+            assert_eq!(
+                again, first,
+                "{n_cells} cells: run {run} answered differently from the first"
+            );
+        }
+    }
+}
