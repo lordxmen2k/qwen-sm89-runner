@@ -2231,13 +2231,15 @@ impl AnyEngine {
     ///
     /// A dense engine reads a window, so the weights of a layer are read once
     /// for the window instead of once for every token of it. The hybrid reads
-    /// one token: the state of its linear layers is a recurrence over tokens,
-    /// so a window would only be a loop with a longer wait before a stop is
-    /// read.
+    /// a window as well: the state of its linear layers is a recurrence over
+    /// tokens and still runs one token at a time, but the mixture of experts
+    /// reads every expert of the window once, and the projection of the
+    /// vocabulary runs for the last token of the window alone.
     fn prompt_window(&self) -> usize {
         match self {
             AnyEngine::Cpu(_) | AnyEngine::Cuda(_) => kernels::GEMM_MAX_BATCH,
-            AnyEngine::Qwen4ExpCpu(_) | AnyEngine::Qwen4ExpCuda(_) => 1,
+            AnyEngine::Qwen4ExpCpu(engine) => engine.prompt_window(),
+            AnyEngine::Qwen4ExpCuda(engine) => engine.prompt_window(),
         }
     }
 
