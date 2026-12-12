@@ -190,6 +190,26 @@ fn is_repo_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Whether a reference names a model the next run could load.
+///
+/// A file of this machine is a model when it is there: a path is used as it
+/// is, and a bare name is looked for where it was written and then in the
+/// directory the models are kept in, exactly as [`resolve_local`] looks. A
+/// reference the network serves is a model whether or not it is downloaded
+/// yet. A text that is neither names no model: a path to a file that is not
+/// there, a name that is nowhere, or a text that is not a reference at all.
+pub fn names_a_model(spec: &str, models_dir: &Path) -> bool {
+    match parse(spec) {
+        Ok(Source::Local(path)) => {
+            path.is_file() || (is_bare_name(&path) && models_dir.join(&path).is_file())
+        }
+        Ok(Source::HuggingFace { .. } | Source::HuggingFaceRepo { .. } | Source::Url { .. }) => {
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// The resolve URL for a Hugging Face repository file.
 pub fn hf_url(repo: &str, file: &str) -> String {
     hf_url_at(repo, file, hf::API_BASE)
@@ -1272,6 +1292,34 @@ mod tests {
             sink.finished
         );
         listener.asked();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reference_names_a_model_when_the_next_run_could_load_it() {
+        let dir = scratch("names-a-model");
+        let models = dir.join("models");
+        fs::create_dir_all(&models).unwrap();
+        let here = dir.join("here.gguf");
+        fs::write(&here, b"x").unwrap();
+        fs::write(models.join("bare.gguf"), b"x").unwrap();
+
+        // A file of this machine, by its path and by its bare name.
+        assert!(names_a_model(&here.to_string_lossy(), &models));
+        assert!(names_a_model("bare.gguf", &models));
+        // A reference the network serves, downloaded or not.
+        assert!(names_a_model("owner/name:file.gguf", &models));
+        assert!(names_a_model("owner/name", &models));
+        assert!(names_a_model(DEFAULT_MODEL, &models));
+        // A path to a file that is not there, a name that is nowhere, and a
+        // text that is not a reference at all.
+        assert!(!names_a_model(
+            &dir.join("nothing.ggu").to_string_lossy(),
+            &models
+        ));
+        assert!(!names_a_model("nowhere.gguf", &models));
+        assert!(!names_a_model("", &models));
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1010,7 +1010,9 @@ impl BarracudaApp {
         self.last_load = Some((spec.to_string(), options, handle.id()));
         self.arm_recovery();
         self.remember_model(spec);
-        self.remember_load_settings(spec, typed);
+        if self.names_a_model(spec) {
+            self.remember_load_settings(spec, typed);
+        }
         // The session was loaded with the values of the calls, so they are
         // the values that were applied.
         self.applied_calls = Some(self.call_fields());
@@ -1253,7 +1255,7 @@ impl BarracudaApp {
         }
         self.applied_calls = Some(self.call_fields());
         let spec = self.model_input.trim().to_string();
-        if !spec.is_empty() {
+        if !spec.is_empty() && self.names_a_model(&spec) {
             let (typed, _) = self.load_options();
             self.remember_load_settings(&spec, typed);
             self.save_settings();
@@ -1575,6 +1577,17 @@ impl BarracudaApp {
         self.load_fields_seen = self.load_fields();
     }
 
+    /// Whether the text of the model field names a model the next run could
+    /// load: a file of this machine, or a reference the network serves.
+    ///
+    /// What the fields hold is kept for the next run of a model. A text that
+    /// names none -- a path typed half way, a name that is nowhere -- is not a
+    /// model, and an entry for it would only take the place of one that was
+    /// really loaded.
+    fn names_a_model(&self, spec: &str) -> bool {
+        qwen_sm89_runner::model_ref::names_a_model(spec, &self.runtime.models_dir())
+    }
+
     /// Keeps what the fields of the section hold, so the next run of the
     /// product starts with it.
     ///
@@ -1584,7 +1597,7 @@ impl BarracudaApp {
     /// really runs with is said by the load.
     fn remember_load_fields(&mut self) {
         let spec = self.model_input.trim().to_string();
-        if spec.is_empty() {
+        if spec.is_empty() || !self.names_a_model(&spec) {
             return;
         }
         let kept = crate::persist::model_settings(&self.settings, &spec).cloned();
@@ -4622,6 +4635,98 @@ mod tests {
             .expect("the model has an entry");
         assert_eq!(entry.context, Some(4096));
         assert_eq!(entry.temperature, Some(0.3));
+    }
+
+    /// A text that names no model is not a model. What the fields hold is kept
+    /// for the next run of a model, and a path to a file that is not there --
+    /// a reference typed and left half way -- would only take the place of a
+    /// model that was really loaded.
+    #[test]
+    fn a_field_change_is_not_kept_for_a_reference_that_names_no_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.model_input = dir.path().join("model.ggu").to_string_lossy().into_owned();
+        app.context_input = "8192".to_string();
+
+        app.remember_load_fields();
+
+        assert!(
+            crate::persist::model_settings(&app.settings, &app.model_input).is_none(),
+            "a reference that names no model holds no settings"
+        );
+    }
+
+    /// The same for the values of the calls: they are kept for the model of
+    /// the fields, and a text that names none keeps nothing.
+    #[test]
+    fn a_change_of_the_calls_is_not_kept_for_a_reference_that_names_no_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.model_input = dir.path().join("model.ggu").to_string_lossy().into_owned();
+        app.max_tokens_input = "512".to_string();
+
+        app.apply_call_defaults();
+
+        assert!(
+            crate::persist::model_settings(&app.settings, &app.model_input).is_none(),
+            "a reference that names no model holds no settings"
+        );
+    }
+
+    /// A load that was asked for of a text that names no model cannot run, so
+    /// it leaves nothing behind for a model that does not exist.
+    #[test]
+    fn a_load_of_a_reference_that_names_no_model_keeps_no_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        let spec = dir.path().join("model.ggu").to_string_lossy().into_owned();
+        app.model_input = spec.clone();
+
+        app.load(&spec);
+
+        assert!(
+            crate::persist::model_settings(&app.settings, &spec).is_none(),
+            "a load of a reference that names no model keeps no settings"
+        );
+    }
+
+    /// A model that is on this machine is a model, whatever the folder of the
+    /// models is: what the fields hold is kept for it.
+    #[test]
+    fn a_field_change_is_kept_for_a_model_that_is_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = folder_with_a_model(&dir.path().join("elsewhere"));
+        let (_runtime, mut app) = window_in(dir.path(), Settings::default());
+        app.model_input = model.to_string_lossy().into_owned();
+        app.context_input = "8192".to_string();
+
+        app.remember_load_fields();
+
+        let entry = crate::persist::model_settings(&app.settings, &app.model_input)
+            .expect("the model has an entry");
+        assert_eq!(entry.context, Some(8192));
+    }
+
+    /// A bare name the folder of the models holds is a model too: it is the
+    /// name the load finds the file by.
+    #[test]
+    fn a_field_change_is_kept_for_a_bare_name_the_folder_of_the_models_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("models");
+        folder_with_a_model(&folder);
+        let settings = Settings {
+            models_dir: Some(folder),
+            ..Settings::default()
+        };
+        let (_runtime, mut app) = window_in(dir.path(), settings);
+        app.model_input = "tiny.gguf".to_string();
+        app.context_input = "8192".to_string();
+
+        app.remember_load_fields();
+
+        let entry = crate::persist::model_settings(&app.settings, &app.model_input)
+            .expect("the model has an entry");
+        assert_eq!(entry.context, Some(8192));
     }
 
     /// A value the product sets in a field is not a value the user typed: the
