@@ -31,7 +31,7 @@ use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4Exp
 use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
 use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, TAIL};
-use crate::moe_forward::{moe_compute, moe_fetch, moe_prepare, moe_router, MoeScratch, MoeShape};
+use crate::moe_forward::{moe_compute, moe_fetch, moe_prepare, moe_router, ExpertUse, MoeScratch, MoeShape};
 use crate::qwen4exp::{hc_combine, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
@@ -299,6 +299,8 @@ pub struct Qwen4ExpEngine<B: Backend> {
     capture: CapturePlan,
     /// What the regions of a forward pass cost, when they are measured.
     regions: RegionTimer,
+    /// The experts every token routes to, when a caller asked for them.
+    expert_use: Option<ExpertUse>,
 }
 
 /// The tensors of one layer that a forward pass moves onto the device one at a
@@ -798,6 +800,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             graphs: GraphPlan::new(),
             capture: CapturePlan::default(),
             regions: RegionTimer::default(),
+            expert_use: None,
         })
     }
 
@@ -906,6 +909,23 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// The budget of expert bytes this engine was given, when it has one.
     pub fn expert_budget(&self) -> Option<usize> {
         self.experts.budget()
+    }
+
+    /// Whether the device holds this expert of this layer right now.
+    pub fn holds_expert(&self, layer: usize, expert: usize) -> bool {
+        self.experts.holds(layer, expert)
+    }
+
+    /// Starts writing down the experts every token routes to, and forgets
+    /// whatever was written down before. Recording changes no answer.
+    pub fn record_expert_use(&mut self, on: bool) {
+        self.expert_use = on.then(ExpertUse::new);
+    }
+
+    /// The experts every token routed to since recording was turned on, or
+    /// `None` when nothing was recorded.
+    pub fn expert_use(&self) -> Option<&ExpertUse> {
+        self.expert_use.as_ref()
     }
 
     /// What the device measured since it last forgot its counters, or `None`
@@ -1496,7 +1516,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut engine.moe,
             )
         })?;
-        let used = self.timed_host("tail:fetch", |engine| {
+        let route = self.timed_host("tail:fetch", |engine| {
             moe_fetch(
                 &engine.backend,
                 &engine.model,
@@ -1509,6 +1529,10 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut engine.moe,
             )
         })?;
+        let used = route.experts.len();
+        if let Some(record) = self.expert_use.as_mut() {
+            record.record(index_of_layer, &route.experts);
+        }
         let recordable = self.timed_host("tail:shared", |engine| {
             let backend = &engine.backend;
             Ok(backend.supports_capture()

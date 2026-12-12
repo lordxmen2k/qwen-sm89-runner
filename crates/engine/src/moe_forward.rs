@@ -177,7 +177,8 @@ pub(crate) fn moe_prepare<B: Backend>(
 
 /// The routing of one token, and the experts it routes to on the device.
 ///
-/// Returns how many experts the token uses. The three lists of offsets are
+/// Returns the routing, so a caller that keeps a record of what a run read
+/// knows which experts this token used. The three lists of offsets are
 /// filled in place, in buffers that never move, so a sequence of launches that
 /// was recorded once reads the offsets of this token and not the ones of the
 /// token it was recorded on.
@@ -192,7 +193,7 @@ pub(crate) fn moe_fetch<B: Backend>(
     shape: &MoeShape,
     weights_scale: f32,
     scratch: &mut MoeScratch<B>,
-) -> Result<usize, EngineError> {
+) -> Result<crate::moe::Route, EngineError> {
     let mut raw = vec![0u8; shape.experts * 4];
     {
         let _site = kernels::DownloadScope::new("moe.router");
@@ -253,7 +254,102 @@ pub(crate) fn moe_fetch<B: Backend>(
         &mut scratch.moe_weights,
         &f32_bytes(&route.weights[..used_count]),
     )?;
-    Ok(used_count)
+    Ok(route)
+}
+
+/// The experts every token of a run routes to, layer by layer.
+///
+/// A mixture-of-experts layer reads a token through a few of its experts, and
+/// which experts a run needs decides how much of the file has to cross the bus.
+/// This is the record of that: for every layer, the experts of every token, in
+/// the order the tokens came. A layer that is not a mixture of experts records
+/// nothing, so a model whose layers differ holds one list per layer that routed.
+///
+/// Nothing is recorded unless a caller asks for it, and asking for it changes
+/// no answer: the record is kept beside the forward pass, not inside it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExpertUse {
+    /// For every layer, the experts of every token, strongest first.
+    layers: Vec<Vec<Vec<usize>>>,
+}
+
+impl ExpertUse {
+    /// A record with nothing in it.
+    pub fn new() -> ExpertUse {
+        ExpertUse::default()
+    }
+
+    /// Writes down the experts one token of one layer routed to.
+    pub fn record(&mut self, layer: usize, experts: &[usize]) {
+        if self.layers.len() <= layer {
+            self.layers.resize(layer + 1, Vec::new());
+        }
+        self.layers[layer].push(experts.to_vec());
+    }
+
+    /// Forgets everything that was written down.
+    pub fn clear(&mut self) {
+        self.layers.clear();
+    }
+
+    /// How many layers recorded at least one token.
+    pub fn layers(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|tokens| !tokens.is_empty())
+            .count()
+    }
+
+    /// The experts every token of one layer routed to, in order. A layer that
+    /// never routed, or a layer beyond the ones that did, holds nothing.
+    pub fn layer(&self, layer: usize) -> &[Vec<usize>] {
+        self.layers.get(layer).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// How many tokens the longest layer recorded.
+    pub fn tokens(&self) -> usize {
+        self.layers.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
+    /// How many expert reads a run makes one token at a time, and how many
+    /// distinct experts it reads, when the tokens are taken `window` at a time.
+    ///
+    /// A path that reads a window of tokens together needs every expert of the
+    /// window once, where a path that reads one token at a time needs each of
+    /// them once per token that chose it. The two numbers say how much that is
+    /// worth: their quotient is the factor by which the window reads fewer
+    /// experts. A window of zero is read as one token, which is the path that
+    /// reads one token at a time, so the two numbers are then the same.
+    pub fn window_reads(&self, window: usize) -> (usize, usize) {
+        let window = window.max(1);
+        let mut reads = 0usize;
+        let mut distinct = 0usize;
+        for tokens in &self.layers {
+            for chunk in tokens.chunks(window) {
+                let mut seen = std::collections::BTreeSet::new();
+                for experts in chunk {
+                    reads += experts.len();
+                    seen.extend(experts.iter().copied());
+                }
+                distinct += seen.len();
+            }
+        }
+        (reads, distinct)
+    }
+
+    /// The experts a whole layer reads over the run, and how many times they
+    /// were read: how large the working set of that layer is, and how often it
+    /// is asked for.
+    pub fn layer_working_set(&self, layer: usize) -> (usize, usize) {
+        let tokens = self.layer(layer);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut reads = 0usize;
+        for experts in tokens {
+            reads += experts.len();
+            seen.extend(experts.iter().copied());
+        }
+        (seen.len(), reads)
+    }
 }
 
 /// The feed-forward of the experts one token routed to.
