@@ -739,28 +739,41 @@ fn gemv_launch_config(rows: u32) -> LaunchConfig {
     }
 }
 
-/// The rows one warp of a batched product owns.
+/// The rows one warp of a batched product owns: one, for every shape.
 ///
 /// A warp that owns one row reads the activation of the whole batch once for
 /// every row of the weights, so the bytes that cross the bus are the rows of
 /// the weights times the size of the activation. A warp that owns several rows
 /// reads the activation once for all of them, and that traffic falls by the
-/// number of rows it owns. A weight with few rows keeps one warp per row: the
-/// card needs warps to spread over its multiprocessors more than it needs fewer
-/// loads, and a shape with 260 rows would otherwise be 65 warps.
+/// number of rows it owns. That is worth a great deal when the activation
+/// crosses the bus and nothing here: a launch carries at most
+/// [`GEMM_MAX_BATCH`] vectors, so the activation of the widest projection of
+/// the 35B model is 16 * 2048 floats, 128 KB, which stays in the caches and is
+/// nearly free to read again. What a warp that owns four rows does pay is a
+/// hundred more registers on its accumulators, and the card runs fewer warps
+/// for them.
+///
+/// Measured on the 35B model on this card, one row a warp was faster on every
+/// shape it launches:
+///
+/// | shape | 4 or 2 rows a warp | 1 row a warp |
+/// |---|---|---|
+/// | qkvz, 12288 x 2048 | 352.9 ms | 271.1 ms |
+/// | the mixer, 8192 x 256 | 135.1 ms | 103.2 ms |
+/// | out, 2048 x 4096 | 122.2 ms | 100.5 ms |
+/// | the shared expert, 2048 x 512 | 108.7 ms | 99.0 ms |
+///
+/// and the whole prompt went from 2.618 s to 2.376 s. The paths of two and
+/// four rows stay in the kernel, for a shape whose activation does not fit in
+/// the caches, which this model has none of. They are not taken out on the
+/// strength of this: a kernel built with the one-row path alone measured
+/// 3.106 s on the same work, which is slower than asking this kernel for one
+/// row, and why is not established.
 ///
 /// The choice changes nothing a caller can see: a row is summed in the same
 /// order whatever the warp owns, so the answer of a row does not depend on it.
-fn gemm_rows_per_warp(rows: usize) -> u32 {
-    /// The warps a launch is kept above when the rows allow it.
-    const TARGET_WARPS: usize = 1024;
-    if rows >= 4 * TARGET_WARPS {
-        4
-    } else if rows >= 2 * TARGET_WARPS {
-        2
-    } else {
-        1
-    }
+fn gemm_rows_per_warp(_rows: usize) -> u32 {
+    1
 }
 
 /// The launch of a batched product of `rows` rows whose warps own
