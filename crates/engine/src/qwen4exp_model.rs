@@ -1088,8 +1088,37 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// This is for a stretch of work that cannot be moved into
     /// [`Self::timed_host`] because it borrows the engine in several places at
     /// once.
+    ///
+    /// The device is waited for before the time is taken, as
+    /// [`Self::mark_start`] waited for it before the work began: a region whose
+    /// launches are still running when its clock stops would be charged to
+    /// whatever waited for the device next, and that is not this region.
     fn mark(&mut self, name: &str, started: Instant) {
+        if self.regions.is_on() {
+            let _ = self.backend.sync();
+        }
         self.regions.add(name, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Starts a region that [`Self::mark`] closes.
+    ///
+    /// A region measured this way would otherwise be the time the host spent
+    /// between two marks, and the first call in it that waits for the device
+    /// would be charged with everything the stream held ahead of it: a region
+    /// that downloads 128 KB reported 12.9 ms a call, which was the device
+    /// finishing the work of the layer before it and not the download at all.
+    /// The device is made idle first, so a region is the work of that region.
+    /// A measured run is slower than a run that is not measured, and the wall
+    /// time of `hybrid_prompt_speed` is the number that counts.
+    fn mark_start(&self) -> Instant {
+        if self.regions.is_on() {
+            // A region that is being measured cannot fail to start: the wait
+            // it needs is the device catching up with what was queued, and a
+            // device that cannot be waited for is reported by the region that
+            // queued the work.
+            let _ = self.backend.sync();
+        }
+        Instant::now()
     }
 
     /// What the regions cost since the last [`Self::set_region_timing`]: the
@@ -1351,7 +1380,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             // The mixer that collapses the streams for the token mixer, for the
             // whole window: its two projections read the weights once for the
             // window instead of once a token.
-            let started = Instant::now();
+            let started = self.mark_start();
             self.mix_rows(
                 &layer.hc_attn_norm,
                 &layer.hc_attn_down_inject,
@@ -1371,18 +1400,22 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 Qwen4ExpAttention::Linear { .. } => {
                     // Everything the layer launches with goes onto the device
                     // before the first launch of the window, and the two small
-                    // tensors the recurrence reads are decoded once here.
+                    // tensors the recurrence reads are decoded once here. It
+                    // is a region of its own because it is where the weights of
+                    // a linear layer come from the file.
+                    let started = self.mark_start();
                     self.linear_prepare(i, &layer)?;
+                    self.mark("attention_linear:prepare", started);
                     // The two big projections of a gated delta net, once for
                     // the whole window: 26.2 MB of weights that a token at a
                     // time reads for every token of it.
-                    let started = Instant::now();
+                    let started = self.mark_start();
                     self.linear_window_qkvz(&layer, tokens.len())?;
                     self.mark("attention_linear:qkvz", started);
-                    let started = Instant::now();
+                    let started = self.mark_start();
                     self.linear_window_scan(i, &layer, tokens.len())?;
                     self.mark("attention_linear:scan", started);
-                    let started = Instant::now();
+                    let started = self.mark_start();
                     self.linear_window_out(&layer, tokens.len())?;
                     self.mark("attention_linear:out", started);
                 }
@@ -1390,23 +1423,31 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                     // A sparse attention reads the host for the cells it picks,
                     // so it is still a token at a time.
                     for offset in 0..tokens.len() {
+                        // The moves of the token in and out of the window are a
+                        // region of their own: they are two launches a token,
+                        // and a reader who is told the attention costs 0.25 ms
+                        // should be able to see what the copies around it cost.
+                        let started = self.mark_start();
                         self.to_scratch(Exchange::Mixed, offset)?;
+                        self.mark("attention_full:stage_in", started);
                         self.timed_host("attention_full", |engine| {
                             engine.attention(i, &layer, start + offset)
                         })?;
+                        let started = self.mark_start();
                         self.to_window(Exchange::Block, offset)?;
+                        self.mark("attention_full:stage_out", started);
                     }
                 }
             }
 
             // The scatter of what the token mixer wrote, for the whole window.
-            let started = Instant::now();
+            let started = self.mark_start();
             self.scatter_window(tokens.len())?;
             self.mark("scatter", started);
 
             // The mixer that collapses the streams for the experts, for the
             // whole window.
-            let started = Instant::now();
+            let started = self.mark_start();
             self.mix_rows(
                 &layer.hc_ffn_norm,
                 &layer.hc_ffn_down_inject,
@@ -1522,8 +1563,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
         // The routing of the whole window: one launch over the weights of the
         // router, and one copy back of the scores of every token.
-        let started = Instant::now();
-        let routes = {
+        let started = self.mark_start();
+        {
             let window = self.window.as_mut().ok_or_else(missing)?;
             moe_window_router(
                 &self.backend,
@@ -1536,6 +1577,14 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &window.mixed,
                 &mut window.router,
             )?;
+        }
+        self.mark("window_tail:router", started);
+        // The scores come back to the host for the choice of experts. The two
+        // halves are marked apart so a reader can see how much of the routing
+        // is the router and how much is the copy back.
+        let started = self.mark_start();
+        let routes = {
+            let window = self.window.as_ref().ok_or_else(missing)?;
             moe_window_routes(
                 &self.backend,
                 &shape,
@@ -1545,7 +1594,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &window.router,
             )?
         };
-        self.mark("window_tail:router", started);
+        self.mark("window_tail:routes", started);
         let pairs = window_pairs(&routes);
         if let Some(record) = self.expert_use.as_mut() {
             for route in &routes {
@@ -1557,7 +1606,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         // The experts of the window, each of them once, and the products that
         // read them: the activation of a token against every expert it routes
         // to, in one pass over the weights of that expert.
-        let started = Instant::now();
+        let started = self.mark_start();
         {
             let window = self.window.as_mut().ok_or_else(missing)?;
             moe_window_fetch(
@@ -1591,7 +1640,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         // window, and the window is then scattered in one launch over the
         // streams of every token: nothing moves a token back into the buffers
         // of a single token to do it.
-        let started = Instant::now();
+        let started = self.mark_start();
         let batched = moe_has_shared(&layer.moe) && pairs.count_of.iter().all(|count| *count > 0);
         if batched {
             {
@@ -1610,7 +1659,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 )?;
             }
             self.mark("window_tail:shared", started);
-            let started = Instant::now();
+            let started = self.mark_start();
             {
                 let hc = self.cfg.hc_count;
                 let h = self.cfg.embedding_length;
@@ -1632,7 +1681,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         }
         self.mark("window_tail:shared", started);
         for offset in 0..tokens {
-            let started = Instant::now();
+            let started = self.mark_start();
             self.to_scratch(Exchange::Mixed, offset)?;
             self.to_scratch(Exchange::Block, offset)?;
             self.to_scratch(Exchange::Inject, offset)?;
