@@ -316,89 +316,172 @@ __device__ __forceinline__ unsigned int barracuda_gemm_batch(unsigned int batch)
         : (unsigned int)BARRACUDA_GEMM_MAX_BATCH;
 }
 
+// The rows one warp owns in a batched product.
+//
+// A warp that owns one row reads the activation of the whole batch once for
+// every row of the weights, so the bytes that cross the bus are the rows of the
+// weights times the size of the activation: a [12288, 2048] weight against 16
+// tokens reads 1.6 GB of activation for the 17 MB of its own weights, and the
+// card runs out of loads long before it runs out of arithmetic. A warp that
+// owns several rows reads the activation once for all of them, and that traffic
+// falls by the number of rows it owns.
+//
+// The accumulation of a row does not change: a row is still the sum of its
+// blocks, a block is still the sum of the elements its lane owns, in the same
+// order, and the warp reduction is still over the 32 lanes. A row computed here
+// and the same row computed by a warp that owns one row agree to the last bit,
+// which is what keeps a window and a token at a time on the same numbers.
+#define BARRACUDA_GEMM_BODY(ROWS, ELEM, BLOCK, TYPESIZE)                        \
+{                                                                              \
+    const unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;    \
+    const unsigned int lane = threadIdx.x & 31u;                               \
+    const unsigned int row0 = warp * (unsigned int)(ROWS);                     \
+    if (row0 < rows) {                                                         \
+        const unsigned int n = barracuda_gemm_batch(batch);                    \
+        const unsigned int nblocks = cols / (BLOCK);                           \
+        const unsigned int per_lane = (BLOCK) / 32u;                           \
+        const unsigned int first = lane * per_lane;                            \
+        const unsigned int mine =                                              \
+            (rows - row0) < (unsigned int)(ROWS) ? (rows - row0)               \
+                                                 : (unsigned int)(ROWS);       \
+        const unsigned char* weights =                                         \
+            w + (size_t)row0 * nblocks * (TYPESIZE);                           \
+        float acc[ROWS][BARRACUDA_GEMM_MAX_BATCH];                             \
+        float part[ROWS][BARRACUDA_GEMM_MAX_BATCH];                            \
+        for (unsigned int r = 0; r < (ROWS); ++r) {                            \
+            for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {       \
+                acc[r][b] = 0.0f;                                              \
+            }                                                                  \
+        }                                                                      \
+        for (unsigned int i = 0; i < nblocks; ++i) {                           \
+            const unsigned int base = i * (BLOCK) + first;                     \
+            for (unsigned int r = 0; r < (ROWS); ++r) {                        \
+                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {   \
+                    part[r][b] = 0.0f;                                         \
+                }                                                              \
+            }                                                                  \
+            if (per_lane >= 4u) {                                              \
+                /* Four activations at a time. A lane owns `per_lane`          \
+                   consecutive elements of the block, and the batch is what    \
+                   multiplies the number of loads: one float at a time is one  \
+                   load per vector per weight, which is what the card runs out \
+                   of long before it runs out of arithmetic. `base + k` is a    \
+                   multiple of four elements here, and `cols` is a multiple of \
+                   the block size, so the four floats are 16-byte aligned. The \
+                   four activations of a vector are read once here and used    \
+                   for every row the warp owns, which is the whole point of    \
+                   owning more than one. */                                    \
+                for (unsigned int k = 0; k < per_lane; k += 4u) {              \
+                    float ax[BARRACUDA_GEMM_MAX_BATCH][4];                     \
+                    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) { \
+                        if (b < n) {                                           \
+                            const float4 v = *(const float4*)(                \
+                                x + (size_t)b * cols + base + k);              \
+                            ax[b][0] = v.x;                                    \
+                            ax[b][1] = v.y;                                    \
+                            ax[b][2] = v.z;                                    \
+                            ax[b][3] = v.w;                                    \
+                        }                                                      \
+                    }                                                          \
+                    for (unsigned int r = 0; r < (ROWS); ++r) {                \
+                        if (r < mine) {                                        \
+                            const unsigned char* blk =                         \
+                                weights + (size_t)r * nblocks * (TYPESIZE)     \
+                                + (size_t)i * (TYPESIZE);                      \
+                            const float w0 = ELEM(blk, (int)(first + k));      \
+                            const float w1 = ELEM(blk, (int)(first + k + 1u)); \
+                            const float w2 = ELEM(blk, (int)(first + k + 2u)); \
+                            const float w3 = ELEM(blk, (int)(first + k + 3u)); \
+                            for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) { \
+                                if (b < n) {                                   \
+                                    part[r][b] += w0 * ax[b][0];               \
+                                    part[r][b] += w1 * ax[b][1];               \
+                                    part[r][b] += w2 * ax[b][2];               \
+                                    part[r][b] += w3 * ax[b][3];               \
+                                }                                              \
+                            }                                                  \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+            } else {                                                           \
+                /* One element per lane per block: the legacy 32-element       \
+                   blocks. There is nothing to gather four of. */              \
+                for (unsigned int k = 0; k < per_lane; ++k) {                  \
+                    float ax[BARRACUDA_GEMM_MAX_BATCH];                        \
+                    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) { \
+                        if (b < n) {                                           \
+                            ax[b] = x[(size_t)b * cols + base + k];            \
+                        }                                                      \
+                    }                                                          \
+                    for (unsigned int r = 0; r < (ROWS); ++r) {                \
+                        if (r < mine) {                                        \
+                            const unsigned char* blk =                         \
+                                weights + (size_t)r * nblocks * (TYPESIZE)     \
+                                + (size_t)i * (TYPESIZE);                      \
+                            const float weight = ELEM(blk, (int)(first + k));  \
+                            for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) { \
+                                if (b < n) {                                   \
+                                    part[r][b] += weight * ax[b];              \
+                                }                                              \
+                            }                                                  \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+            for (unsigned int r = 0; r < (ROWS); ++r) {                        \
+                if (r < mine) {                                                \
+                    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) { \
+                        if (b < n) {                                           \
+                            acc[r][b] += part[r][b];                           \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        for (unsigned int r = 0; r < (ROWS); ++r) {                            \
+            if (r < mine) {                                                    \
+                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {   \
+                    if (b < n) {                                               \
+                        const float sum = barracuda_warp_sum(acc[r][b]);       \
+                        if (lane == 0) {                                       \
+                            y[(size_t)b * rows + row0 + r] = sum;              \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+}
+
 // `n` is the same in every lane of the warp -- it is a kernel argument -- so
 // the guard `b < n` is taken by the whole warp or by none of it, and the warp
 // reduction below always has all 32 lanes.
-#define BARRACUDA_GEMM(NAME, ELEM, BLOCK, TYPESIZE)                          \
-extern "C" __global__ void NAME(                                            \
-    const unsigned char* __restrict__ w,                                    \
-    const float* __restrict__ x,                                            \
-    float* __restrict__ y,                                                  \
-    unsigned int rows,                                                      \
-    unsigned int cols,                                                      \
-    unsigned int batch)                                                     \
-{                                                                           \
-    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;  \
-    const unsigned int lane = threadIdx.x & 31u;                            \
-    if (row >= rows) {                                                      \
-        return;                                                             \
-    }                                                                       \
-    const unsigned int n = barracuda_gemm_batch(batch);                     \
-    const unsigned int nblocks = cols / BLOCK;                              \
-    const unsigned char* weights = w + (size_t)row * nblocks * TYPESIZE;    \
-    const unsigned int per_lane = BLOCK / 32u;                              \
-    const unsigned int first = lane * per_lane;                             \
-    float acc[BARRACUDA_GEMM_MAX_BATCH];                                    \
-    float part[BARRACUDA_GEMM_MAX_BATCH];                                   \
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {           \
-        acc[b] = 0.0f;                                                      \
-    }                                                                       \
-    for (unsigned int i = 0; i < nblocks; ++i) {                            \
-        const unsigned char* blk = weights + (size_t)i * TYPESIZE;          \
-        const unsigned int base = i * BLOCK + first;                        \
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {       \
-            part[b] = 0.0f;                                                 \
-        }                                                                   \
-        if (per_lane >= 4u) {                                               \
-            /* Four activations at a time. A lane owns `per_lane`           \
-               consecutive elements of the block, and the batch is what     \
-               multiplies the number of loads: one float at a time is one   \
-               load per vector per weight, which is what the card runs out  \
-               of long before it runs out of arithmetic. `base + k` is a    \
-               multiple of four elements here, and `cols` is a multiple of  \
-               the block size, so the four floats are 16-byte aligned. */   \
-            for (unsigned int k = 0; k < per_lane; k += 4u) {                \
-                const float w0 = ELEM(blk, (int)(first + k));               \
-                const float w1 = ELEM(blk, (int)(first + k + 1u));          \
-                const float w2 = ELEM(blk, (int)(first + k + 2u));          \
-                const float w3 = ELEM(blk, (int)(first + k + 3u));          \
-                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {\
-                    if (b < n) {                                            \
-                        const float4 v = *(const float4*)(                  \
-                            x + (size_t)b * cols + base + k);               \
-                        part[b] += w0 * v.x;                                \
-                        part[b] += w1 * v.y;                                \
-                        part[b] += w2 * v.z;                                \
-                        part[b] += w3 * v.w;                                \
-                    }                                                       \
-                }                                                           \
-            }                                                               \
-        } else {                                                            \
-            /* One element per lane per block: the legacy 32-element        \
-               blocks. There is nothing to gather four of. */               \
-            for (unsigned int k = 0; k < per_lane; ++k) {                   \
-                const float weight = ELEM(blk, (int)(first + k));           \
-                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {\
-                    if (b < n) {                                            \
-                        part[b] += weight * x[(size_t)b * cols + base + k]; \
-                    }                                                       \
-                }                                                           \
-            }                                                               \
-        }                                                                   \
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {       \
-            if (b < n) {                                                    \
-                acc[b] += part[b];                                          \
-            }                                                               \
-        }                                                                   \
-    }                                                                       \
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {           \
-        if (b < n) {                                                        \
-            const float sum = barracuda_warp_sum(acc[b]);                   \
-            if (lane == 0) {                                                \
-                y[(size_t)b * rows + row] = sum;                            \
-            }                                                               \
-        }                                                                   \
-    }                                                                       \
+//
+// `rows_per_warp` says how many rows a warp owns, and the host picks it from
+// the shape: a weight with many rows gives a warp several of them, and a
+// weight with few rows keeps one warp per row so the card still has work to
+// spread over its multiprocessors.
+#define BARRACUDA_GEMM(NAME, ELEM, BLOCK, TYPESIZE)                            \
+extern "C" __global__ void NAME(                                              \
+    const unsigned char* __restrict__ w,                                      \
+    const float* __restrict__ x,                                              \
+    float* __restrict__ y,                                                    \
+    unsigned int rows,                                                        \
+    unsigned int cols,                                                        \
+    unsigned int batch,                                                       \
+    unsigned int rows_per_warp)                                               \
+{                                                                             \
+    switch (rows_per_warp) {                                                  \
+        case 4u:                                                              \
+            BARRACUDA_GEMM_BODY(4, ELEM, BLOCK, TYPESIZE)                     \
+            break;                                                             \
+        case 2u:                                                              \
+            BARRACUDA_GEMM_BODY(2, ELEM, BLOCK, TYPESIZE)                     \
+            break;                                                             \
+        default:                                                              \
+            BARRACUDA_GEMM_BODY(1, ELEM, BLOCK, TYPESIZE)                     \
+            break;                                                             \
+    }                                                                         \
 }
 
 BARRACUDA_GEMM(gemm_q4_0, q4_0_elem, 32, 18)
@@ -444,116 +527,100 @@ extern "C" __global__ void gemv_bf16(
 // The batched forms of the unquantized types. A row is `cols` elements read one
 // at a time, so the running sum is the whole accumulation and there is no
 // partial sum per block.
-extern "C" __global__ void gemm_f32(
-    const float* __restrict__ w,
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    unsigned int rows,
-    unsigned int cols,
-    unsigned int batch)
-{
-    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const unsigned int lane = threadIdx.x & 31u;
-    if (row >= rows) {
-        return;
-    }
-    const unsigned int n = barracuda_gemm_batch(batch);
-    const float* weights = w + (size_t)row * cols;
-    float acc[BARRACUDA_GEMM_MAX_BATCH];
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-        acc[b] = 0.0f;
-    }
-    for (unsigned int c = lane; c < cols; c += 32u) {
-        const float weight = weights[c];
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-            if (b < n) {
-                acc[b] += weight * x[(size_t)b * cols + c];
-            }
-        }
-    }
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-        if (b < n) {
-            const float sum = barracuda_warp_sum(acc[b]);
-            if (lane == 0) {
-                y[(size_t)b * rows + row] = sum;
-            }
-        }
-    }
+//
+// `LOAD(POINTER, C)` reads element `C` of the row that starts at `POINTER`, and
+// the rows a warp owns are read for the same activations, exactly as in the
+// quantized form: the accumulation of a row is unchanged, so a row here and the
+// same row of a warp that owns one row agree to the last bit.
+#define BARRACUDA_GEMM_FLAT_BODY(ROWS, TYPESIZE, LOAD)                          \
+{                                                                              \
+    const unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;    \
+    const unsigned int lane = threadIdx.x & 31u;                               \
+    const unsigned int row0 = warp * (unsigned int)(ROWS);                     \
+    if (row0 < rows) {                                                         \
+        const unsigned int n = barracuda_gemm_batch(batch);                    \
+        const unsigned int mine =                                              \
+            (rows - row0) < (unsigned int)(ROWS) ? (rows - row0)               \
+                                                 : (unsigned int)(ROWS);       \
+        float acc[ROWS][BARRACUDA_GEMM_MAX_BATCH];                             \
+        for (unsigned int r = 0; r < (ROWS); ++r) {                            \
+            for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {       \
+                acc[r][b] = 0.0f;                                              \
+            }                                                                  \
+        }                                                                      \
+        for (unsigned int c = lane; c < cols; c += 32u) {                      \
+            float ax[BARRACUDA_GEMM_MAX_BATCH];                                \
+            for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {       \
+                if (b < n) {                                                   \
+                    ax[b] = x[(size_t)b * cols + c];                           \
+                }                                                              \
+            }                                                                  \
+            for (unsigned int r = 0; r < (ROWS); ++r) {                        \
+                if (r < mine) {                                                \
+                    const unsigned char* row_weights =                         \
+                        w + (size_t)(row0 + r) * cols * (TYPESIZE);            \
+                    const float weight = LOAD(row_weights, c);                 \
+                    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) { \
+                        if (b < n) {                                           \
+                            acc[r][b] += weight * ax[b];                       \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        for (unsigned int r = 0; r < (ROWS); ++r) {                            \
+            if (r < mine) {                                                    \
+                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {   \
+                    if (b < n) {                                               \
+                        const float sum = barracuda_warp_sum(acc[r][b]);       \
+                        if (lane == 0) {                                       \
+                            y[(size_t)b * rows + row0 + r] = sum;              \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
 }
 
-extern "C" __global__ void gemm_f16(
-    const unsigned short* __restrict__ w,
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    unsigned int rows,
-    unsigned int cols,
-    unsigned int batch)
-{
-    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const unsigned int lane = threadIdx.x & 31u;
-    if (row >= rows) {
-        return;
-    }
-    const unsigned int n = barracuda_gemm_batch(batch);
-    const unsigned short* weights = w + (size_t)row * cols;
-    float acc[BARRACUDA_GEMM_MAX_BATCH];
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-        acc[b] = 0.0f;
-    }
-    for (unsigned int c = lane; c < cols; c += 32u) {
-        const float weight = __half2float(__ushort_as_half(weights[c]));
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-            if (b < n) {
-                acc[b] += weight * x[(size_t)b * cols + c];
-            }
-        }
-    }
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-        if (b < n) {
-            const float sum = barracuda_warp_sum(acc[b]);
-            if (lane == 0) {
-                y[(size_t)b * rows + row] = sum;
-            }
-        }
-    }
+#define BARRACUDA_GEMM_FLAT(NAME, TYPESIZE, LOAD)                              \
+extern "C" __global__ void NAME(                                              \
+    const unsigned char* __restrict__ w,                                      \
+    const float* __restrict__ x,                                              \
+    float* __restrict__ y,                                                    \
+    unsigned int rows,                                                        \
+    unsigned int cols,                                                        \
+    unsigned int batch,                                                       \
+    unsigned int rows_per_warp)                                               \
+{                                                                             \
+    switch (rows_per_warp) {                                                  \
+        case 4u:                                                              \
+            BARRACUDA_GEMM_FLAT_BODY(4, TYPESIZE, LOAD)                       \
+            break;                                                             \
+        case 2u:                                                              \
+            BARRACUDA_GEMM_FLAT_BODY(2, TYPESIZE, LOAD)                       \
+            break;                                                             \
+        default:                                                              \
+            BARRACUDA_GEMM_FLAT_BODY(1, TYPESIZE, LOAD)                       \
+            break;                                                             \
+    }                                                                         \
 }
 
-extern "C" __global__ void gemm_bf16(
-    const unsigned char* __restrict__ w,
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    unsigned int rows,
-    unsigned int cols,
-    unsigned int batch)
-{
-    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const unsigned int lane = threadIdx.x & 31u;
-    if (row >= rows) {
-        return;
-    }
-    const unsigned int n = barracuda_gemm_batch(batch);
-    const unsigned char* weights = w + (size_t)row * cols * 2;
-    float acc[BARRACUDA_GEMM_MAX_BATCH];
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-        acc[b] = 0.0f;
-    }
-    for (unsigned int c = lane; c < cols; c += 32u) {
-        const float weight = bf16_elem(weights + (size_t)c * 2);
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-            if (b < n) {
-                acc[b] += weight * x[(size_t)b * cols + c];
-            }
-        }
-    }
-    for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {
-        if (b < n) {
-            const float sum = barracuda_warp_sum(acc[b]);
-            if (lane == 0) {
-                y[(size_t)b * rows + row] = sum;
-            }
-        }
-    }
+__device__ __forceinline__ float barracuda_f32_load(const unsigned char* p, unsigned int c) {
+    return ((const float*)p)[c];
 }
+
+__device__ __forceinline__ float barracuda_f16_load(const unsigned char* p, unsigned int c) {
+    return __half2float(__ushort_as_half(((const unsigned short*)p)[c]));
+}
+
+__device__ __forceinline__ float barracuda_bf16_load(const unsigned char* p, unsigned int c) {
+    return bf16_elem(p + (size_t)c * 2u);
+}
+
+BARRACUDA_GEMM_FLAT(gemm_f32, 4, barracuda_f32_load)
+BARRACUDA_GEMM_FLAT(gemm_f16, 2, barracuda_f16_load)
+BARRACUDA_GEMM_FLAT(gemm_bf16, 2, barracuda_bf16_load)
 
 // The gathered batched form: y[yt * rows + r] = W_e[r] . x[xt * cols ..] for
 // every pair of a matrix `e` and a token routed to it, where `xt` and `yt` are

@@ -739,6 +739,43 @@ fn gemv_launch_config(rows: u32) -> LaunchConfig {
     }
 }
 
+/// The rows one warp of a batched product owns.
+///
+/// A warp that owns one row reads the activation of the whole batch once for
+/// every row of the weights, so the bytes that cross the bus are the rows of
+/// the weights times the size of the activation. A warp that owns several rows
+/// reads the activation once for all of them, and that traffic falls by the
+/// number of rows it owns. A weight with few rows keeps one warp per row: the
+/// card needs warps to spread over its multiprocessors more than it needs fewer
+/// loads, and a shape with 260 rows would otherwise be 65 warps.
+///
+/// The choice changes nothing a caller can see: a row is summed in the same
+/// order whatever the warp owns, so the answer of a row does not depend on it.
+fn gemm_rows_per_warp(rows: usize) -> u32 {
+    /// The warps a launch is kept above when the rows allow it.
+    const TARGET_WARPS: usize = 1024;
+    if rows >= 4 * TARGET_WARPS {
+        4
+    } else if rows >= 2 * TARGET_WARPS {
+        2
+    } else {
+        1
+    }
+}
+
+/// The launch of a batched product of `rows` rows whose warps own
+/// `rows_per_warp` rows each.
+fn gemm_launch_config(rows: u32, rows_per_warp: u32) -> LaunchConfig {
+    let warps = rows.div_ceil(rows_per_warp.max(1)).max(1);
+    let warps_per_block = GEMV_THREADS / 32;
+    let blocks = warps.div_ceil(warps_per_block).max(1);
+    LaunchConfig {
+        grid_dim: (blocks, 1, 1),
+        block_dim: (GEMV_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// The launch of a wide GEMV: the same grid as the generic one, and shared
 /// memory for the whole activation the block stages.
 fn gemv_wide_launch_config(rows: u32, cols: u32) -> LaunchConfig {
@@ -1206,7 +1243,9 @@ impl Backend for CudaBackend {
         let name = gemm_kernel(ty);
         let rows_u32 = as_u32(rows, "gemm rows")?;
         let cols_u32 = as_u32(cols, "gemm cols")?;
-        let cfg = gemv_launch_config(rows_u32);
+        let rows_per_warp = gemm_rows_per_warp(rows);
+        let cfg = gemm_launch_config(rows_u32, rows_per_warp);
+        let rows_per_warp_u32 = as_u32(rows_per_warp as usize, "gemm rows per warp")?;
         let x_len = x.data.len();
         let y_len = y.data.len();
         let mut done = 0usize;
@@ -1239,11 +1278,14 @@ impl Backend for CudaBackend {
             builder.arg(&rows_u32);
             builder.arg(&cols_u32);
             builder.arg(&n_u32);
+            builder.arg(&rows_per_warp_u32);
             // SAFETY: the host checked that `w` holds `rows * byte_len(ty, cols)`
             // bytes, that `x` holds `batch * cols` floats and that `y` holds
             // `batch * rows` floats; this launch reads and writes the `n * cols`
             // floats of `x` and the `n * rows` floats of `y` that its views
-            // cover, and nothing else.
+            // cover, and nothing else. A warp owns at most `rows_per_warp` rows
+            // and returns when its first row is past `rows`, so no warp reads a
+            // row the weights do not hold.
             unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
                 KernelError::Backend(format!(
                     "launch {name} rows={rows} cols={cols} batch={n} at {done}: {e}"
