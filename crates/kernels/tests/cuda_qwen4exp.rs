@@ -2078,3 +2078,248 @@ fn gdn_delta_rule_rows_matches_the_rows_on_their_own() {
         ),
     );
 }
+
+/// A window is rotated by one launch, and every token of it is rotated by its
+/// own position: the window is what a token at a time leaves, bit for bit.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn rope_imrope_rows_rotates_every_token_by_its_own_position() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let heads = 4usize;
+    let head_dim = 8usize;
+    let rows = 5usize;
+    let first = 11usize;
+    let p = RopeParams {
+        heads,
+        head_dim,
+        rope_dim: 8,
+        pos: first,
+        base: 10_000.0,
+        freq_scale: 1.0,
+        mscale: 1.0,
+    };
+    let sections = [1, 1, 1, 0];
+    let row_len = heads * head_dim;
+    let x = random_f32(rows * row_len, 91);
+
+    let mut want = cpu_f32(&c, &x);
+    c.rope_imrope_rows(&mut want, p, rows, sections).unwrap();
+    let mut got = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    g.reset_stats();
+    g.rope_imrope_rows(&mut got, p, rows, sections).unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "rope_imrope_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    // Every token of the window is the token on its own, rotated by the
+    // position of that token and not by the position of the first token.
+    let whole = cuda_read(&g, &got);
+    for row in 0..rows {
+        let alone_params = RopeParams {
+            pos: first + row,
+            ..p
+        };
+        let mut alone = g
+            .upload_bytes(&f32_bytes(&x[row * row_len..(row + 1) * row_len]))
+            .unwrap();
+        g.rope_imrope(&mut alone, alone_params, sections).unwrap();
+        g.sync_stream().unwrap();
+        assert_eq!(
+            &whole[row * row_len..(row + 1) * row_len],
+            &cuda_read(&g, &alone)[..],
+            "token {row} of the window is that token rotated at {}",
+            first + row
+        );
+    }
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let window_launches: u64 = names
+        .iter()
+        .filter(|(name, _)| name == "rope_imrope_rows")
+        .map(|(_, count)| *count)
+        .sum();
+    assert_eq!(window_launches, 1, "a window is one launch: {names:?}");
+
+    refuses(
+        "rope_imrope_rows of a negative section",
+        g.rope_imrope_rows(&mut got, p, rows, [-1, 1, 1, 0]),
+    );
+}
+
+/// The split of a window is the split of every token of it, and it is one
+/// launch for the whole window.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn split_q_gate_rows_is_every_token_split_on_its_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let heads = 4usize;
+    let head_dim = 6usize;
+    let rows = 7usize;
+    let total = heads * head_dim;
+    let src = random_f32(rows * 2 * total, 23);
+
+    let mut want_q = c.alloc(rows * total * 4).unwrap();
+    let mut want_gate = c.alloc(rows * total * 4).unwrap();
+    c.split_q_gate_rows(
+        &cpu_f32(&c, &src),
+        heads,
+        head_dim,
+        rows,
+        &mut want_q,
+        &mut want_gate,
+    )
+    .unwrap();
+
+    let mut got_q = g.alloc_bytes(rows * total * 4).unwrap();
+    let mut got_gate = g.alloc_bytes(rows * total * 4).unwrap();
+    let dev_src = g.upload_bytes(&f32_bytes(&src)).unwrap();
+    g.reset_stats();
+    g.split_q_gate_rows(&dev_src, heads, head_dim, rows, &mut got_q, &mut got_gate)
+        .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "split_q_gate_rows q",
+        &cuda_read(&g, &got_q),
+        &cpu_read(&c, &want_q),
+    );
+    assert_close(
+        "split_q_gate_rows gate",
+        &cuda_read(&g, &got_gate),
+        &cpu_read(&c, &want_gate),
+    );
+
+    let whole_q = cuda_read(&g, &got_q);
+    let whole_gate = cuda_read(&g, &got_gate);
+    for row in 0..rows {
+        let row_src = g
+            .upload_bytes(&f32_bytes(&src[row * 2 * total..(row + 1) * 2 * total]))
+            .unwrap();
+        let mut alone_q = g.alloc_bytes(total * 4).unwrap();
+        let mut alone_gate = g.alloc_bytes(total * 4).unwrap();
+        g.split_q_gate(&row_src, heads, head_dim, &mut alone_q, &mut alone_gate)
+            .unwrap();
+        g.sync_stream().unwrap();
+        assert_eq!(
+            &whole_q[row * total..(row + 1) * total],
+            &cuda_read(&g, &alone_q)[..],
+            "the query of token {row} of the window is that token on its own"
+        );
+        assert_eq!(
+            &whole_gate[row * total..(row + 1) * total],
+            &cuda_read(&g, &alone_gate)[..],
+            "the gate of token {row} of the window is that token on its own"
+        );
+    }
+
+    refuses(
+        "split_q_gate_rows of a window it does not hold",
+        g.split_q_gate_rows(
+            &g.upload_bytes(&f32_bytes(&src[..2 * total])).unwrap(),
+            heads,
+            head_dim,
+            rows,
+            &mut got_q,
+            &mut got_gate,
+        ),
+    );
+}
+
+/// The indexer scores a whole window in one launch, and the score of a token
+/// is the score that token gets on its own.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn indexer_score_rows_scores_every_token_of_a_window() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let heads = 4usize;
+    let head_dim = 16usize;
+    let pools = 9usize;
+    let rows = 6usize;
+    let q = random_f32(rows * heads * head_dim, 5);
+    let pooled = random_f32(pools * head_dim, 17);
+
+    let mut want = c.alloc(rows * pools * 4).unwrap();
+    c.indexer_score_rows(
+        &cpu_f32(&c, &q),
+        &cpu_f32(&c, &pooled),
+        heads,
+        head_dim,
+        pools,
+        rows,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got = g.alloc_bytes(rows * pools * 4).unwrap();
+    g.reset_stats();
+    g.indexer_score_rows(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&pooled)).unwrap(),
+        heads,
+        head_dim,
+        pools,
+        rows,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "indexer_score_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let whole = cuda_read(&g, &got);
+    let dev_pooled = g.upload_bytes(&f32_bytes(&pooled)).unwrap();
+    for row in 0..rows {
+        let mut alone = g.alloc_bytes(pools * 4).unwrap();
+        g.indexer_score(
+            &g.upload_bytes(&f32_bytes(
+                &q[row * heads * head_dim..(row + 1) * heads * head_dim],
+            ))
+            .unwrap(),
+            &dev_pooled,
+            heads,
+            head_dim,
+            pools,
+            &mut alone,
+        )
+        .unwrap();
+        g.sync_stream().unwrap();
+        assert_eq!(
+            &whole[row * pools..(row + 1) * pools],
+            &cuda_read(&g, &alone)[..],
+            "the scores of token {row} of the window are that token on its own"
+        );
+    }
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let window_launches: u64 = names
+        .iter()
+        .filter(|(name, _)| name == "indexer_score_rows")
+        .map(|(_, count)| *count)
+        .sum();
+    assert_eq!(window_launches, 1, "a window is one launch: {names:?}");
+
+    refuses(
+        "indexer_score_rows of a window it does not hold",
+        g.indexer_score_rows(
+            &g.upload_bytes(&f32_bytes(&q[..heads * head_dim])).unwrap(),
+            &dev_pooled,
+            heads,
+            head_dim,
+            pools,
+            rows,
+            &mut got,
+        ),
+    );
+}

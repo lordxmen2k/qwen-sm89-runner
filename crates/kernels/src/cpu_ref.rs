@@ -1259,6 +1259,40 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn split_q_gate_rows(
+        &self,
+        src: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        rows: usize,
+        q: &mut CpuBuf,
+        gate: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| KernelError::Backend("split_q_gate_rows: the sizes overflow".into()))?;
+        let src_len = total.checked_mul(2).ok_or_else(|| {
+            KernelError::Backend("split_q_gate_rows: the source size overflows".into())
+        })?;
+        let all = total
+            .checked_mul(rows)
+            .ok_or_else(|| KernelError::Backend("split_q_gate_rows: the sizes overflow".into()))?;
+        src.need("split_q_gate_rows src", src_len * rows * 4)?;
+        q.need("split_q_gate_rows q", all * 4)?;
+        gate.need("split_q_gate_rows gate", all * 4)?;
+        for row in 0..rows {
+            for head in 0..heads {
+                for i in 0..head_dim {
+                    let from = row * src_len + head * 2 * head_dim + i;
+                    let to = row * total + head * head_dim + i;
+                    q.set_f32(to, src.f32_at(from));
+                    gate.set_f32(to, src.f32_at(from + head_dim));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn gdn_gate_beta(
         &self,
         ba: &CpuBuf,
@@ -1854,6 +1888,69 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn rope_imrope_rows(
+        &self,
+        x: &mut CpuBuf,
+        p: RopeParams,
+        rows: usize,
+        sections: [i64; 4],
+    ) -> Result<(), KernelError> {
+        if !p.check()? {
+            return Ok(());
+        }
+        let row_bytes = p.bytes()?;
+        x.need(
+            "rope_imrope_rows x",
+            rows.checked_mul(row_bytes).ok_or_else(|| {
+                KernelError::Backend("rope_imrope_rows: the sizes overflow".into())
+            })?,
+        )?;
+        if sections.iter().any(|s| *s < 0) {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope_rows: a section of {sections:?} is negative"
+            )));
+        }
+        let sect_dims = sections.iter().sum::<i64>();
+        if sect_dims <= 0 {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope_rows: the sections {sections:?} cover no pairs"
+            )));
+        }
+        let half = p.rope_dim / 2;
+        let theta_scale = p.base.powf(-2.0 / p.rope_dim as f32);
+        let row_len = p.heads * p.head_dim;
+        for row in 0..rows {
+            for h in 0..p.heads {
+                let off = row * row_len + h * p.head_dim;
+                for i in 0..half {
+                    let sector = (i as i64) % sect_dims;
+                    let axis = if sector % 3 == 1 && sector < 3 * sections[1] {
+                        1
+                    } else if sector % 3 == 2 && sector < 3 * sections[2] {
+                        2
+                    } else if sector % 3 == 0 && sector < 3 * sections[0] {
+                        0
+                    } else {
+                        3
+                    };
+                    // A text token carries the position of the sequence on the
+                    // first three axes and zero on the fourth, and the row of a
+                    // window is rotated by the position of that row.
+                    let pos = p.pos + row;
+                    let position = if axis == 3 { 0.0 } else { pos as f32 };
+                    let angle = position * theta_scale.powi(i as i32) * p.freq_scale;
+                    let (s, c) = (angle.sin() * p.mscale, angle.cos() * p.mscale);
+                    let (a_at, b_at) = (off + i, off + i + half);
+                    let a = x.f32_at(a_at);
+                    let b = x.f32_at(b_at);
+                    x.set_f32(a_at, a * c - b * s);
+                    x.set_f32(b_at, a * s + b * c);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn indexer_score(
         &self,
         q: &CpuBuf,
@@ -1865,6 +1962,49 @@ impl Backend for CpuRefBackend {
     ) -> Result<(), KernelError> {
         let visible = vec![true; pools];
         self.indexer_score_masked(q, pooled, &visible, heads, head_dim, pools, out)
+    }
+
+    fn indexer_score_rows(
+        &self,
+        q: &CpuBuf,
+        pooled: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        pools: usize,
+        rows: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if head_dim == 0 {
+            return Err(KernelError::Backend(
+                "indexer_score_rows: a head width of zero scores nothing".into(),
+            ));
+        }
+        let q_len = rows
+            .checked_mul(heads)
+            .and_then(|v| v.checked_mul(head_dim))
+            .ok_or_else(|| KernelError::Backend("indexer_score_rows: the sizes overflow".into()))?;
+        let out_len = rows
+            .checked_mul(pools)
+            .ok_or_else(|| KernelError::Backend("indexer_score_rows: the sizes overflow".into()))?;
+        q.need("indexer rows q", q_len * 4)?;
+        pooled.need("indexer rows pooled", pools * head_dim * 4)?;
+        out.need("indexer rows out", out_len * 4)?;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for row in 0..rows {
+            for p in 0..pools {
+                let mut acc = 0.0f32;
+                for h in 0..heads {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        let at = row * heads * head_dim + h * head_dim + d;
+                        dot += q.f32_at(at) * pooled.f32_at(p * head_dim + d);
+                    }
+                    acc += dot.max(0.0);
+                }
+                out.set_f32(row * pools + p, acc * scale);
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

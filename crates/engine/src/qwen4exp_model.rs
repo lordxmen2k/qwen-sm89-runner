@@ -297,6 +297,72 @@ impl<B: Backend> GdnRowsScratch<B> {
 /// A prompt is read layer by layer rather than token by token: the wide
 /// residual of every token of the window is in place before a layer reads any
 /// of them, which is what lets a layer work on several tokens at once.
+/// The buffers a sparse attention reads the whole window with.
+///
+/// A token at a time reads 31 MB of weights for every token of the window and
+/// asks the host for the indexer key and the indexer scores of every one of
+/// them. Here the five projections of a layer are five passes over the weights
+/// for the whole window, and the two downloads are two.
+struct AttentionRowsScratch<B: Backend> {
+    /// The raw indexer key of every token of the window.
+    idx_k: B::Buf,
+    /// The indexer query of every token, after its norm and its rotation.
+    idx_q: B::Buf,
+    /// The score of every pool for every token of the window.
+    idx_score: B::Buf,
+    /// How many tokens the buffers hold, which is not always the window that
+    /// is being read: a download takes a whole buffer, so a caller asks for
+    /// this and reads the rows of its own window from the front.
+    held: usize,
+    /// The most pools a context can hold, which is how wide a row of the
+    /// score buffer is.
+    max_pools: usize,
+    /// The query projection of every token, as the projection leaves it: the
+    /// query and the gate of a head one after the other.
+    q_full: B::Buf,
+    /// The query and the gate of every token, after the split.
+    q: B::Buf,
+    gate: B::Buf,
+    /// The key and the value of every token, after the norm and the rotation.
+    k: B::Buf,
+    v: B::Buf,
+    /// The answer of the attention of every token, before its gate.
+    attn_out: B::Buf,
+}
+
+impl<B: Backend> AttentionRowsScratch<B> {
+    /// The buffers of a window of `tokens` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        backend: &B,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+        kv_heads: usize,
+        idx_dim: usize,
+        idx_heads: usize,
+        max_pools: usize,
+    ) -> Result<Self, EngineError> {
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let idx_q_dim = idx_dim * idx_heads;
+        let score_floats = tokens * max_pools.max(1);
+        Ok(Self {
+            idx_k: backend.alloc(tokens * idx_dim * 4)?,
+            idx_q: backend.alloc(tokens * idx_q_dim * 4)?,
+            idx_score: backend.alloc(score_floats * 4)?,
+            held: tokens,
+            max_pools: max_pools.max(1),
+            q_full: backend.alloc(tokens * 2 * q_dim * 4)?,
+            q: backend.alloc(tokens * q_dim * 4)?,
+            gate: backend.alloc(tokens * q_dim * 4)?,
+            k: backend.alloc(tokens * kv_dim * 4)?,
+            v: backend.alloc(tokens * kv_dim * 4)?,
+            attn_out: backend.alloc(tokens * q_dim * 4)?,
+        })
+    }
+}
+
 struct Window<B: Backend> {
     /// The wide residual of every token of the window, one after the other:
     /// `tokens` rows of `hc * embedding_length` floats.
@@ -326,6 +392,8 @@ struct Window<B: Backend> {
     gdn: GdnRowsScratch<B>,
     /// The buffers the mixture-of-experts layer reads the window with.
     moe: WindowMoeScratch<B>,
+    /// The buffers a sparse attention reads the window with.
+    attn: AttentionRowsScratch<B>,
     /// How many tokens the buffers hold.
     tokens: usize,
 }
@@ -1446,23 +1514,12 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                     self.mark("attention_linear:out", started);
                 }
                 Qwen4ExpAttention::Full { .. } => {
-                    // A sparse attention reads the host for the cells it picks,
-                    // so it is still a token at a time.
-                    for offset in 0..tokens.len() {
-                        // The moves of the token in and out of the window are a
-                        // region of their own: they are two launches a token,
-                        // and a reader who is told the attention costs 0.25 ms
-                        // should be able to see what the copies around it cost.
-                        let started = self.mark_start();
-                        self.to_scratch(Exchange::Mixed, offset)?;
-                        self.mark("attention_full:stage_in", started);
-                        self.timed_host("attention_full", |engine| {
-                            engine.attention(i, &layer, start + offset)
-                        })?;
-                        let started = self.mark_start();
-                        self.to_window(Exchange::Block, offset)?;
-                        self.mark("attention_full:stage_out", started);
-                    }
+                    // A sparse attention reads the host for the cells it
+                    // picks, so what a token decides is still a token at a
+                    // time; everything else runs once for the window.
+                    let started = self.mark_start();
+                    self.attention_window(i, &layer, start, tokens.len())?;
+                    self.mark("attention_full", started);
                 }
             }
 
@@ -1776,6 +1833,16 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             self.cfg.conv_dim(),
             self.cfg.ssm_dt_rank,
         )?;
+        let attn = AttentionRowsScratch::new(
+            &self.backend,
+            tokens,
+            self.cfg.head_count,
+            self.cfg.key_length,
+            self.cfg.head_count_kv,
+            self.cfg.indexer_dim,
+            self.cfg.indexer_heads,
+            self.ctx / self.cfg.indexer_kpool.max(1) + 1,
+        )?;
         let window = Window {
             residual: self.backend.alloc(tokens * hc_dim * 4)?,
             mixed: self.backend.alloc(tokens * h * 4)?,
@@ -1791,6 +1858,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             mix,
             gdn,
             moe,
+            attn,
             tokens,
         };
         self.window = Some(window);
@@ -1852,36 +1920,6 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 row * hc_dim + stream * h,
                 h,
             )?;
-        }
-        Ok(())
-    }
-
-    /// Moves what a single token left in `scratch` into row `row` of the
-    /// window.
-    fn to_window(&mut self, which: Exchange, row: usize) -> Result<(), EngineError> {
-        let h = self.cfg.embedding_length;
-        let hc = self.cfg.hc_count;
-        let Some(window) = self.window.as_mut() else {
-            return Err(EngineError::MissingTensor(
-                "the window of a prompt is not there".to_owned(),
-            ));
-        };
-        match which {
-            Exchange::Mixed => {
-                self.backend
-                    .copy_range(&self.scratch.mixed, 0, &mut window.mixed, row * h, h)?
-            }
-            Exchange::Inject => self.backend.copy_range(
-                &self.scratch.inject,
-                0,
-                &mut window.inject,
-                row * hc,
-                hc,
-            )?,
-            Exchange::Block => {
-                self.backend
-                    .copy_range(&self.scratch.block, 0, &mut window.block, row * h, h)?
-            }
         }
         Ok(())
     }
@@ -3023,6 +3061,487 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         Ok(())
     }
 
+    /// Pools the `kpool` cells that end at `pos`, when `pos` ends a pool: the
+    /// mean of their raw indexer keys, normed and rotated, is the key of the
+    /// pool. A position that does not end a pool pools nothing.
+    fn pool_at(
+        &mut self,
+        index_of_layer: usize,
+        pos: usize,
+        index_k_norm: &str,
+    ) -> Result<(), EngineError> {
+        let kpool = self.cfg.indexer_kpool;
+        if kpool <= 1 || (pos + 1) % kpool != 0 {
+            return Ok(());
+        }
+        let started = self.mark_start();
+        let idx_dim = self.cfg.indexer_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let base = self.cfg.rope_theta;
+        let sections = self.cfg.rope_sections;
+        let rope_dim = self.cfg.rope_dimension_count;
+        let pool = (pos + 1) / kpool - 1;
+        let mut mean = vec![0.0f32; idx_dim];
+        for cell in pool * kpool..(pool + 1) * kpool {
+            for d in 0..idx_dim {
+                mean[d] += self.raw_keys[index_of_layer][cell * idx_dim + d];
+            }
+        }
+        for value in mean.iter_mut() {
+            *value /= kpool as f32;
+        }
+        self.backend
+            .upload(&mut self.scratch.idx_k, &f32_bytes(&mean))?;
+        {
+            let host = host_bytes(&self.model, &self.index, index_k_norm)?;
+            let buf = self.residency.take(&self.backend, index_k_norm, host)?;
+            self.backend.rmsnorm(
+                &self.scratch.idx_k,
+                buf,
+                idx_dim,
+                eps,
+                &mut self.scratch.idx_normed,
+            )?;
+        }
+        let params = RopeParams {
+            heads: 1,
+            head_dim: idx_dim,
+            rope_dim: rope_dim.min(idx_dim),
+            pos: pool * kpool,
+            base,
+            freq_scale: 1.0,
+            mscale: 1.0,
+        };
+        self.backend
+            .rope_imrope(&mut self.scratch.idx_normed, params, sections)?;
+        {
+            let pooled = self.pooled[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the pooled keys of layer {index_of_layer}"))
+            })?;
+            self.backend.copy_range(
+                &self.scratch.idx_normed,
+                0,
+                pooled,
+                pool * idx_dim,
+                idx_dim,
+            )?;
+        }
+        self.pools[index_of_layer] += 1;
+        self.mark("attention_full:pool", started);
+        Ok(())
+    }
+
+    /// A sparse attention layer for the whole window at once.
+    ///
+    /// What a token decides is still done a token at a time: the indexer picks
+    /// the cells of a token, and the attention of a token reads those cells.
+    /// What a token does not decide is done once for the window: the five
+    /// projections of the layer, the norms and the rotations of the query, the
+    /// key and the indexer query, the split of the query from its gate, the
+    /// write of the cache, the scores of the indexer and the output projection.
+    /// A token at a time read 31 MB of weights for every token of the window;
+    /// here the window reads them once.
+    fn attention_window(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+        start: usize,
+        tokens: usize,
+    ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            output,
+            index_q,
+            index_k,
+            index_q_norm,
+            index_k_norm,
+        } = &layer.attention
+        else {
+            return Err(EngineError::UnsupportedShape(format!(
+                "layer {index_of_layer} is not an attention layer"
+            )));
+        };
+        let head_dim = self.cfg.key_length;
+        let heads = self.cfg.head_count;
+        let kv_heads = self.cfg.head_count_kv;
+        let idx_dim = self.cfg.indexer_dim;
+        let idx_heads = self.cfg.indexer_heads;
+        let kpool = self.cfg.indexer_kpool;
+        let eps = self.cfg.rms_norm_eps;
+        let rope_dim = self.cfg.rope_dimension_count;
+        let sections = self.cfg.rope_sections;
+        let base = self.cfg.rope_theta;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let missing =
+            || EngineError::MissingTensor("the window of a prompt is not there".to_owned());
+
+        // The indexer key of every token of the window: one pass over the
+        // weights and one download, where a token at a time read the weights
+        // once a token and came back to the host for every one of them.
+        let started = self.mark_start();
+        {
+            let meta = self.index.get(index_k)?;
+            let host = host_bytes(&self.model, &self.index, index_k)?;
+            let buf = self.residency.take(&self.backend, index_k, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.mixed,
+                &mut window.attn.idx_k,
+            )?;
+        }
+        let _site = kernels::DownloadScope::new("indexer.key");
+        let raw = {
+            let window = self.window.as_ref().ok_or_else(missing)?;
+            // A download takes the whole buffer, and the buffers of a window
+            // are as long as the widest window they have held. The rows of
+            // this window are the first ones.
+            self.download(&window.attn.idx_k, window.attn.held * idx_dim)?
+        };
+        self.raw_keys[index_of_layer][start * idx_dim..(start + tokens) * idx_dim]
+            .copy_from_slice(&raw[..tokens * idx_dim]);
+        self.mark("attention_full:indexer_key", started);
+
+        // The pools the window completes, in the order the tokens complete
+        // them: a token reads the pools that existed when it was read, and the
+        // selection below hides the pools that came after it.
+        for offset in 0..tokens {
+            self.pool_at(index_of_layer, start + offset, index_k_norm)?;
+        }
+
+        // The indexer query of every token: one projection, one norm and one
+        // rotation for the window.
+        let started = self.mark_start();
+        {
+            let meta = self.index.get(index_q)?;
+            let host = host_bytes(&self.model, &self.index, index_q)?;
+            let buf = self.residency.take(&self.backend, index_q, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.mixed,
+                &mut window.attn.idx_q,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, index_q_norm)?;
+            let buf = self.residency.take(&self.backend, index_q_norm, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.rmsnorm_heads_rows(
+                &mut window.attn.idx_q,
+                buf,
+                idx_heads,
+                idx_dim,
+                tokens,
+                eps,
+            )?;
+        }
+        {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            let params = RopeParams {
+                heads: idx_heads,
+                head_dim: idx_dim,
+                rope_dim: rope_dim.min(idx_dim),
+                pos: start,
+                base,
+                freq_scale: 1.0,
+                mscale: 1.0,
+            };
+            self.backend
+                .rope_imrope_rows(&mut window.attn.idx_q, params, tokens, sections)?;
+        }
+        self.mark("attention_full:indexer_q", started);
+
+        // The query, the key and the value of every token, and the gate that
+        // goes with the query.
+        let started = self.mark_start();
+        {
+            let meta = self.index.get(q)?;
+            let host = host_bytes(&self.model, &self.index, q)?;
+            let buf = self.residency.take(&self.backend, q, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.mixed,
+                &mut window.attn.q_full,
+            )?;
+        }
+        {
+            let meta = self.index.get(k)?;
+            let host = host_bytes(&self.model, &self.index, k)?;
+            let buf = self.residency.take(&self.backend, k, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.mixed,
+                &mut window.attn.k,
+            )?;
+        }
+        {
+            let meta = self.index.get(v)?;
+            let host = host_bytes(&self.model, &self.index, v)?;
+            let buf = self.residency.take(&self.backend, v, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.mixed,
+                &mut window.attn.v,
+            )?;
+        }
+        {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.split_q_gate_rows(
+                &window.attn.q_full,
+                heads,
+                head_dim,
+                tokens,
+                &mut window.attn.q,
+                &mut window.attn.gate,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, q_norm)?;
+            let buf = self.residency.take(&self.backend, q_norm, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.rmsnorm_heads_rows(
+                &mut window.attn.q,
+                buf,
+                heads,
+                head_dim,
+                tokens,
+                eps,
+            )?;
+        }
+        {
+            let host = host_bytes(&self.model, &self.index, k_norm)?;
+            let buf = self.residency.take(&self.backend, k_norm, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.rmsnorm_heads_rows(
+                &mut window.attn.k,
+                buf,
+                kv_heads,
+                head_dim,
+                tokens,
+                eps,
+            )?;
+        }
+        {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            let q_params = RopeParams {
+                heads,
+                head_dim,
+                rope_dim,
+                pos: start,
+                base,
+                freq_scale: 1.0,
+                mscale: 1.0,
+            };
+            let k_params = RopeParams {
+                heads: kv_heads,
+                head_dim,
+                rope_dim,
+                pos: start,
+                base,
+                freq_scale: 1.0,
+                mscale: 1.0,
+            };
+            self.backend
+                .rope_imrope_rows(&mut window.attn.q, q_params, tokens, sections)?;
+            self.backend
+                .rope_imrope_rows(&mut window.attn.k, k_params, tokens, sections)?;
+        }
+        self.mark("attention_full:projections", started);
+
+        // The keys and the values of the window go into the cache of the layer
+        // in two copies rather than two a token.
+        let started = self.mark_start();
+        {
+            let cache = self.kv[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
+            })?;
+            let window = self.window.as_ref().ok_or_else(missing)?;
+            self.backend.copy_range(
+                &window.attn.k,
+                0,
+                &mut cache.keys,
+                start * kv_dim,
+                tokens * kv_dim,
+            )?;
+            self.backend.copy_range(
+                &window.attn.v,
+                0,
+                &mut cache.values,
+                start * kv_dim,
+                tokens * kv_dim,
+            )?;
+        }
+        self.mark("attention_full:cache", started);
+
+        // The scores of every token against every pool the window holds, in
+        // one launch and one download. A token is scored against the pools
+        // that exist at the end of the window, and the selection of the token
+        // reads only the pools that existed when the token was read.
+        let pools_now = self.pools[index_of_layer];
+        let scores = if pools_now > 0 && kpool > 1 {
+            let started = self.mark_start();
+            {
+                let window = self.window.as_mut().ok_or_else(missing)?;
+                let pooled = self.pooled[index_of_layer].as_ref().ok_or_else(|| {
+                    EngineError::MissingTensor(format!("the pooled keys of layer {index_of_layer}"))
+                })?;
+                self.backend.indexer_score_rows(
+                    &window.attn.idx_q,
+                    pooled,
+                    idx_heads,
+                    idx_dim,
+                    pools_now,
+                    tokens,
+                    &mut window.attn.idx_score,
+                )?;
+            }
+            let _site = kernels::DownloadScope::new("indexer.scores");
+            let all = {
+                let window = self.window.as_ref().ok_or_else(missing)?;
+                // A download takes the whole buffer, which is as long as the
+                // widest window it has held and as wide as the most pools a
+                // context can hold. The kernel wrote its rows one after the
+                // other with a stride of `pools_now`, so the first
+                // `tokens * pools_now` floats are the scores.
+                self.download(&window.attn.idx_score, window.attn.held * window.attn.max_pools)?
+            };
+            self.mark("attention_full:scores", started);
+            Some(all)
+        } else {
+            None
+        };
+
+        // What a token decides: the cells it reads, and the attention over
+        // them. The attention reads the query of a token from the start of a
+        // buffer, so the row of the token is moved into one first.
+        let started = self.mark_start();
+        for offset in 0..tokens {
+            let pos = start + offset;
+            let pools_at = (pos + 1) / kpool.max(1);
+            let mut cells: Vec<u32> = Vec::new();
+            if pools_at > 0 && kpool > 1 {
+                let all = scores.as_ref().ok_or_else(|| {
+                    EngineError::MissingTensor(format!(
+                        "the indexer scores of layer {index_of_layer}"
+                    ))
+                })?;
+                let row = &all[offset * pools_now..(offset + 1) * pools_now];
+                let n_top = pools_at.min(self.cfg.indexer_top_k / kpool);
+                for pool in best_pools(row, pools_at, n_top) {
+                    for cell in pool * kpool..(pool + 1) * kpool {
+                        cells.push(cell as u32);
+                    }
+                }
+                for cell in pools_at * kpool..=pos {
+                    cells.push(cell as u32);
+                }
+            } else {
+                for cell in 0..=pos {
+                    cells.push(cell as u32);
+                }
+            }
+            {
+                let window = self.window.as_ref().ok_or_else(missing)?;
+                self.backend.copy_range(
+                    &window.attn.q,
+                    offset * q_dim,
+                    &mut self.scratch.q,
+                    0,
+                    q_dim,
+                )?;
+            }
+            {
+                let cache = self.kv[index_of_layer].as_ref().ok_or_else(|| {
+                    EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
+                })?;
+                self.backend.attention_cells(
+                    &self.scratch.q,
+                    &cache.keys,
+                    &cache.values,
+                    &cells,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    &mut self.scratch.attn_out,
+                )?;
+            }
+            {
+                let window = self.window.as_mut().ok_or_else(missing)?;
+                self.backend.copy_range(
+                    &self.scratch.attn_out,
+                    0,
+                    &mut window.attn.attn_out,
+                    offset * q_dim,
+                    q_dim,
+                )?;
+            }
+        }
+        self.mark("attention_full:cells", started);
+
+        // The gate of the attention is a sigmoid that multiplies the output
+        // before the output projection, for the whole window, and the output
+        // projection is one pass over its weights.
+        let started = self.mark_start();
+        {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.sigmoid_mul_offset_rows(
+                &window.attn.attn_out,
+                &window.attn.gate,
+                0,
+                q_dim,
+                q_dim,
+                tokens,
+                &mut window.attn.q_full,
+            )?;
+        }
+        {
+            let meta = self.index.get(output)?;
+            let host = host_bytes(&self.model, &self.index, output)?;
+            let buf = self.residency.take(&self.backend, output, host)?;
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.attn.q_full,
+                &mut window.block,
+            )?;
+        }
+        self.mark("attention_full:out", started);
+        Ok(())
+    }
+
     /// A sparse attention layer: the indexer picks the cells the token reads.
     fn attention(
         &mut self,
@@ -3082,57 +3601,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
 
         // A pool exists once it holds all of its cells, and it is pooled when
         // its last cell arrives.
-        if kpool > 1 && (pos + 1) % kpool == 0 {
-            let started = self.mark_start();
-            let pool = (pos + 1) / kpool - 1;
-            let mut mean = vec![0.0f32; idx_dim];
-            for cell in pool * kpool..(pool + 1) * kpool {
-                for d in 0..idx_dim {
-                    mean[d] += self.raw_keys[index_of_layer][cell * idx_dim + d];
-                }
-            }
-            for value in mean.iter_mut() {
-                *value /= kpool as f32;
-            }
-            self.backend
-                .upload(&mut self.scratch.idx_k, &f32_bytes(&mean))?;
-            {
-                let host = host_bytes(&self.model, &self.index, index_k_norm)?;
-                let buf = self.residency.take(&self.backend, index_k_norm, host)?;
-                self.backend.rmsnorm(
-                    &self.scratch.idx_k,
-                    buf,
-                    idx_dim,
-                    eps,
-                    &mut self.scratch.idx_normed,
-                )?;
-            }
-            let params = RopeParams {
-                heads: 1,
-                head_dim: idx_dim,
-                rope_dim: rope_dim.min(idx_dim),
-                pos: pool * kpool,
-                base,
-                freq_scale: 1.0,
-                mscale: 1.0,
-            };
-            self.backend
-                .rope_imrope(&mut self.scratch.idx_normed, params, sections)?;
-            {
-                let pooled = self.pooled[index_of_layer].as_mut().ok_or_else(|| {
-                    EngineError::MissingTensor(format!("the pooled keys of layer {index_of_layer}"))
-                })?;
-                self.backend.copy_range(
-                    &self.scratch.idx_normed,
-                    0,
-                    pooled,
-                    pool * idx_dim,
-                    idx_dim,
-                )?;
-            }
-            self.pools[index_of_layer] += 1;
-            self.mark("attention_full:pool", started);
-        }
+        self.pool_at(index_of_layer, pos, index_k_norm)?;
 
         let started = self.mark_start();
         {

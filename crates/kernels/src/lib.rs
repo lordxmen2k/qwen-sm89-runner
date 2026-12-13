@@ -1109,6 +1109,54 @@ pub trait Backend {
         Err(Self::unimplemented("rope_imrope"))
     }
 
+    /// [`rope_imrope`](Self::rope_imrope) for `rows` tokens, in place: row `r`
+    /// is rotated by the position `p.pos + r`, so one launch rotates a window
+    /// and every token of it is rotated by its own position.
+    fn rope_imrope_rows(
+        &self,
+        _x: &mut Self::Buf,
+        _p: RopeParams,
+        _rows: usize,
+        _sections: [i64; 4],
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rope_imrope_rows"))
+    }
+
+    /// [`split_q_gate`](Self::split_q_gate) for `rows` tokens: `src` holds
+    /// `rows * 2 * heads * head_dim` floats, `q` and `gate` hold `rows * heads *
+    /// head_dim` each, and the row of a token is the row of both.
+    fn split_q_gate_rows(
+        &self,
+        _src: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _rows: usize,
+        _q: &mut Self::Buf,
+        _gate: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("split_q_gate_rows"))
+    }
+
+    /// [`indexer_score`](Self::indexer_score) for `rows` tokens: `q` holds
+    /// `rows * heads * head_dim` floats and `out` receives `rows * pools`, the
+    /// scores of a token at `row * pools`.
+    ///
+    /// Every token is scored against every pool of `pooled`. A token that
+    /// cannot see a pool is masked by the caller, which knows how many pools
+    /// existed when the token was read.
+    fn indexer_score_rows(
+        &self,
+        _q: &Self::Buf,
+        _pooled: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _pools: usize,
+        _rows: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("indexer_score_rows"))
+    }
+
     /// `out[p] = (1 / sqrt(head_dim)) * Σ_h relu(q_h · pooled_p)` for `pools`
     /// pooled keys: the score the lightning indexer of a sparse attention
     /// gives a pool.  The head weights are all the same scale, which is what

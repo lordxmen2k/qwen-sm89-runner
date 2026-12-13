@@ -588,6 +588,68 @@ extern "C" __global__ void rope_imrope(
     xh[i + half] = a * s + b * c;
 }
 
+// The rotary embedding of a window of tokens: row `r` is rotated by the
+// position `pos0 + r`, so one launch rotates the whole window and each token
+// is rotated by its own position rather than by the position of the first
+// token of the window. `blockIdx.y` is the row; the pairs of a row are spread
+// over the blocks of `x` exactly as they are for one token.
+extern "C" __global__ void rope_imrope_rows(
+    float* __restrict__ x,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rope_dim,
+    unsigned int pos0,
+    unsigned int rows,
+    float base,
+    float freq_scale,
+    float mscale,
+    unsigned int sect0,
+    unsigned int sect1,
+    unsigned int sect2,
+    unsigned int sect3,
+    unsigned int sect_dims)
+{
+    const unsigned int row = blockIdx.y;
+    if (row >= rows) {
+        return;
+    }
+    const unsigned int half = rope_dim / 2;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) {
+        return;
+    }
+    const unsigned int h = idx / half;
+    const unsigned int i = idx % half;
+
+    // The sector of the pair and the axis the reference picks for it.
+    const unsigned int sector = i % sect_dims;
+    unsigned int axis;
+    if (sector % 3u == 1u && (unsigned long long)sector < 3ULL * (unsigned long long)sect1) {
+        axis = 1u;
+    } else if (sector % 3u == 2u && (unsigned long long)sector < 3ULL * (unsigned long long)sect2) {
+        axis = 2u;
+    } else if (sector % 3u == 0u && (unsigned long long)sector < 3ULL * (unsigned long long)sect0) {
+        axis = 0u;
+    } else {
+        axis = 3u;
+    }
+
+    // A text token carries the position of the sequence on the first three
+    // axes and zero on the fourth.
+    const unsigned int pos = pos0 + row;
+    const float position = (axis == 3u) ? 0.0f : (float)pos;
+    const float theta_scale = powf(base, -2.0f / (float)rope_dim);
+    const float angle = position * powf(theta_scale, (float)i) * freq_scale;
+    const float s = sinf(angle) * mscale;
+    const float c = cosf(angle) * mscale;
+
+    float* xh = x + ((size_t)row * heads + h) * head_dim;
+    const float a = xh[i];
+    const float b = xh[i + half];
+    xh[i] = a * c - b * s;
+    xh[i + half] = a * s + b * c;
+}
+
 // ------------------------------------------------------------ lightning indexer
 
 // The score the lightning indexer of a sparse attention gives a pool: the sum
@@ -670,6 +732,65 @@ extern "C" __global__ void indexer_score_masked(
     indexer_pool(q, pooled, visible, heads, head_dim, pools, sdata, out);
 }
 
+// The score of every pool for every token of a window, in one launch: a block
+// is one pool of one token, so `blockIdx.y` is the token and the scores of a
+// token are written at `row * pools`. A token that cannot see a pool is
+// masked by the host, which knows how many pools existed when the token was
+// read, so no pool is hidden here.
+__device__ __forceinline__ void indexer_pool_rows(
+    const float* __restrict__ q,
+    const float* __restrict__ pooled,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int pools,
+    unsigned int rows,
+    float* sdata,
+    float* __restrict__ out)
+{
+    const unsigned int p = blockIdx.x;
+    const unsigned int row = blockIdx.y;
+    if (p >= pools || row >= rows) {
+        return;
+    }
+    const float* qrow = q + (size_t)row * heads * head_dim;
+    float* outrow = out + (size_t)row * pools;
+
+    const float* pool = pooled + (size_t)p * head_dim;
+    float acc = 0.0f;
+    for (unsigned int h = threadIdx.x; h < heads; h += blockDim.x) {
+        const float* qh = qrow + (size_t)h * head_dim;
+        float dot = 0.0f;
+        for (unsigned int d = 0; d < head_dim; ++d) {
+            dot += qh[d] * pool[d];
+        }
+        acc += fmaxf(dot, 0.0f);
+    }
+    sdata[threadIdx.x] = acc;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        outrow[p] = sdata[0] * (1.0f / sqrtf((float)head_dim));
+    }
+}
+
+extern "C" __global__ void indexer_score_rows(
+    const float* __restrict__ q,
+    const float* __restrict__ pooled,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int pools,
+    unsigned int rows,
+    float* __restrict__ out)
+{
+    extern __shared__ float sdata[];
+    indexer_pool_rows(q, pooled, heads, head_dim, pools, rows, sdata, out);
+}
+
 // ---------------------------------------------------------------- split_q_gate
 
 // The query projection of an attention layer holds the query and the gate of a
@@ -695,6 +816,32 @@ extern "C" __global__ void split_q_gate(
     const unsigned int head = i / head_dim;
     const unsigned int within = i - head * head_dim;
     const unsigned int at = head * 2u * head_dim + within;
+    q[i] = src[at];
+    gate[i] = src[at + head_dim];
+}
+
+// The same split for `rows` tokens: `src`, `q` and `gate` each hold one row a
+// token, and the row of a token starts at `row * heads * head_dim` of `q` and
+// of `gate` and at `row * 2 * heads * head_dim` of `src`. One thread still owns
+// one element of each output, so no two threads write the same element.
+extern "C" __global__ void split_q_gate_rows(
+    const float* __restrict__ src,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rows,
+    float* __restrict__ q,
+    float* __restrict__ gate)
+{
+    const unsigned int total = heads * head_dim;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total * rows) {
+        return;
+    }
+    const unsigned int row = i / total;
+    const unsigned int in_row = i - row * total;
+    const unsigned int head = in_row / head_dim;
+    const unsigned int within = in_row - head * head_dim;
+    const unsigned int at = row * 2u * total + head * 2u * head_dim + within;
     q[i] = src[at];
     gate[i] = src[at + head_dim];
 }

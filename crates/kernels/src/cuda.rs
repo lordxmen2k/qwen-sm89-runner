@@ -136,9 +136,12 @@ const KERNEL_NAMES: &[&str] = &[
     "conv1d_depthwise",
     "gdn_delta_rule",
     "rope_imrope",
+    "rope_imrope_rows",
     "indexer_score",
     "indexer_score_masked",
+    "indexer_score_rows",
     "split_q_gate",
+    "split_q_gate_rows",
     "gdn_gate_beta",
     "sigmoid_scale",
     "sigmoid_scale_rows",
@@ -2881,6 +2884,66 @@ impl Backend for CudaBackend {
         })
     }
 
+    /// The split of `rows` tokens at once: the row of a token is the row of
+    /// `src`, of `q` and of `gate`.
+    fn split_q_gate_rows(
+        &self,
+        src: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        rows: usize,
+        q: &mut CudaBuf,
+        gate: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| KernelError::Backend("split_q_gate_rows: the sizes overflow".into()))?;
+        let all = total
+            .checked_mul(rows)
+            .ok_or_else(|| KernelError::Backend("split_q_gate_rows: the sizes overflow".into()))?;
+        need(
+            src,
+            "split_q_gate_rows src",
+            byte_count(&[total, 2, rows, 4], "split_q_gate_rows src")?,
+        )?;
+        need(
+            q,
+            "split_q_gate_rows q",
+            byte_count(&[all, 4], "split_q_gate_rows q")?,
+        )?;
+        need(
+            gate,
+            "split_q_gate_rows gate",
+            byte_count(&[all, 4], "split_q_gate_rows gate")?,
+        )?;
+        if all == 0 {
+            return Ok(());
+        }
+
+        let heads_u32 = as_u32(heads, "split_q_gate_rows head count")?;
+        let head_dim_u32 = as_u32(head_dim, "split_q_gate_rows head width")?;
+        let rows_u32 = as_u32(rows, "split_q_gate_rows row count")?;
+        let all_u32 = as_u32(all, "split_q_gate_rows element count")?;
+        let f = self.func("split_q_gate_rows")?;
+        let cfg = elementwise_launch_config(all_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&src.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&mut q.data);
+        builder.arg(&mut gate.data);
+        // SAFETY: the host checked that src holds rows * 2 * heads * head_dim
+        // floats and that q and gate hold rows * heads * head_dim floats each;
+        // one thread owns one element of each output and reads two elements of
+        // the source, and the three buffers are distinct allocations.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch split_q_gate_rows heads={heads} head_dim={head_dim} rows={rows}: {e}"
+            ))
+        })
+    }
+
     fn gdn_gate_beta(
         &self,
         ba: &CudaBuf,
@@ -4096,6 +4159,97 @@ impl Backend for CudaBackend {
         })
     }
 
+    /// The rotary embedding of a window: row `r` is rotated by `p.pos + r`.
+    fn rope_imrope_rows(
+        &self,
+        x: &mut CudaBuf,
+        p: RopeParams,
+        rows: usize,
+        sections: [i64; 4],
+    ) -> Result<(), KernelError> {
+        if !p.check()? {
+            return Ok(());
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let row_bytes = p.bytes()?;
+        need(
+            x,
+            "rope_imrope_rows x",
+            rows.checked_mul(row_bytes).ok_or_else(|| {
+                KernelError::Backend("rope_imrope_rows: the sizes overflow".into())
+            })?,
+        )?;
+        if sections.iter().any(|s| *s < 0) {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope_rows: a section of {sections:?} is negative"
+            )));
+        }
+        let sect_dims: i64 = sections.iter().sum();
+        if sect_dims <= 0 {
+            return Err(KernelError::Backend(format!(
+                "rope_imrope_rows: the sections {sections:?} cover no pairs"
+            )));
+        }
+        let mut sect = [0u32; 4];
+        for (slot, width) in sect.iter_mut().zip(sections.iter()) {
+            *slot = u32::try_from(*width).map_err(|_| {
+                KernelError::Backend(format!(
+                    "rope_imrope_rows: the section {width} does not fit in an unsigned int"
+                ))
+            })?;
+        }
+        let sect_dims_u32 = u32::try_from(sect_dims).map_err(|_| {
+            KernelError::Backend(format!(
+                "rope_imrope_rows: the sections {sections:?} cover more pairs than an unsigned \
+                 int holds"
+            ))
+        })?;
+
+        let f = self.func("rope_imrope_rows")?;
+        let threads = p.pairs()?;
+        let one = LaunchConfig::for_num_elems(as_u32(threads, "rope_imrope_rows thread count")?);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                one.grid_dim.0,
+                as_u32(rows, "rope_imrope_rows row count")?,
+                1,
+            ),
+            block_dim: one.block_dim,
+            shared_mem_bytes: 0,
+        };
+        let heads_u32 = as_u32(p.heads, "head count")?;
+        let head_dim_u32 = as_u32(p.head_dim, "head dimension")?;
+        let rope_dim_u32 = as_u32(p.rope_dim, "rope dimension")?;
+        let pos_u32 = as_u32(p.pos, "position")?;
+        let rows_u32 = as_u32(rows, "row count")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rope_dim_u32);
+        builder.arg(&pos_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&p.base);
+        builder.arg(&p.freq_scale);
+        builder.arg(&p.mscale);
+        builder.arg(&sect[0]);
+        builder.arg(&sect[1]);
+        builder.arg(&sect[2]);
+        builder.arg(&sect[3]);
+        builder.arg(&sect_dims_u32);
+        // SAFETY: the kernel touches only the first rope_dim elements of each
+        // of the heads heads of each of the rows rows, all inside x, and a row
+        // is rotated by the position of that row.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch rope_imrope_rows pos={} rows={rows}: {e}",
+                p.pos
+            ))
+        })
+    }
+
     /// The score the lightning indexer of a sparse attention gives a pool:
     /// the sum of the rectified dot product of every head, unweighted.
     fn indexer_score(
@@ -4145,6 +4299,75 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch indexer_score heads={heads} head_dim={head_dim} pools={pools}: {e}"
+            ))
+        })
+    }
+
+    /// The score of every pool for every token of a window, in one launch.
+    fn indexer_score_rows(
+        &self,
+        q: &CudaBuf,
+        pooled: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        pools: usize,
+        rows: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if head_dim == 0 {
+            return Err(KernelError::Backend(
+                "indexer_score_rows: a head width of zero scores nothing".into(),
+            ));
+        }
+        need(
+            q,
+            "indexer rows q",
+            byte_count(&[rows, heads, head_dim, 4], "indexer rows q")?,
+        )?;
+        need(
+            pooled,
+            "indexer rows pooled",
+            byte_count(&[pools, head_dim, 4], "indexer rows pooled")?,
+        )?;
+        need(
+            out,
+            "indexer rows out",
+            byte_count(&[rows, pools, 4], "indexer rows out")?,
+        )?;
+        if pools == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("indexer_score_rows")?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                as_u32(pools, "indexer pool count")?,
+                as_u32(rows, "indexer row count")?,
+                1,
+            ),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let heads_u32 = as_u32(heads, "indexer head count")?;
+        let head_dim_u32 = as_u32(head_dim, "indexer head dimension")?;
+        let pools_u32 = as_u32(pools, "indexer pool count")?;
+        let rows_u32 = as_u32(rows, "indexer row count")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&pooled.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&pools_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that q holds rows * heads * head_dim floats,
+        // that pooled holds pools * head_dim floats and that out holds
+        // rows * pools floats; a block owns one pool of one token and writes
+        // nothing outside the row of that token.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch indexer_score_rows heads={heads} head_dim={head_dim} pools={pools} \
+                 rows={rows}: {e}"
             ))
         })
     }
