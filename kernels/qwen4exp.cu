@@ -63,6 +63,50 @@ extern "C" __global__ void rmsnorm_grouped(
     }
 }
 
+// The same norm for every row of a window at once: one block per group of one
+// row, the same tree reduction over the elements of that group. The weights are
+// the weights of one row, so a block reads `w` at the offset of its group and
+// not at the offset of its row.
+extern "C" __global__ void rmsnorm_grouped_rows(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    unsigned int groups,
+    unsigned int group_len,
+    unsigned int rows,
+    float eps)
+{
+    extern __shared__ float sdata[];
+    const unsigned int g = blockIdx.x;
+    const unsigned int t = blockIdx.y;
+    if (g >= groups || t >= rows) {
+        return;
+    }
+    const size_t row = (size_t)t * groups * group_len;
+    const size_t off = row + (size_t)g * group_len;
+    const size_t woff = (size_t)g * group_len;
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < group_len; i += blockDim.x) {
+        const float v = x[off + i];
+        ss += v * v;
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)group_len + eps);
+    for (unsigned int i = tid; i < group_len; i += blockDim.x) {
+        out[off + i] = x[off + i] * inv * w[woff + i];
+    }
+}
+
 // -------------------------------------------------------------- elementwise
 
 // The gate of a hyper-connection mixer and of a gated delta net is a sigmoid
@@ -147,6 +191,61 @@ extern "C" __global__ void mix_gate_mean(
         acc += normed[at] / (1.0f + expf(-gate[at]));
     }
     out[i] = acc * (1.0f / (float)streams);
+}
+
+// The same two halves for every row of a window at once: row `t` owns the
+// `low_rank + streams` elements of `merged` that start at `t * (low_rank +
+// streams)`, the `low_rank` elements of `low_activated` that start at
+// `t * low_rank` and the `streams` elements of `inject` that start at
+// `t * streams`.
+extern "C" __global__ void mix_split_silu_rows(
+    const float* __restrict__ merged,
+    float* __restrict__ low_activated,
+    float* __restrict__ inject,
+    unsigned int low_rank,
+    unsigned int streams,
+    unsigned int rows,
+    float scale)
+{
+    const unsigned int width = low_rank + streams;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * width) {
+        return;
+    }
+    const unsigned int t = idx / width;
+    const unsigned int i = idx - t * width;
+    if (i < low_rank) {
+        const float v = merged[idx] * scale;
+        low_activated[(size_t)t * low_rank + i] = v / (1.0f + expf(-v));
+    } else {
+        inject[(size_t)t * streams + (i - low_rank)] = merged[idx] * scale;
+    }
+}
+
+// The gate of a hyper-connection mixer and the mean of its streams, for every
+// row of a window at once: one thread per element of one row, which owns the
+// `streams` elements it adds, so the arithmetic of an element is the arithmetic
+// of `mix_gate_mean` on that row.
+extern "C" __global__ void mix_gate_mean_rows(
+    const float* __restrict__ normed,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    unsigned int streams,
+    unsigned int stream_len,
+    unsigned int rows)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int t = blockIdx.y;
+    if (i >= stream_len || t >= rows) {
+        return;
+    }
+    const size_t row = (size_t)t * streams * stream_len;
+    float acc = 0.0f;
+    for (unsigned int s = 0; s < streams; ++s) {
+        const size_t at = row + (size_t)s * stream_len + i;
+        acc += normed[at] / (1.0f + expf(-gate[at]));
+    }
+    out[(size_t)t * stream_len + i] = acc * (1.0f / (float)streams);
 }
 
 // ------------------------------------------------------------- hyper-connection

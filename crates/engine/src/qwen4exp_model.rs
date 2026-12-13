@@ -30,9 +30,9 @@ use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4Exp
 
 use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
-use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, TAIL};
+use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, BLOCK_WINDOW, MIX_ATTN, MIX_FFN, TAIL};
 use crate::moe_forward::{moe_compute, moe_fetch, moe_has_shared, moe_prepare, moe_router, moe_shared, moe_shared_window, moe_window_compute, moe_window_fetch, moe_window_router, moe_window_routes, window_pairs, ExpertUse, MoeScratch, MoeShape, WindowMoeScratch};
-use crate::qwen4exp::{hc_combine, hc_combine_rows, HcMixScratch};
+use crate::qwen4exp::{hc_combine, hc_combine_rows, hc_mix_rows, HcMixRowsScratch, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
 
@@ -240,6 +240,8 @@ struct Window<B: Backend> {
     /// doubling: `tokens * hc` floats each.
     scatter_weights: B::Buf,
     scatter_scaled: B::Buf,
+    /// The buffers the two mixers of a layer read the whole window with.
+    mix: HcMixRowsScratch<B>,
     /// The buffers the mixture-of-experts layer reads the window with.
     moe: WindowMoeScratch<B>,
     /// How many tokens the buffers hold.
@@ -1269,20 +1271,153 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 self.stage_out(0)?;
                 continue;
             }
-            // The part of a layer that still reads one token at a time: the
-            // mixers, the attention and the n-gram embedding. What it leaves for
-            // every token is kept in the window, so the experts of the whole
-            // window can be read together.
-            for offset in 0..tokens.len() {
-                self.stage_in(offset)?;
-                self.layer_until_tail(i, &layer, start + offset, base + offset)?;
-                self.stage_out(offset)?;
-                self.to_window(Exchange::Mixed, offset)?;
-                self.to_window(Exchange::Inject, offset)?;
+            // The n-gram embedding of the layer that carries one. It is the one
+            // part of a layer before the token mixer that reads the host, so it
+            // runs token by token and leaves the wide residual in the window.
+            if let Some(ple) = &layer.ple {
+                for offset in 0..tokens.len() {
+                    self.stage_in(offset)?;
+                    self.timed_host("ple", |engine| engine.ple(i, ple, base + offset))?;
+                    self.stage_out(offset)?;
+                }
             }
+
+            // The mixer that collapses the streams for the token mixer, for the
+            // whole window: its two projections read the weights once for the
+            // window instead of once a token.
+            let started = Instant::now();
+            self.mix_rows(
+                &layer.hc_attn_norm,
+                &layer.hc_attn_down_inject,
+                &layer.hc_attn_up,
+                tokens.len(),
+            )?;
+            self.mark("mix_attn", started);
+
+            // The token mixer, which is the part of a layer that still reads one
+            // token at a time. What it leaves for every token is the block
+            // output, and the window scatters all of it in one launch after.
+            for offset in 0..tokens.len() {
+                self.to_scratch(Exchange::Mixed, offset)?;
+                match &layer.attention {
+                    Qwen4ExpAttention::Linear { .. } => {
+                        self.record_or_replay(
+                            "attention_linear",
+                            layer_slot(i, BLOCK_WINDOW),
+                            |engine| {
+                                engine.linear_prepare(i, &layer).map(|recordable| Prepared {
+                                    recordable,
+                                    used: 0,
+                                })
+                            },
+                            |engine, _| engine.linear_launches(i, &layer),
+                        )?;
+                    }
+                    Qwen4ExpAttention::Full { .. } => {
+                        self.timed_host("attention_full", |engine| {
+                            engine.attention(i, &layer, start + offset)
+                        })?;
+                    }
+                }
+                self.to_window(Exchange::Block, offset)?;
+            }
+
+            // The scatter of what the token mixer wrote, for the whole window.
+            let started = Instant::now();
+            self.scatter_window(tokens.len())?;
+            self.mark("scatter", started);
+
+            // The mixer that collapses the streams for the experts, for the
+            // whole window.
+            let started = Instant::now();
+            self.mix_rows(
+                &layer.hc_ffn_norm,
+                &layer.hc_ffn_down_inject,
+                &layer.hc_ffn_up,
+                tokens.len(),
+            )?;
+            self.mark("mix_ffn", started);
+
             self.window_tail(i, &layer, tokens.len())?;
         }
         Ok(())
+    }
+
+    /// The mixer of a layer for the whole window at once.
+    ///
+    /// A mixer reads 3.98 MB of weights for every token it mixes — a merged
+    /// projection of 260 rows and an up projection of 8192 rows — so a window
+    /// of 64 tokens read them 64 times for the same answers. Here the two
+    /// projections are two passes over the weights for the whole window, and a
+    /// row of the answer is the answer of the mixer for that row.
+    fn mix_rows(
+        &mut self,
+        norm: &str,
+        down_inject: &str,
+        up: &str,
+        tokens: usize,
+    ) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        let low_rank = self.cfg.hc_low_rank;
+        let eps = self.cfg.rms_norm_eps;
+
+        let norm_host = host_bytes(&self.model, &self.index, norm)?;
+        let down_meta: TensorMeta = self.index.get(down_inject)?;
+        let down_host = host_bytes(&self.model, &self.index, down_inject)?;
+        let up_meta: TensorMeta = self.index.get(up)?;
+        let up_host = host_bytes(&self.model, &self.index, up)?;
+        // The three tensors are read in one sequence of launches, so they have
+        // to be on the device together.
+        self.residency.hold_all(
+            &self.backend,
+            &[(norm, norm_host), (down_inject, down_host), (up, up_host)],
+        )?;
+        let norm_buf = self.residency.get(norm)?;
+        let down_buf = self.residency.get(down_inject)?;
+        let up_buf = self.residency.get(up)?;
+
+        let window = self.window.as_mut().ok_or_else(|| {
+            EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+        })?;
+        hc_mix_rows(
+            &self.backend,
+            &window.residual,
+            norm_buf,
+            down_buf,
+            down_meta.ty,
+            up_buf,
+            up_meta.ty,
+            &mut window.mix,
+            &mut window.mixed,
+            &mut window.inject,
+            tokens,
+            hc,
+            h,
+            low_rank,
+            eps,
+        )
+    }
+
+    /// The scatter of what the token mixer wrote for every token of the window,
+    /// back into the parallel residual streams of that token.
+    fn scatter_window(&mut self, tokens: usize) -> Result<(), EngineError> {
+        let hc = self.cfg.hc_count;
+        let h = self.cfg.embedding_length;
+        let window = self.window.as_mut().ok_or_else(|| {
+            EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+        })?;
+        hc_combine_rows(
+            &self.backend,
+            &mut window.residual,
+            &window.block,
+            &window.inject,
+            &mut window.scatter_weights,
+            &mut window.scatter_scaled,
+            tokens,
+            hc,
+            h,
+        )
     }
 
     /// The mixture of experts of one layer, for every token of the window, and
@@ -1467,6 +1602,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             shared_width: self.cfg.shared_expert_ffn_length,
         };
         let moe = WindowMoeScratch::new(&self.backend, &shape, tokens)?;
+        let mix = HcMixRowsScratch::new(&self.backend, tokens, hc, h, self.cfg.hc_low_rank)?;
         let window = Window {
             residual: self.backend.alloc(tokens * hc_dim * 4)?,
             mixed: self.backend.alloc(tokens * h * 4)?,
@@ -1475,6 +1611,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             router: self.backend.alloc(tokens * shape.experts.max(1) * 4)?,
             scatter_weights: self.backend.alloc(tokens * hc * 4)?,
             scatter_scaled: self.backend.alloc(tokens * hc * 4)?,
+            mix,
             moe,
             tokens,
         };

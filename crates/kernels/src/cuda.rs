@@ -145,6 +145,9 @@ const KERNEL_NAMES: &[&str] = &[
     "weighted_sum_rows",
     "stream_axpy_rows",
     "attention_cells_f32",
+    "rmsnorm_grouped_rows",
+    "mix_split_silu_rows",
+    "mix_gate_mean_rows",
 ];
 
 /// Block size for every kernel that uses a shared-memory tree reduction.
@@ -2095,6 +2098,72 @@ impl Backend for CudaBackend {
         })
     }
 
+    /// One block per group of one row, with the row on the second axis of the
+    /// grid, so a window of rows is one launch.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_grouped_rows(
+        &self,
+        x: &CudaBuf,
+        weight: &CudaBuf,
+        groups: usize,
+        group_len: usize,
+        rows: usize,
+        eps: f32,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let one = groups.checked_mul(group_len).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_grouped_rows: the sizes overflow".into())
+        })?;
+        let total = one.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_grouped_rows: the sizes overflow".into())
+        })?;
+        need(
+            x,
+            "rmsnorm_grouped_rows x",
+            byte_count(&[total, 4], "rmsnorm_grouped_rows x")?,
+        )?;
+        need(
+            weight,
+            "rmsnorm_grouped_rows weight",
+            byte_count(&[one, 4], "rmsnorm_grouped_rows weight")?,
+        )?;
+        need(
+            out,
+            "rmsnorm_grouped_rows out",
+            byte_count(&[total, 4], "rmsnorm_grouped_rows out")?,
+        )?;
+        if groups == 0 || group_len == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("rmsnorm_grouped_rows")?;
+        let groups_u32 = as_u32(groups, "rmsnorm_grouped_rows group count")?;
+        let group_len_u32 = as_u32(group_len, "rmsnorm_grouped_rows group length")?;
+        let rows_u32 = as_u32(rows, "rmsnorm_grouped_rows row count")?;
+        let cfg = LaunchConfig {
+            grid_dim: (groups_u32, rows_u32, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&weight.data);
+        builder.arg(&mut out.data);
+        builder.arg(&groups_u32);
+        builder.arg(&group_len_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&eps);
+        // SAFETY: x and out each hold rows * groups * group_len floats and
+        // weight holds groups * group_len; the kernel reduces each group of
+        // each row inside its own block and writes exactly the elements of
+        // that group.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch rmsnorm_grouped_rows groups={groups} group_len={group_len} rows={rows}: {e}"
+            ))
+        })
+    }
+
     /// `out[i] = x[i] * sigmoid(y[i])`: the gate of a hyper-connection mixer
     /// and of a gated delta net is a sigmoid and not a silu.
     fn sigmoid_mul(
@@ -2220,6 +2289,129 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch mix_gate_mean streams={streams} stream_len={stream_len}: {e}"
+            ))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mix_split_silu_rows(
+        &self,
+        merged: &CudaBuf,
+        scale: f32,
+        low_rank: usize,
+        streams: usize,
+        rows: usize,
+        low_activated: &mut CudaBuf,
+        inject: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let width = low_rank + streams;
+        let total = width.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("mix_split_silu_rows: the sizes overflow".into())
+        })?;
+        if total == 0 {
+            return Ok(());
+        }
+        need(
+            merged,
+            "mix_split_silu_rows merged",
+            byte_count(&[total, 4], "mix_split_silu_rows merged")?,
+        )?;
+        need(
+            low_activated,
+            "mix_split_silu_rows low_activated",
+            byte_count(&[low_rank * rows, 4], "mix_split_silu_rows low_activated")?,
+        )?;
+        need(
+            inject,
+            "mix_split_silu_rows inject",
+            byte_count(&[streams * rows, 4], "mix_split_silu_rows inject")?,
+        )?;
+
+        let f = self.func("mix_split_silu_rows")?;
+        let total_u32 = as_u32(total, "mix_split_silu_rows length")?;
+        let low_rank_u32 = as_u32(low_rank, "mix_split_silu_rows low rank")?;
+        let streams_u32 = as_u32(streams, "mix_split_silu_rows stream count")?;
+        let rows_u32 = as_u32(rows, "mix_split_silu_rows row count")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&merged.data);
+        builder.arg(&mut low_activated.data);
+        builder.arg(&mut inject.data);
+        builder.arg(&low_rank_u32);
+        builder.arg(&streams_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&scale);
+        // SAFETY: merged holds rows * (low_rank + streams) floats,
+        // low_activated holds rows * low_rank and inject holds rows * streams;
+        // the kernel reads each merged float once and writes one float of one
+        // of the two outputs.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch mix_split_silu_rows low_rank={low_rank} streams={streams} rows={rows}: {e}"
+            ))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mix_gate_mean_rows(
+        &self,
+        normed: &CudaBuf,
+        gate: &CudaBuf,
+        streams: usize,
+        stream_len: usize,
+        rows: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let one = streams
+            .checked_mul(stream_len)
+            .ok_or_else(|| KernelError::Backend("mix_gate_mean_rows: the sizes overflow".into()))?;
+        let total = one
+            .checked_mul(rows)
+            .ok_or_else(|| KernelError::Backend("mix_gate_mean_rows: the sizes overflow".into()))?;
+        if stream_len == 0 || streams == 0 || rows == 0 {
+            return Ok(());
+        }
+        need(
+            normed,
+            "mix_gate_mean_rows normed",
+            byte_count(&[total, 4], "mix_gate_mean_rows normed")?,
+        )?;
+        need(
+            gate,
+            "mix_gate_mean_rows gate",
+            byte_count(&[total, 4], "mix_gate_mean_rows gate")?,
+        )?;
+        need(
+            out,
+            "mix_gate_mean_rows out",
+            byte_count(&[stream_len * rows, 4], "mix_gate_mean_rows out")?,
+        )?;
+
+        let f = self.func("mix_gate_mean_rows")?;
+        let streams_u32 = as_u32(streams, "mix_gate_mean_rows stream count")?;
+        let stream_len_u32 = as_u32(stream_len, "mix_gate_mean_rows stream length")?;
+        let rows_u32 = as_u32(rows, "mix_gate_mean_rows row count")?;
+        // The rows go on the second axis of the grid: the first axis is the
+        // one an elementwise launch would give the elements of one row.
+        let one_row = elementwise_launch_config(stream_len_u32);
+        let cfg = LaunchConfig {
+            grid_dim: (one_row.grid_dim.0, rows_u32, 1),
+            block_dim: one_row.block_dim,
+            shared_mem_bytes: one_row.shared_mem_bytes,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&normed.data);
+        builder.arg(&gate.data);
+        builder.arg(&mut out.data);
+        builder.arg(&streams_u32);
+        builder.arg(&stream_len_u32);
+        builder.arg(&rows_u32);
+        // SAFETY: normed and gate hold rows * streams * stream_len floats and
+        // out holds rows * stream_len; one thread of one row adds the streams
+        // of one element of that row and writes it.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch mix_gate_mean_rows streams={streams} stream_len={stream_len} rows={rows}: {e}"
             ))
         })
     }

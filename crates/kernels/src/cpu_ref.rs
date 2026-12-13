@@ -874,6 +874,46 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn rmsnorm_grouped_rows(
+        &self,
+        x: &CpuBuf,
+        weight: &CpuBuf,
+        groups: usize,
+        group_len: usize,
+        rows: usize,
+        eps: f32,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let one = groups.checked_mul(group_len).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_grouped_rows: the sizes overflow".into())
+        })?;
+        let total = one.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_grouped_rows: the sizes overflow".into())
+        })?;
+        x.need("rmsnorm_grouped_rows x", total * 4)?;
+        weight.need("rmsnorm_grouped_rows weight", one * 4)?;
+        out.need("rmsnorm_grouped_rows out", total * 4)?;
+        if group_len == 0 {
+            return Ok(());
+        }
+        for t in 0..rows {
+            for g in 0..groups {
+                let off = t * one + g * group_len;
+                let woff = g * group_len;
+                let mut sum_sq = 0.0f32;
+                for i in 0..group_len {
+                    let v = x.f32_at(off + i);
+                    sum_sq += v * v;
+                }
+                let inv = 1.0 / (sum_sq / group_len as f32 + eps).sqrt();
+                for i in 0..group_len {
+                    out.set_f32(off + i, x.f32_at(off + i) * inv * weight.f32_at(woff + i));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sigmoid_mul(
         &self,
         x: &CpuBuf,
@@ -942,6 +982,62 @@ impl Backend for CpuRefBackend {
                 acc += normed.f32_at(at) / (1.0 + (-g).exp());
             }
             out.set_f32(i, acc * (1.0 / streams as f32));
+        }
+        Ok(())
+    }
+
+    fn mix_split_silu_rows(
+        &self,
+        merged: &CpuBuf,
+        scale: f32,
+        low_rank: usize,
+        streams: usize,
+        rows: usize,
+        low_activated: &mut CpuBuf,
+        inject: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let width = low_rank + streams;
+        merged.need("mix_split_silu_rows merged", rows * width * 4)?;
+        low_activated.need("mix_split_silu_rows low_activated", rows * low_rank * 4)?;
+        inject.need("mix_split_silu_rows inject", rows * streams * 4)?;
+        for t in 0..rows {
+            for i in 0..low_rank {
+                let v = merged.f32_at(t * width + i) * scale;
+                low_activated.set_f32(t * low_rank + i, v / (1.0 + (-v).exp()));
+            }
+            for i in 0..streams {
+                inject.set_f32(
+                    t * streams + i,
+                    merged.f32_at(t * width + low_rank + i) * scale,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn mix_gate_mean_rows(
+        &self,
+        normed: &CpuBuf,
+        gate: &CpuBuf,
+        streams: usize,
+        stream_len: usize,
+        rows: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let one = streams * stream_len;
+        normed.need("mix_gate_mean_rows normed", rows * one * 4)?;
+        gate.need("mix_gate_mean_rows gate", rows * one * 4)?;
+        out.need("mix_gate_mean_rows out", rows * stream_len * 4)?;
+        for t in 0..rows {
+            for i in 0..stream_len {
+                let mut acc = 0.0f32;
+                for s in 0..streams {
+                    let at = t * one + s * stream_len + i;
+                    let g = gate.f32_at(at);
+                    acc += normed.f32_at(at) / (1.0 + (-g).exp());
+                }
+                out.set_f32(t * stream_len + i, acc * (1.0 / streams as f32));
+            }
         }
         Ok(())
     }

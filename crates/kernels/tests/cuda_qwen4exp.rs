@@ -75,6 +75,272 @@ fn refuses(label: &str, result: Result<(), KernelError>) {
     }
 }
 
+/// The norm of a window on the card: every row of it is the row on its own, to
+/// the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn rmsnorm_grouped_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (rows, groups, len) = (4usize, 3usize, 200usize);
+    let one = groups * len;
+    let x = random_f32(rows * one, 2101);
+    let w = random_f32(one, 2102);
+
+    let mut want = c.alloc(rows * one * 4).unwrap();
+    c.rmsnorm_grouped_rows(
+        &cpu_f32(&c, &x),
+        &cpu_f32(&c, &w),
+        groups,
+        len,
+        rows,
+        1e-6,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got = g.alloc_bytes(rows * one * 4).unwrap();
+    g.reset_stats();
+    g.rmsnorm_grouped_rows(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        groups,
+        len,
+        rows,
+        1e-6,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "rmsnorm_grouped_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the norm of a window is one launch: {names:?}");
+
+    // A row of the window is that row on its own, to the last bit.
+    let whole = cuda_read(&g, &got);
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(one * 4).unwrap();
+        g.rmsnorm_grouped(
+            &g.upload_bytes(&f32_bytes(&x[t * one..(t + 1) * one]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+            groups,
+            len,
+            1e-6,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * one..(t + 1) * one],
+            &cuda_read(&g, &alone)[..],
+            "row {t} of the window is that row on its own"
+        );
+    }
+
+    refuses(
+        "rmsnorm_grouped_rows of a window it does not hold",
+        g.rmsnorm_grouped_rows(
+            &g.upload_bytes(&f32_bytes(&x[..one])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+            groups,
+            len,
+            rows,
+            1e-6,
+            &mut g.alloc_bytes(one * 4).unwrap(),
+        ),
+    );
+}
+
+/// The split of the merged projection of a window on the card: every row of it
+/// is the row on its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn mix_split_silu_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (rows, low_rank, streams) = (4usize, 256usize, 3usize);
+    let width = low_rank + streams;
+    let merged = random_f32(rows * width, 2201);
+
+    let mut want_low = c.alloc(rows * low_rank * 4).unwrap();
+    let mut want_inject = c.alloc(rows * streams * 4).unwrap();
+    c.mix_split_silu_rows(
+        &cpu_f32(&c, &merged),
+        0.25,
+        low_rank,
+        streams,
+        rows,
+        &mut want_low,
+        &mut want_inject,
+    )
+    .unwrap();
+
+    let mut got_low = g.alloc_bytes(rows * low_rank * 4).unwrap();
+    let mut got_inject = g.alloc_bytes(rows * streams * 4).unwrap();
+    g.reset_stats();
+    g.mix_split_silu_rows(
+        &g.upload_bytes(&f32_bytes(&merged)).unwrap(),
+        0.25,
+        low_rank,
+        streams,
+        rows,
+        &mut got_low,
+        &mut got_inject,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "mix_split_silu_rows low",
+        &cuda_read(&g, &got_low),
+        &cpu_read(&c, &want_low),
+    );
+    assert_close(
+        "mix_split_silu_rows inject",
+        &cuda_read(&g, &got_inject),
+        &cpu_read(&c, &want_inject),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the split of a window is one launch: {names:?}"
+    );
+
+    let whole_low = cuda_read(&g, &got_low);
+    let whole_inject = cuda_read(&g, &got_inject);
+    for t in 0..rows {
+        let mut alone_low = g.alloc_bytes(low_rank * 4).unwrap();
+        let mut alone_inject = g.alloc_bytes(streams * 4).unwrap();
+        g.mix_split_silu(
+            &g.upload_bytes(&f32_bytes(&merged[t * width..(t + 1) * width]))
+                .unwrap(),
+            0.25,
+            low_rank,
+            streams,
+            &mut alone_low,
+            &mut alone_inject,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole_low[t * low_rank..(t + 1) * low_rank],
+            &cuda_read(&g, &alone_low)[..],
+            "row {t} of the low-rank half is that row on its own"
+        );
+        assert_eq!(
+            &whole_inject[t * streams..(t + 1) * streams],
+            &cuda_read(&g, &alone_inject)[..],
+            "row {t} of the injection half is that row on its own"
+        );
+    }
+
+    refuses(
+        "mix_split_silu_rows of a window it does not hold",
+        g.mix_split_silu_rows(
+            &g.upload_bytes(&f32_bytes(&merged[..width])).unwrap(),
+            0.25,
+            low_rank,
+            streams,
+            rows,
+            &mut g.alloc_bytes(low_rank * 4).unwrap(),
+            &mut g.alloc_bytes(streams * 4).unwrap(),
+        ),
+    );
+}
+
+/// The gate and the mean of a window on the card: every row of it is the row on
+/// its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn mix_gate_mean_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (rows, streams, len) = (4usize, 4usize, 300usize);
+    let one = streams * len;
+    let normed = random_f32(rows * one, 2301);
+    let gate = random_f32(rows * one, 2302);
+
+    let mut want = c.alloc(rows * len * 4).unwrap();
+    c.mix_gate_mean_rows(
+        &cpu_f32(&c, &normed),
+        &cpu_f32(&c, &gate),
+        streams,
+        len,
+        rows,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got = g.alloc_bytes(rows * len * 4).unwrap();
+    g.reset_stats();
+    g.mix_gate_mean_rows(
+        &g.upload_bytes(&f32_bytes(&normed)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&gate)).unwrap(),
+        streams,
+        len,
+        rows,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "mix_gate_mean_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the gate and the mean of a window is one launch: {names:?}"
+    );
+
+    let whole = cuda_read(&g, &got);
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(len * 4).unwrap();
+        g.mix_gate_mean(
+            &g.upload_bytes(&f32_bytes(&normed[t * one..(t + 1) * one]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&gate[t * one..(t + 1) * one]))
+                .unwrap(),
+            streams,
+            len,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * len..(t + 1) * len],
+            &cuda_read(&g, &alone)[..],
+            "row {t} of the window is that row on its own"
+        );
+    }
+
+    refuses(
+        "mix_gate_mean_rows of a window it does not hold",
+        g.mix_gate_mean_rows(
+            &g.upload_bytes(&f32_bytes(&normed[..one])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&gate[..one])).unwrap(),
+            streams,
+            len,
+            rows,
+            &mut g.alloc_bytes(len * 4).unwrap(),
+        ),
+    );
+}
+
 /// A hyper-connection normalises every stream on its own, so a stream that
 /// is large and a stream that is small come out of it with the same root
 /// mean square.

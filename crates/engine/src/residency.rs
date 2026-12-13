@@ -133,6 +133,89 @@ impl<B: Backend> Residency<B> {
         }
     }
 
+    /// Makes the device hold every tensor of `names` at the same time,
+    /// uploading what it does not hold and giving back what it must to fit
+    /// them all.
+    ///
+    /// A caller that reads several tensors in one sequence of launches needs
+    /// them resident together: asking for them one at a time can hand back a
+    /// tensor that the next one gave away, and the sequence would then read
+    /// memory the device no longer holds. The tensors of the set are the most
+    /// recent ones of the cache when the eviction runs, so what leaves is what
+    /// the set does not need.
+    pub fn hold_all(&mut self, backend: &B, names: &[(&str, &[u8])]) -> Result<(), EngineError> {
+        let mut total = 0usize;
+        let mut need = 0usize;
+        for (name, host) in names {
+            total = total.checked_add(host.len()).ok_or_else(|| {
+                EngineError::UnsupportedShape(format!(
+                    "the bytes of {name} and the tensors it is read with are more than this \
+                     machine can count"
+                ))
+            })?;
+            if !self.entries.contains_key(*name) {
+                need = need.checked_add(host.len()).ok_or_else(|| {
+                    EngineError::UnsupportedShape(format!(
+                        "the bytes of {name} and the tensors it is read with are more than this \
+                         machine can count"
+                    ))
+                })?;
+            }
+        }
+        if let Some(budget) = self.budget {
+            if total > budget {
+                let (name, _) = names.first().copied().ok_or_else(|| {
+                    EngineError::MissingTensor("an empty set of tensors".to_owned())
+                })?;
+                return Err(EngineError::WeightTooLarge {
+                    name: format!("{name} and the tensors it is read with"),
+                    bytes: total,
+                    budget,
+                });
+            }
+            for (name, _) in names {
+                self.touch(name);
+            }
+            self.evict_until_fits(budget, need);
+        }
+        for (name, host) in names {
+            if !self.entries.contains_key(*name) {
+                let mut buf = backend.alloc(host.len())?;
+                backend.upload(&mut buf, host)?;
+                self.used += host.len();
+                self.order.push((*name).to_owned());
+                self.entries.insert(
+                    (*name).to_owned(),
+                    Entry {
+                        buf,
+                        bytes: host.len(),
+                    },
+                );
+            }
+            self.touch(name);
+        }
+        for (name, _) in names {
+            if !self.entries.contains_key(*name) {
+                return Err(EngineError::MissingTensor(format!(
+                    "{name} did not fit beside the tensors it is read with"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The device buffer of a tensor the device holds.
+    ///
+    /// This borrows the cache and not the caller, so several buffers can be
+    /// read in one sequence of launches once [`hold_all`](Self::hold_all) has
+    /// made them resident together.
+    pub fn get(&self, name: &str) -> Result<&B::Buf, EngineError> {
+        self.entries
+            .get(name)
+            .map(|entry| &entry.buf)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_owned()))
+    }
+
     /// Gives back the least recently used tensors until `need` more bytes fit
     /// inside `budget`.
     fn evict_until_fits(&mut self, budget: usize, need: usize) {
@@ -219,6 +302,66 @@ mod tests {
         }
         assert_eq!(cache.len(), 8);
         assert_eq!(cache.used(), 8 * 1024);
+    }
+
+    /// A set of tensors that is read in one sequence of launches has to be
+    /// resident together: asking for them one at a time can hand back a tensor
+    /// that the next one gave away.
+    #[test]
+    fn a_set_that_fits_is_held_together() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(Some(12));
+        cache.take(&backend, "old", &[0u8; 4]).unwrap();
+        cache
+            .hold_all(
+                &backend,
+                &[("a", &[0u8; 4]), ("b", &[0u8; 4]), ("c", &[0u8; 4])],
+            )
+            .unwrap();
+
+        assert!(cache.holds("a") && cache.holds("b") && cache.holds("c"));
+        assert!(!cache.holds("old"), "what the set does not need leaves");
+        assert!(cache.used() <= 12);
+        assert_eq!(cache.get("a").unwrap().len(), 4);
+        assert_eq!(cache.get("b").unwrap().len(), 4);
+        assert_eq!(cache.get("c").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_set_that_is_already_held_is_not_uploaded_again() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(None);
+        cache
+            .hold_all(&backend, &[("a", &[0u8; 4]), ("b", &[0u8; 8])])
+            .unwrap();
+        let generation = cache.generation();
+        cache
+            .hold_all(&backend, &[("a", &[0u8; 4]), ("b", &[0u8; 8])])
+            .unwrap();
+
+        assert_eq!(cache.len(), 2, "the second ask must not upload again");
+        assert_eq!(cache.used(), 12);
+        assert_eq!(cache.generation(), generation, "nothing was given back");
+    }
+
+    #[test]
+    fn a_set_larger_than_the_budget_is_refused_and_leaves_nothing_of_itself() {
+        let backend = backend();
+        let mut cache: Residency<CpuRefBackend> = Residency::new(Some(8));
+        let err = match cache.hold_all(&backend, &[("a", &[0u8; 6]), ("b", &[0u8; 6])]) {
+            Err(err) => err,
+            Ok(()) => panic!("a set larger than the budget must be refused"),
+        };
+        assert!(err.to_string().contains('a'), "{err}");
+        assert!(!cache.holds("a") && !cache.holds("b"));
+        assert!(cache.used() <= 8);
+    }
+
+    #[test]
+    fn a_tensor_that_was_never_held_is_not_read() {
+        let backend = backend();
+        let cache: Residency<CpuRefBackend> = Residency::new(None);
+        assert!(cache.get("nothing").is_err());
     }
 
     /// A recording of a sequence of launches holds the addresses of the weights

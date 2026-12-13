@@ -60,6 +60,79 @@ fn number(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// What one layer reads for one token, tensor by tensor: the shapes and the
+/// types decide whether a part of a layer is worth reading for a whole window
+/// at once, so this is printed before anything is measured.
+///
+/// It reads the header of the model and nothing else, so it needs neither the
+/// card nor the weights.
+///
+/// ```powershell
+/// cargo test --release -p barracuda --test hybrid_prompt_regions -- --ignored --nocapture the_weights_of_a_layer
+/// ```
+#[test]
+#[ignore = "needs the local 35B model; run with --ignored"]
+fn the_weights_of_a_layer_are_named() {
+    let Some(path) = real_model() else {
+        println!("no qwen4exp model on this machine: nothing was named");
+        return;
+    };
+    let model = GgufModel::open(&path).expect("the model opens");
+    let cfg = Qwen4ExpConfig::from_metadata(model.metadata(), &model).expect("the configuration");
+    let map = validate(&model, &cfg).expect("the tensor map");
+    let tensors = model.tensors().expect("the tensors are listed");
+    println!(
+        "embedding_length {} hc_count {} hc_dim {} hc_low_rank {} trunk_layers {}",
+        cfg.embedding_length,
+        cfg.hc_count,
+        cfg.hc_dim(),
+        cfg.hc_low_rank,
+        cfg.trunk_layers
+    );
+    let mut names: Vec<String> = Vec::new();
+    for (i, layer) in map.layers.iter().enumerate() {
+        if i > 1 {
+            break;
+        }
+        names.push(layer.hc_attn_norm.clone());
+        names.push(layer.hc_attn_down_inject.clone());
+        names.push(layer.hc_attn_up.clone());
+        names.push(layer.hc_ffn_norm.clone());
+        names.push(layer.hc_ffn_down_inject.clone());
+        names.push(layer.hc_ffn_up.clone());
+        match &layer.attention {
+            model::qwen4exp::Qwen4ExpAttention::Linear {
+                qkv_gate,
+                beta_alpha,
+                conv,
+                out,
+                norm,
+                ..
+            } => {
+                names.push(qkv_gate.clone());
+                names.push(beta_alpha.clone());
+                names.push(conv.clone());
+                names.push(out.clone());
+                names.push(norm.clone());
+            }
+            model::qwen4exp::Qwen4ExpAttention::Full {
+                q, k, v, output, ..
+            } => {
+                names.push(q.clone());
+                names.push(k.clone());
+                names.push(v.clone());
+                names.push(output.clone());
+            }
+        }
+    }
+    for name in &names {
+        match tensors.iter().find(|t| t.info.name == *name) {
+            Some(t) => println!("{} | {:?} | {:?}", name, t.info.dims, t.info.ggml_type),
+            None => println!("{name} | missing"),
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs the local 35B model and a free NVIDIA GPU; run with --ignored"]
 fn the_regions_of_a_prompt_read_in_windows_are_measured() {

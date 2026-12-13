@@ -200,6 +200,202 @@ fn the_combine_of_a_window_refuses_a_row_it_does_not_hold() {
     );
 }
 
+/// The norm of a window of rows is the norm of every row on its own, to the
+/// last bit: a row reads the weights of one row and never the weights of
+/// another.
+#[test]
+fn the_norm_of_a_window_is_the_norm_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (rows, groups, len) = (3usize, 2usize, 4usize);
+    let one = groups * len;
+    let x: Vec<f32> = (0..rows * one).map(|i| (i as f32) * 0.25 - 1.0).collect();
+    let w: Vec<f32> = (0..one).map(|i| 1.0 + (i as f32) * 0.1).collect();
+
+    let mut got = b.alloc(rows * one * 4).unwrap();
+    b.rmsnorm_grouped_rows(
+        &f32_buf(&b, &x),
+        &f32_buf(&b, &w),
+        groups,
+        len,
+        rows,
+        1e-6,
+        &mut got,
+    )
+    .unwrap();
+    let got = read_f32(&b, &got);
+
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row = b.alloc(one * 4).unwrap();
+        b.rmsnorm_grouped(
+            &f32_buf(&b, &x[t * one..(t + 1) * one]),
+            &f32_buf(&b, &w),
+            groups,
+            len,
+            1e-6,
+            &mut row,
+        )
+        .unwrap();
+        want.extend(read_f32(&b, &row));
+    }
+
+    assert_eq!(got.len(), want.len());
+    for (i, (a, c)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "element {i}: the window gave {a}, the row on its own gave {c}"
+        );
+    }
+}
+
+/// A window that does not hold the groups of every row is refused rather than
+/// read past its end.
+#[test]
+fn the_norm_of_a_window_refuses_a_row_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let x = f32_buf(&b, &[1.0; 4]);
+    let w = f32_buf(&b, &[1.0; 4]);
+    let mut out = b.alloc(4 * 4).unwrap();
+    assert!(
+        b.rmsnorm_grouped_rows(&x, &w, 2, 2, 2, 1e-6, &mut out)
+            .is_err(),
+        "two rows of two groups of two are asked of a buffer of four"
+    );
+}
+
+/// The split of the merged projection of a window is the split of every row on
+/// its own, to the last bit.
+#[test]
+fn the_split_of_a_window_is_the_split_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (rows, low_rank, streams) = (3usize, 2usize, 2usize);
+    let width = low_rank + streams;
+    let merged: Vec<f32> = (0..rows * width).map(|i| (i as f32) * 0.5 - 2.0).collect();
+
+    let mut low = b.alloc(rows * low_rank * 4).unwrap();
+    let mut inject = b.alloc(rows * streams * 4).unwrap();
+    b.mix_split_silu_rows(
+        &f32_buf(&b, &merged),
+        0.25,
+        low_rank,
+        streams,
+        rows,
+        &mut low,
+        &mut inject,
+    )
+    .unwrap();
+    let got_low = read_f32(&b, &low);
+    let got_inject = read_f32(&b, &inject);
+
+    let mut want_low = Vec::new();
+    let mut want_inject = Vec::new();
+    for t in 0..rows {
+        let mut row_low = b.alloc(low_rank * 4).unwrap();
+        let mut row_inject = b.alloc(streams * 4).unwrap();
+        b.mix_split_silu(
+            &f32_buf(&b, &merged[t * width..(t + 1) * width]),
+            0.25,
+            low_rank,
+            streams,
+            &mut row_low,
+            &mut row_inject,
+        )
+        .unwrap();
+        want_low.extend(read_f32(&b, &row_low));
+        want_inject.extend(read_f32(&b, &row_inject));
+    }
+
+    for (i, (a, c)) in got_low.iter().zip(want_low.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "low element {i}: the window gave {a}, the row on its own gave {c}"
+        );
+    }
+    for (i, (a, c)) in got_inject.iter().zip(want_inject.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "inject element {i}: the window gave {a}, the row on its own gave {c}"
+        );
+    }
+}
+
+/// A window that does not hold the merged projection of every row is refused.
+#[test]
+fn the_split_of_a_window_refuses_a_row_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let merged = f32_buf(&b, &[1.0; 4]);
+    let mut low = b.alloc(2 * 4).unwrap();
+    let mut inject = b.alloc(2 * 4).unwrap();
+    assert!(
+        b.mix_split_silu_rows(&merged, 1.0, 2, 2, 2, &mut low, &mut inject)
+            .is_err(),
+        "two rows of two low-rank and two streams are asked of a merged of four"
+    );
+}
+
+/// The gate and the mean of a window is the gate and the mean of every row on
+/// its own, to the last bit.
+#[test]
+fn the_gate_mean_of_a_window_is_the_gate_mean_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (rows, streams, len) = (3usize, 2usize, 3usize);
+    let one = streams * len;
+    let normed: Vec<f32> = (0..rows * one).map(|i| (i as f32) * 0.125).collect();
+    let gate: Vec<f32> = (0..rows * one).map(|i| 1.0 - (i as f32) * 0.2).collect();
+
+    let mut got = b.alloc(rows * len * 4).unwrap();
+    b.mix_gate_mean_rows(
+        &f32_buf(&b, &normed),
+        &f32_buf(&b, &gate),
+        streams,
+        len,
+        rows,
+        &mut got,
+    )
+    .unwrap();
+    let got = read_f32(&b, &got);
+
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row = b.alloc(len * 4).unwrap();
+        b.mix_gate_mean(
+            &f32_buf(&b, &normed[t * one..(t + 1) * one]),
+            &f32_buf(&b, &gate[t * one..(t + 1) * one]),
+            streams,
+            len,
+            &mut row,
+        )
+        .unwrap();
+        want.extend(read_f32(&b, &row));
+    }
+
+    assert_eq!(got.len(), want.len());
+    for (i, (a, c)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "element {i}: the window gave {a}, the row on its own gave {c}"
+        );
+    }
+}
+
+/// A window that does not hold the streams of every row is refused.
+#[test]
+fn the_gate_mean_of_a_window_refuses_a_row_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let normed = f32_buf(&b, &[1.0; 4]);
+    let gate = f32_buf(&b, &[1.0; 4]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    assert!(
+        b.mix_gate_mean_rows(&normed, &gate, 2, 2, 2, &mut out)
+            .is_err(),
+        "two rows of two streams of two are asked of a normed of four"
+    );
+}
+
 /// Splitting the merged projection of a gated delta net is a copy of a range
 /// of the buffer, and a range that runs past the end is refused.#[test]
 fn a_range_copy_moves_exactly_the_elements_it_names() {

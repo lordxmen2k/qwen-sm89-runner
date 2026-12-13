@@ -214,3 +214,105 @@ pub fn hc_combine_rows<B: Backend>(
     backend.stream_axpy_rows(residual, block, weights_scaled, rows, hc, n_embd)?;
     Ok(())
 }
+
+/// The buffers a hyper-connection mixer needs to read `rows` rows at once.
+///
+/// They are the buffers of [`HcMixScratch`] with a row on every one of them:
+/// the norm, the merged projection, the low-rank rows and the gate are all
+/// `rows` times as long, and the two outputs of the mixer — the collapsed
+/// stream and the injection — belong to the caller, which is where the window
+/// keeps them.
+pub struct HcMixRowsScratch<B: Backend> {
+    /// The normalised wide residuals, `rows * hc_dim` floats.
+    pub normed: B::Buf,
+    /// The merged projections as they come out of the weights,
+    /// `rows * (low_rank + hc)` floats.
+    pub merged: B::Buf,
+    /// The low-rank rows after the silu, `rows * low_rank` floats.
+    pub low_activated: B::Buf,
+    /// The gates over the wide residuals, `rows * hc_dim` floats.
+    pub gate: B::Buf,
+}
+
+impl<B: Backend> HcMixRowsScratch<B> {
+    /// Allocates the buffers of one mixer for `rows` rows of these widths.
+    pub fn new(
+        backend: &B,
+        rows: usize,
+        hc: usize,
+        n_embd: usize,
+        low_rank: usize,
+    ) -> Result<HcMixRowsScratch<B>, EngineError> {
+        let hc_dim = hc * n_embd;
+        Ok(HcMixRowsScratch {
+            normed: backend.alloc(rows * hc_dim * 4)?,
+            merged: backend.alloc(rows * (low_rank + hc) * 4)?,
+            low_activated: backend.alloc(rows * low_rank.max(1) * 4)?,
+            gate: backend.alloc(rows * hc_dim * 4)?,
+        })
+    }
+}
+
+/// [`hc_mix`] for `rows` rows at once, which is what a window of tokens reads.
+///
+/// The two projections become two passes over the weights instead of `rows`
+/// passes: a mixer reads `3.98 MB` of weights for every token it mixes, and a
+/// window of 64 tokens reads them once.
+///
+/// `x` holds `rows` wide residuals, `mixed` receives `rows` collapsed streams
+/// of `n_embd` floats and `inject` receives `rows` rows of `hc` floats. A row
+/// of the answer is the answer of [`hc_mix`] for that row, to the last bit:
+/// every operation here is the row-wise form of the operation it replaces, and
+/// a row of a batched projection is the sum of the same row of the single
+/// projection.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_mix_rows<B: Backend>(
+    backend: &B,
+    x: &B::Buf,
+    norm: &B::Buf,
+    down_inject: &B::Buf,
+    down_inject_ty: GgmlType,
+    up: &B::Buf,
+    up_ty: GgmlType,
+    scratch: &mut HcMixRowsScratch<B>,
+    mixed: &mut B::Buf,
+    inject: &mut B::Buf,
+    rows: usize,
+    hc: usize,
+    n_embd: usize,
+    low_rank: usize,
+    eps: f32,
+) -> Result<(), EngineError> {
+    let hc_dim = hc * n_embd;
+
+    backend.rmsnorm_grouped_rows(x, norm, hc, n_embd, rows, eps, &mut scratch.normed)?;
+    backend.gemm(
+        down_inject_ty,
+        down_inject,
+        low_rank + hc,
+        hc_dim,
+        rows,
+        &scratch.normed,
+        &mut scratch.merged,
+    )?;
+    backend.mix_split_silu_rows(
+        &scratch.merged,
+        1.0 / hc as f32,
+        low_rank,
+        hc,
+        rows,
+        &mut scratch.low_activated,
+        inject,
+    )?;
+    backend.gemm(
+        up_ty,
+        up,
+        hc_dim,
+        low_rank,
+        rows,
+        &scratch.low_activated,
+        &mut scratch.gate,
+    )?;
+    backend.mix_gate_mean_rows(&scratch.normed, &scratch.gate, hc, n_embd, rows, mixed)?;
+    Ok(())
+}

@@ -499,6 +499,27 @@ pub trait Backend {
         Err(Self::unimplemented("rmsnorm_grouped"))
     }
 
+    /// The same norm for `rows` rows at once: row `t` owns the groups
+    /// `t * groups .. (t + 1) * groups` of `x` and of `out`, and reads the
+    /// weights of one row.
+    ///
+    /// The arithmetic of a group is the arithmetic of
+    /// [`rmsnorm_grouped`](Self::rmsnorm_grouped) on that group, so a row of a
+    /// window and that row on its own agree to the last bit.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_grouped_rows(
+        &self,
+        _x: &Self::Buf,
+        _weight: &Self::Buf,
+        _groups: usize,
+        _group_len: usize,
+        _rows: usize,
+        _eps: f32,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rmsnorm_grouped_rows"))
+    }
+
     /// `out[i] = x[i] * sigmoid(y[i])` for `len` f32 elements.
     ///
     /// The gate of a hyper-connection mixer, of a gated delta net and of a
@@ -561,6 +582,50 @@ pub trait Backend {
         _out: &mut Self::Buf,
     ) -> Result<(), KernelError> {
         Err(Self::unimplemented("mix_gate_mean"))
+    }
+
+    /// The same two halves for `rows` rows at once: row `t` owns the
+    /// `low_rank + streams` elements of `merged` that start at
+    /// `t * (low_rank + streams)`, the `low_rank` elements of `low_activated`
+    /// that start at `t * low_rank` and the `streams` elements of `inject` that
+    /// start at `t * streams`.
+    ///
+    /// The arithmetic of an element is the arithmetic of
+    /// [`mix_split_silu`](Self::mix_split_silu) on that row, so a row of a
+    /// window and that row on its own agree to the last bit.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_split_silu_rows(
+        &self,
+        _merged: &Self::Buf,
+        _scale: f32,
+        _low_rank: usize,
+        _streams: usize,
+        _rows: usize,
+        _low_activated: &mut Self::Buf,
+        _inject: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("mix_split_silu_rows"))
+    }
+
+    /// The gate of a hyper-connection mixer and the mean of its streams, for
+    /// `rows` rows at once: row `t` owns the `streams * stream_len` elements of
+    /// `normed` and of `gate` that start at `t * streams * stream_len` and the
+    /// `stream_len` elements of `out` that start at `t * stream_len`.
+    ///
+    /// The arithmetic of an element is the arithmetic of
+    /// [`mix_gate_mean`](Self::mix_gate_mean) on that row, so a row of a window
+    /// and that row on its own agree to the last bit.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_gate_mean_rows(
+        &self,
+        _normed: &Self::Buf,
+        _gate: &Self::Buf,
+        _streams: usize,
+        _stream_len: usize,
+        _rows: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("mix_gate_mean_rows"))
     }
 
     /// The silu of the convolution output of a gated delta net, split into the
