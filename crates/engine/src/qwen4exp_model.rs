@@ -3061,6 +3061,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         // The indexer reads the same block input as the projections do, and its
         // raw key is stored without a norm and without a rotation: pooling
         // comes before both.
+        let started = self.mark_start();
         {
             let meta = self.index.get(index_k)?;
             let host = host_bytes(&self.model, &self.index, index_k)?;
@@ -3077,10 +3078,12 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let _site = kernels::DownloadScope::new("indexer.key");
         let raw = self.download(&self.scratch.idx_k, idx_dim)?;
         self.raw_keys[index_of_layer][pos * idx_dim..(pos + 1) * idx_dim].copy_from_slice(&raw);
+        self.mark("attention_full:indexer_key", started);
 
         // A pool exists once it holds all of its cells, and it is pooled when
         // its last cell arrives.
         if kpool > 1 && (pos + 1) % kpool == 0 {
+            let started = self.mark_start();
             let pool = (pos + 1) / kpool - 1;
             let mut mean = vec![0.0f32; idx_dim];
             for cell in pool * kpool..(pool + 1) * kpool {
@@ -3128,8 +3131,10 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 )?;
             }
             self.pools[index_of_layer] += 1;
+            self.mark("attention_full:pool", started);
         }
 
+        let started = self.mark_start();
         {
             let meta = self.index.get(index_q)?;
             let host = host_bytes(&self.model, &self.index, index_q)?;
@@ -3160,11 +3165,13 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         };
         self.backend
             .rope_imrope(&mut self.scratch.idx_q, params, sections)?;
+        self.mark("attention_full:indexer_q", started);
 
         // The cells this token reads: the cells of the best pools, and the
         // incomplete tail, which is always visible. The device names a cell
         // with a 32-bit number, and the window was checked against that when
         // the engine was built, so a cell of this window always fits.
+        let started = self.mark_start();
         let n_pool = self.pools[index_of_layer];
         let mut cells: Vec<u32> = Vec::new();
         if n_pool > 0 && kpool > 1 {
@@ -3198,6 +3205,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             }
         }
 
+        self.mark("attention_full:scores", started);
+        let started = self.mark_start();
         // The query projection holds the query and the gate of a head one after
         // the other.
         {
@@ -3224,6 +3233,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             &mut self.scratch.q,
             &mut self.scratch.gate,
         )?;
+        self.mark("attention_full:projections", started);
+        let started = self.mark_start();
         {
             let meta = self.index.get(k)?;
             let host = host_bytes(&self.model, &self.index, k)?;
@@ -3284,11 +3295,13 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             .rope_imrope(&mut self.scratch.q, q_params, sections)?;
         self.backend
             .rope_imrope(&mut self.scratch.k, k_params, sections)?;
+        self.mark("attention_full:norm_rope", started);
 
         // The row of this token goes into the cache of the layer, and the
         // attention reads the cache where it is: nothing about the query, the
         // keys or the values of a token comes back to the host, and the answer
         // never leaves the device.
+        let started = self.mark_start();
         let kv_dim = kv_heads * head_dim;
         {
             let cache = self.kv[index_of_layer].as_mut().ok_or_else(|| {
@@ -3299,6 +3312,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             self.backend
                 .copy_range(&self.scratch.v, 0, &mut cache.values, pos * kv_dim, kv_dim)?;
         }
+        self.mark("attention_full:cache", started);
+        let started = self.mark_start();
         {
             let cache = self.kv[index_of_layer].as_ref().ok_or_else(|| {
                 EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
@@ -3314,9 +3329,11 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut self.scratch.attn_out,
             )?;
         }
+        self.mark("attention_full:cells", started);
 
         // The gate of the attention is a sigmoid, and it multiplies the output
         // before the output projection.
+        let started = self.mark_start();
         self.backend.sigmoid_mul(
             &self.scratch.attn_out,
             &self.scratch.gate,
@@ -3336,6 +3353,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &mut self.scratch.block,
             )?;
         }
+        self.mark("attention_full:out", started);
         Ok(())
     }
 

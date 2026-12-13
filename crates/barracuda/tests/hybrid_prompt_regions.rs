@@ -161,6 +161,57 @@ fn the_weights_of_a_layer_are_named() {
             None => println!("{name} | missing"),
         }
     }
+    // The first sparse attention layer, with every tensor its projections and
+    // its indexer read: the shapes of these decide what a window of them costs,
+    // and the first two layers of this model are both linear.
+    println!(
+        "attention: heads {} kv_heads {} head_dim {} rope_dim {} sections {:?}",
+        cfg.head_count,
+        cfg.head_count_kv,
+        cfg.key_length,
+        cfg.rope_dimension_count,
+        cfg.rope_sections
+    );
+    println!(
+        "indexer: dim {} heads {} kpool {} top_k {}",
+        cfg.indexer_dim, cfg.indexer_heads, cfg.indexer_kpool, cfg.indexer_top_k
+    );
+    for (i, layer) in map.layers.iter().enumerate() {
+        let model::qwen4exp::Qwen4ExpAttention::Full {
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            output,
+            index_q,
+            index_k,
+            index_q_norm,
+            index_k_norm,
+        } = &layer.attention
+        else {
+            continue;
+        };
+        println!("the first attention layer is layer {i}");
+        for name in [
+            q,
+            k,
+            v,
+            q_norm,
+            k_norm,
+            output,
+            index_q,
+            index_k,
+            index_q_norm,
+            index_k_norm,
+        ] {
+            match tensors.iter().find(|t| t.info.name == *name) {
+                Some(t) => println!("{} | {:?} | {:?}", name, t.info.dims, t.info.ggml_type),
+                None => println!("{name} | missing"),
+            }
+        }
+        break;
+    }
 }
 
 #[test]
