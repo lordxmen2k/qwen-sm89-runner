@@ -316,6 +316,16 @@ __device__ __forceinline__ unsigned int barracuda_gemm_batch(unsigned int batch)
         : (unsigned int)BARRACUDA_GEMM_MAX_BATCH;
 }
 
+/// The same for the gather, which carries fewer vectors a pass: see the note
+/// above BARRACUDA_GEMM_GATHER for why eight and not sixteen.
+#define BARRACUDA_GATHER_MAX_BATCH 8
+
+__device__ __forceinline__ unsigned int barracuda_gather_batch(unsigned int batch) {
+    return batch < (unsigned int)BARRACUDA_GATHER_MAX_BATCH
+        ? batch
+        : (unsigned int)BARRACUDA_GATHER_MAX_BATCH;
+}
+
 // The rows one warp owns in a batched product: one.
 //
 // A warp that owns one row reads the activation of the whole batch once for
@@ -684,8 +694,40 @@ __device__ __forceinline__ float bf16_at(const unsigned char* p, int j) {
     return bf16_elem(p + (size_t)j * 2);
 }
 
+// The gather: eight vectors a pass, two blocks a resident slot.
+//
+// ptxas spends registers by what a launch might ask for. With no block size
+// declared it gave this kernel 209 registers on iq4_xs, which is one block of
+// 256 threads a multiprocessor, and the weights it streams were read at about
+// 12 GB/s of the 504 GB/s the card has. Asking for two blocks forces 128
+// registers, and sixteen accumulators do not fit there: 36 bytes of spill, and
+// the prompt took 4.2 times as long. Eight accumulators do fit, with no spill
+// and no stack frame, and that is the fastest this kernel has measured.
+//
+// Measured on the 35B, a prompt of 256 tokens in windows of 512, two rounds of
+// each, the answer identical to the last bit in every case:
+//
+//   vectors  blocks  registers  spill  tokens/s
+//       16      -       209       0      149.1   the kernel as it was
+//        8      2       128       0      176.9   this one
+//       10      2       128       0      171.8
+//       12      2       128      36      143.5
+//
+// The last two rows are the whole of it: at the same 128 registers and the
+// same two blocks, the one that spills is 4% slower than the kernel as it was
+// and the one that does not is 19% faster. What costs this kernel its time is
+// local memory traffic, not how many blocks a multiprocessor holds.
+//
+// An earlier sweep of the same session, same prompt: 16 vectors with the block
+// size declared and one block a slot gave 252 registers and 160.1; 16 vectors
+// at two blocks spilled 36 bytes and gave 35.3; at three blocks, 108 bytes and
+// 13.2; four vectors at four blocks spilled 8 bytes and gave 137.3.
+//
+// Declaring the block size on the plain GEMM beside this one was measured too
+// and is not done here: it gave gemm_q8_0 88 registers against 80 and gemm_q5_k
+// 206 against 178, and took the prompt from 176.9 to 168.0 tokens a second.
 #define BARRACUDA_GEMM_GATHER(NAME, ELEM, BLOCK, TYPESIZE, FLAT)               \
-extern "C" __global__ void NAME(                                               \
+extern "C" __global__ __launch_bounds__(256, 2) void NAME(                     \
     const unsigned char* __restrict__ w,                                       \
     const unsigned long long* __restrict__ offsets,                            \
     const unsigned int* __restrict__ starts,                                   \
@@ -709,13 +751,13 @@ extern "C" __global__ void NAME(                                               \
         return;                                                                \
     }                                                                          \
     for (unsigned int chunk = first_token; chunk < end_token;                  \
-         chunk += (unsigned int)BARRACUDA_GEMM_MAX_BATCH) {                    \
-        const unsigned int n = barracuda_gemm_batch(end_token - chunk);        \
-        unsigned int tok[BARRACUDA_GEMM_MAX_BATCH];                            \
-        unsigned int ytok[BARRACUDA_GEMM_MAX_BATCH];                           \
-        float acc[BARRACUDA_GEMM_MAX_BATCH];                                   \
-        float part[BARRACUDA_GEMM_MAX_BATCH];                                  \
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {          \
+         chunk += (unsigned int)BARRACUDA_GATHER_MAX_BATCH) {                  \
+        const unsigned int n = barracuda_gather_batch(end_token - chunk);      \
+        unsigned int tok[BARRACUDA_GATHER_MAX_BATCH];                          \
+        unsigned int ytok[BARRACUDA_GATHER_MAX_BATCH];                         \
+        float acc[BARRACUDA_GATHER_MAX_BATCH];                                 \
+        float part[BARRACUDA_GATHER_MAX_BATCH];                                \
+        for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH; ++b) {        \
             acc[b] = 0.0f;                                                     \
             part[b] = 0.0f;                                                    \
             tok[b] = (b < n) ? xtokens[chunk + b] : 0u;                        \
@@ -726,7 +768,7 @@ extern "C" __global__ void NAME(                                               \
                 w + offsets[matrix] + (size_t)row * cols * TYPESIZE;           \
             for (unsigned int c = lane; c < cols; c += 32u) {                  \
                 const float weight = ELEM(row_weights, (int)c);                \
-                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {  \
+                for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH; ++b) {\
                     if (b < n) {                                               \
                         acc[b] += weight * x[(size_t)tok[b] * cols + c];       \
                     }                                                          \
@@ -741,7 +783,7 @@ extern "C" __global__ void NAME(                                               \
             for (unsigned int i = 0; i < nblocks; ++i) {                       \
                 const unsigned char* blk = weights + (size_t)i * TYPESIZE;     \
                 const unsigned int base = i * BLOCK + first;                   \
-                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {  \
+                for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH; ++b) {\
                     part[b] = 0.0f;                                            \
                 }                                                              \
                 if (per_lane >= 4u) {                                          \
@@ -750,10 +792,10 @@ extern "C" __global__ void NAME(                                               \
                         const float w1 = ELEM(blk, (int)(first + k + 1u));     \
                         const float w2 = ELEM(blk, (int)(first + k + 2u));     \
                         const float w3 = ELEM(blk, (int)(first + k + 3u));     \
-                        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; \
+                        for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH;\
                              ++b) {                                            \
                             if (b < n) {                                       \
-                                const float4 v = *(const float4*)(            \
+                                const float4 v = *(const float4*)(             \
                                     x + (size_t)tok[b] * cols + base + k);     \
                                 part[b] += w0 * v.x;                           \
                                 part[b] += w1 * v.y;                           \
@@ -765,23 +807,23 @@ extern "C" __global__ void NAME(                                               \
                 } else {                                                       \
                     for (unsigned int k = 0; k < per_lane; ++k) {              \
                         const float weight = ELEM(blk, (int)(first + k));      \
-                        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; \
+                        for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH;\
                              ++b) {                                            \
                             if (b < n) {                                       \
-                                part[b] += weight                             \
+                                part[b] += weight                              \
                                     * x[(size_t)tok[b] * cols + base + k];     \
                             }                                                  \
                         }                                                      \
                     }                                                          \
                 }                                                              \
-                for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {  \
+                for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH; ++b) {\
                     if (b < n) {                                               \
                         acc[b] += part[b];                                     \
                     }                                                          \
                 }                                                              \
             }                                                                  \
         }                                                                      \
-        for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {          \
+        for (unsigned int b = 0; b < BARRACUDA_GATHER_MAX_BATCH; ++b) {        \
             if (b < n) {                                                       \
                 const float sum = barracuda_warp_sum(acc[b]);                  \
                 if (lane == 0) {                                               \
