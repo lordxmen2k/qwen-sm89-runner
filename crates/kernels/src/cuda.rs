@@ -148,6 +148,14 @@ const KERNEL_NAMES: &[&str] = &[
     "rmsnorm_grouped_rows",
     "mix_split_silu_rows",
     "mix_gate_mean_rows",
+    // The gated delta net over a window of tokens.
+    "gdn_gate_beta_rows",
+    "conv1d_depthwise_rows",
+    "gdn_split_silu_rows",
+    "rmsnorm_heads_scaled_rows",
+    "rmsnorm_heads_rows",
+    "sigmoid_mul_offset_rows",
+    "gdn_delta_rule_rows",
 ];
 
 /// Block size for every kernel that uses a shared-memory tree reduction.
@@ -3340,6 +3348,584 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch gdn_delta_rule k_heads={k_heads} v_heads={v_heads} head_dim={head_dim}: {e}"
+            ))
+        })
+    }
+
+    /// The gate and the beta of every token of a window: one thread per value
+    /// head of one token.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_gate_beta_rows(
+        &self,
+        ba: &CudaBuf,
+        dt: &CudaBuf,
+        a: &CudaBuf,
+        v_heads: usize,
+        rows: usize,
+        gate: &mut CudaBuf,
+        beta: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let both = v_heads.checked_mul(2).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta_rows: the projection size overflows".into())
+        })?;
+        let heads = v_heads.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta_rows: the head count overflows".into())
+        })?;
+        need(
+            ba,
+            "gdn_gate_beta_rows ba",
+            byte_count(&[both, rows, 4], "gdn_gate_beta_rows ba")?,
+        )?;
+        need(
+            dt,
+            "gdn_gate_beta_rows dt",
+            byte_count(&[v_heads, 4], "gdn_gate_beta_rows dt")?,
+        )?;
+        need(
+            a,
+            "gdn_gate_beta_rows a",
+            byte_count(&[v_heads, 4], "gdn_gate_beta_rows a")?,
+        )?;
+        need(
+            gate,
+            "gdn_gate_beta_rows gate",
+            byte_count(&[heads, 4], "gdn_gate_beta_rows gate")?,
+        )?;
+        need(
+            beta,
+            "gdn_gate_beta_rows beta",
+            byte_count(&[heads, 4], "gdn_gate_beta_rows beta")?,
+        )?;
+        if heads == 0 {
+            return Ok(());
+        }
+
+        let v_heads_u32 = as_u32(v_heads, "gdn_gate_beta_rows head count")?;
+        let rows_u32 = as_u32(rows, "gdn_gate_beta_rows row count")?;
+        let heads_u32 = as_u32(heads, "gdn_gate_beta_rows head count")?;
+        let f = self.func("gdn_gate_beta_rows")?;
+        let cfg = elementwise_launch_config(heads_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&ba.data);
+        builder.arg(&dt.data);
+        builder.arg(&a.data);
+        builder.arg(&v_heads_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&mut gate.data);
+        builder.arg(&mut beta.data);
+        // SAFETY: the host checked that ba holds rows * 2 * v_heads floats and
+        // that dt and a hold v_heads floats each; one thread owns one value
+        // head of one token, so it reads three elements of its own row and
+        // writes two that no other thread touches, and the buffers are distinct
+        // allocations.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch gdn_gate_beta_rows v_heads={v_heads} rows={rows}: {e}"
+            ))
+        })
+    }
+
+    /// The depthwise causal convolution of a window. One thread per channel
+    /// walks the tokens of the window in order, so the rolling state advances
+    /// once per token inside the thread that owns its channel.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_depthwise_rows(
+        &self,
+        state: &mut CudaBuf,
+        x: &CudaBuf,
+        kernel: &CudaBuf,
+        channels: usize,
+        taps: usize,
+        rows: usize,
+        row_stride: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if taps == 0 {
+            return Err(KernelError::Backend(
+                "conv1d_depthwise_rows: a kernel with no taps convolves nothing".into(),
+            ));
+        }
+        if row_stride < channels {
+            return Err(KernelError::Backend(format!(
+                "conv1d_depthwise_rows: rows {row_stride} floats apart hold fewer than the \
+                 {channels} channels the convolution reads"
+            )));
+        }
+        let history = taps - 1;
+        let total = channels.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("conv1d_depthwise_rows: the sample count overflows".into())
+        })?;
+        // The last row reads the furthest: it starts `rows - 1` strides in.
+        let reach = match rows {
+            0 => 0,
+            _ => (rows - 1)
+                .checked_mul(row_stride)
+                .and_then(|before| before.checked_add(channels))
+                .ok_or_else(|| {
+                    KernelError::Backend("conv1d_depthwise_rows: the read reach overflows".into())
+                })?,
+        };
+        need(
+            state,
+            "conv1d_rows state",
+            byte_count(&[channels, history, 4], "conv1d_rows state")?,
+        )?;
+        need(
+            x,
+            "conv1d_rows x",
+            byte_count(&[reach, 4], "conv1d_rows x")?,
+        )?;
+        need(
+            kernel,
+            "conv1d_rows kernel",
+            byte_count(&[taps, channels, 4], "conv1d_rows kernel")?,
+        )?;
+        need(
+            out,
+            "conv1d_rows out",
+            byte_count(&[total, 4], "conv1d_rows out")?,
+        )?;
+        if channels == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("conv1d_depthwise_rows")?;
+        let channels_u32 = as_u32(channels, "conv1d_rows channel count")?;
+        let taps_u32 = as_u32(taps, "conv1d_rows tap count")?;
+        let rows_u32 = as_u32(rows, "conv1d_rows row count")?;
+        let row_stride_u32 = as_u32(row_stride, "conv1d_rows row stride")?;
+        let cfg = elementwise_launch_config(channels_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut state.data);
+        builder.arg(&x.data);
+        builder.arg(&kernel.data);
+        builder.arg(&channels_u32);
+        builder.arg(&taps_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&row_stride_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: state holds channels * (taps - 1) floats, x holds the whole
+        // reach of the rows it reads, out holds rows * channels floats and
+        // kernel holds taps * channels floats; a thread touches only the
+        // elements of its own channel, and it walks the tokens in order so the
+        // state it leaves is the state a token at a time leaves.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch conv1d_depthwise_rows channels={channels} taps={taps} rows={rows} \
+                 row_stride={row_stride}: {e}"
+            ))
+        })
+    }
+
+    /// The silu of the convolution output of a window, split into the query,
+    /// the key and the value: one thread per element of the widest of the
+    /// three, inside its own token.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_split_silu_rows(
+        &self,
+        x: &CudaBuf,
+        key_dim: usize,
+        value_dim: usize,
+        rows: usize,
+        q: &mut CudaBuf,
+        k: &mut CudaBuf,
+        v: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let width = key_dim
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_add(value_dim))
+            .ok_or_else(|| {
+                KernelError::Backend("gdn_split_silu_rows: the row width overflows".into())
+            })?;
+        let most = key_dim.max(value_dim);
+        let total = width.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        let keys = key_dim.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        let values = value_dim.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        let work = most.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        need(
+            x,
+            "gdn_split_silu_rows x",
+            byte_count(&[total, 4], "gdn_split_silu_rows x")?,
+        )?;
+        need(
+            q,
+            "gdn_split_silu_rows q",
+            byte_count(&[keys, 4], "gdn_split_silu_rows q")?,
+        )?;
+        need(
+            k,
+            "gdn_split_silu_rows k",
+            byte_count(&[keys, 4], "gdn_split_silu_rows k")?,
+        )?;
+        need(
+            v,
+            "gdn_split_silu_rows v",
+            byte_count(&[values, 4], "gdn_split_silu_rows v")?,
+        )?;
+        if work == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("gdn_split_silu_rows")?;
+        let key_dim_u32 = as_u32(key_dim, "gdn_split_silu_rows key width")?;
+        let value_dim_u32 = as_u32(value_dim, "gdn_split_silu_rows value width")?;
+        let rows_u32 = as_u32(rows, "gdn_split_silu_rows row count")?;
+        let work_u32 = as_u32(work, "gdn_split_silu_rows element count")?;
+        let cfg = elementwise_launch_config(work_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&mut q.data);
+        builder.arg(&mut k.data);
+        builder.arg(&mut v.data);
+        builder.arg(&key_dim_u32);
+        builder.arg(&value_dim_u32);
+        builder.arg(&rows_u32);
+        // SAFETY: the host checked that x holds rows * (2 * key_dim +
+        // value_dim) floats, that q and k hold rows * key_dim floats and that v
+        // holds rows * value_dim floats; one thread reads the elements of its
+        // own token and writes elements that no other thread touches, and the
+        // buffers are distinct allocations.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch gdn_split_silu_rows key_dim={key_dim} value_dim={value_dim} rows={rows}: {e}"
+            ))
+        })
+    }
+
+    /// The scaled norm of every head of every token of a window: one block per
+    /// head of one token, with the token on the second axis of the grid.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_heads_scaled_rows(
+        &self,
+        x: &CudaBuf,
+        weight: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+        scale: f32,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let one = heads.checked_mul(head_dim).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_heads_scaled_rows: the sizes overflow".into())
+        })?;
+        let total = one.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_heads_scaled_rows: the sizes overflow".into())
+        })?;
+        need(
+            x,
+            "rmsnorm_heads_scaled_rows x",
+            byte_count(&[total, 4], "rmsnorm_heads_scaled_rows x")?,
+        )?;
+        need(
+            weight,
+            "rmsnorm_heads_scaled_rows weight",
+            byte_count(&[head_dim, 4], "rmsnorm_heads_scaled_rows weight")?,
+        )?;
+        need(
+            out,
+            "rmsnorm_heads_scaled_rows out",
+            byte_count(&[total, 4], "rmsnorm_heads_scaled_rows out")?,
+        )?;
+        if heads == 0 || head_dim == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("rmsnorm_heads_scaled_rows")?;
+        let heads_u32 = as_u32(heads, "rmsnorm_heads_scaled_rows head count")?;
+        let head_dim_u32 = as_u32(head_dim, "rmsnorm_heads_scaled_rows head dimension")?;
+        let rows_u32 = as_u32(rows, "rmsnorm_heads_scaled_rows row count")?;
+        let cfg = LaunchConfig {
+            grid_dim: (heads_u32, rows_u32, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&weight.data);
+        builder.arg(&mut out.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&eps);
+        builder.arg(&scale);
+        // SAFETY: x and out hold rows * heads * head_dim floats and weight
+        // holds head_dim; one block reduces one head of one token before it
+        // writes that head, so out may be the buffer x is.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch rmsnorm_heads_scaled_rows heads={heads} head_dim={head_dim} rows={rows}: {e}"
+            ))
+        })
+    }
+
+    /// The norm of every head of every token of a window, in place: one block
+    /// per head of one token, with the token on the second axis of the grid.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_heads_rows(
+        &self,
+        x: &mut CudaBuf,
+        weight: &CudaBuf,
+        heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+    ) -> Result<(), KernelError> {
+        let one = heads.checked_mul(head_dim).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_heads_rows: the sizes overflow".into())
+        })?;
+        let total = one.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_heads_rows: the sizes overflow".into())
+        })?;
+        need(
+            x,
+            "rmsnorm_heads_rows x",
+            byte_count(&[total, 4], "rmsnorm_heads_rows x")?,
+        )?;
+        need(
+            weight,
+            "rmsnorm_heads_rows weight",
+            byte_count(&[head_dim, 4], "rmsnorm_heads_rows weight")?,
+        )?;
+        if heads == 0 || head_dim == 0 || rows == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("rmsnorm_heads_rows")?;
+        let heads_u32 = as_u32(heads, "rmsnorm_heads_rows head count")?;
+        let head_dim_u32 = as_u32(head_dim, "rmsnorm_heads_rows head dimension")?;
+        let rows_u32 = as_u32(rows, "rmsnorm_heads_rows row count")?;
+        let cfg = LaunchConfig {
+            grid_dim: (heads_u32, rows_u32, 1),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: REDUCE_BLOCK * 4,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut x.data);
+        builder.arg(&weight.data);
+        builder.arg(&heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&eps);
+        // SAFETY: x holds rows * heads * head_dim floats and weight holds
+        // head_dim; one block reduces one head of one token inside itself
+        // before it rewrites that head, so no thread reads what another writes.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch rmsnorm_heads_rows heads={heads} head_dim={head_dim} rows={rows}: {e}"
+            ))
+        })
+    }
+
+    /// The gated norm of every token of a window: one thread per element of
+    /// one token, which reads the gate of its own token.
+    #[allow(clippy::too_many_arguments)]
+    fn sigmoid_mul_offset_rows(
+        &self,
+        x: &CudaBuf,
+        y: &CudaBuf,
+        y_offset: usize,
+        y_width: usize,
+        len: usize,
+        rows: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        let total = len.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("sigmoid_mul_offset_rows: the sizes overflow".into())
+        })?;
+        // The last row reads the furthest: its gate starts at `y_offset`
+        // inside its own row of `y_width` floats.
+        let reach = match rows {
+            0 => 0,
+            _ => (rows - 1)
+                .checked_mul(y_width)
+                .and_then(|before| before.checked_add(y_offset))
+                .and_then(|start| start.checked_add(len))
+                .ok_or_else(|| {
+                    KernelError::Backend("sigmoid_mul_offset_rows: the gate reach overflows".into())
+                })?,
+        };
+        need(
+            x,
+            "sigmoid_mul_offset_rows x",
+            byte_count(&[total, 4], "sigmoid_mul_offset_rows x")?,
+        )?;
+        need(
+            y,
+            "sigmoid_mul_offset_rows y",
+            byte_count(&[reach, 4], "sigmoid_mul_offset_rows y")?,
+        )?;
+        need(
+            out,
+            "sigmoid_mul_offset_rows out",
+            byte_count(&[total, 4], "sigmoid_mul_offset_rows out")?,
+        )?;
+        if total == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("sigmoid_mul_offset_rows")?;
+        let y_offset_u32 = as_u32(y_offset, "sigmoid_mul_offset_rows gate offset")?;
+        let y_width_u32 = as_u32(y_width, "sigmoid_mul_offset_rows gate row width")?;
+        let len_u32 = as_u32(len, "sigmoid_mul_offset_rows row length")?;
+        let rows_u32 = as_u32(rows, "sigmoid_mul_offset_rows row count")?;
+        let total_u32 = as_u32(total, "sigmoid_mul_offset_rows element count")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&x.data);
+        builder.arg(&y.data);
+        builder.arg(&mut out.data);
+        builder.arg(&y_offset_u32);
+        builder.arg(&y_width_u32);
+        builder.arg(&len_u32);
+        builder.arg(&rows_u32);
+        // SAFETY: the host checked that x and out hold rows * len floats and
+        // that y holds the whole reach of the gate; one thread reads one
+        // element of x and one gate and writes one element of out that no
+        // other thread touches.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch sigmoid_mul_offset_rows len={len} rows={rows}: {e}"
+            ))
+        })
+    }
+
+    /// The gated delta rule over a window of tokens: a scan.
+    ///
+    /// A thread owns one row of the state of one value head and walks the
+    /// tokens of the window in order, with the row in shared memory, so the
+    /// state is read once and written once for the whole window. The rows of
+    /// a head are independent of each other, so a thread needs no barrier
+    /// between two tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_rule_rows(
+        &self,
+        q: &CudaBuf,
+        k: &CudaBuf,
+        v: &CudaBuf,
+        gate: &CudaBuf,
+        beta: &CudaBuf,
+        state: &mut CudaBuf,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if k_heads == 0 || v_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(
+                "gdn_delta_rule_rows: a head count or a head width of zero is not a layer".into(),
+            ));
+        }
+        if !v_heads.is_multiple_of(k_heads) {
+            return Err(KernelError::Backend(format!(
+                "gdn_delta_rule_rows: {v_heads} value heads do not divide into {k_heads} key heads"
+            )));
+        }
+        let keys = k_heads
+            .checked_mul(head_dim)
+            .and_then(|one| one.checked_mul(rows))
+            .ok_or_else(|| {
+                KernelError::Backend("gdn_delta_rule_rows: the sizes overflow".into())
+            })?;
+        let values = v_heads
+            .checked_mul(head_dim)
+            .and_then(|one| one.checked_mul(rows))
+            .ok_or_else(|| {
+                KernelError::Backend("gdn_delta_rule_rows: the sizes overflow".into())
+            })?;
+        let heads = v_heads.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_delta_rule_rows: the head count overflows".into())
+        })?;
+        need(q, "gdn_rows q", byte_count(&[keys, 4], "gdn_rows q")?)?;
+        need(k, "gdn_rows k", byte_count(&[keys, 4], "gdn_rows k")?)?;
+        need(v, "gdn_rows v", byte_count(&[values, 4], "gdn_rows v")?)?;
+        need(
+            gate,
+            "gdn_rows gate",
+            byte_count(&[heads, 4], "gdn_rows gate")?,
+        )?;
+        need(
+            beta,
+            "gdn_rows beta",
+            byte_count(&[heads, 4], "gdn_rows beta")?,
+        )?;
+        need(
+            state,
+            "gdn_rows state",
+            byte_count(&[v_heads, head_dim, head_dim, 4], "gdn_rows state")?,
+        )?;
+        need(
+            out,
+            "gdn_rows out",
+            byte_count(&[values, 4], "gdn_rows out")?,
+        )?;
+        if rows == 0 {
+            return Ok(());
+        }
+
+        // A thread owns a whole row of a head, so a block needs
+        // `block * head_dim` floats of shared memory. A warp of rows is the
+        // most a head of 128 floats can hold in the shared memory a block may
+        // ask for without an opt-in, and a head too wide for one row is
+        // refused rather than launched into memory that is not there.
+        let mut block: usize = 32;
+        while block > 1 && block * head_dim * 4 > MAX_SHARED_BYTES {
+            block /= 2;
+        }
+        let shared = block * head_dim * 4;
+        if shared > MAX_SHARED_BYTES {
+            return Err(KernelError::Backend(format!(
+                "gdn_delta_rule_rows: one row of a head of {head_dim} floats needs {shared} bytes \
+                 of shared memory and a block may ask for {MAX_SHARED_BYTES}"
+            )));
+        }
+        let chunks = head_dim.div_ceil(block);
+        let blocks = v_heads.checked_mul(chunks).ok_or_else(|| {
+            KernelError::Backend("gdn_delta_rule_rows: the block count overflows".into())
+        })?;
+
+        let f = self.func("gdn_delta_rule_rows")?;
+        let k_heads_u32 = as_u32(k_heads, "gdn_rows key head count")?;
+        let v_heads_u32 = as_u32(v_heads, "gdn_rows value head count")?;
+        let head_dim_u32 = as_u32(head_dim, "gdn_rows head dimension")?;
+        let rows_u32 = as_u32(rows, "gdn_rows row count")?;
+        let cfg = LaunchConfig {
+            grid_dim: (as_u32(blocks, "gdn_rows block count")?, 1, 1),
+            block_dim: (as_u32(block, "gdn_rows block size")?, 1, 1),
+            shared_mem_bytes: shared as u32,
+        };
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&k.data);
+        builder.arg(&v.data);
+        builder.arg(&gate.data);
+        builder.arg(&beta.data);
+        builder.arg(&mut state.data);
+        builder.arg(&k_heads_u32);
+        builder.arg(&v_heads_u32);
+        builder.arg(&head_dim_u32);
+        builder.arg(&rows_u32);
+        builder.arg(&mut out.data);
+        // SAFETY: the host checked that q and k hold rows * k_heads * head_dim
+        // floats, that v and out hold rows * v_heads * head_dim floats, that
+        // gate and beta hold rows * v_heads floats and that the state holds
+        // v_heads * head_dim * head_dim floats, and it sized the shared memory
+        // of a block to block * head_dim floats; a thread owns one row of the
+        // state of one head and writes only that row and its own element of
+        // every token, so no two threads touch the same element.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch gdn_delta_rule_rows k_heads={k_heads} v_heads={v_heads} \
+                 head_dim={head_dim} rows={rows}: {e}"
             ))
         })
     }

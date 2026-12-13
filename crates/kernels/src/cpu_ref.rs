@@ -1453,6 +1453,356 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn gdn_gate_beta_rows(
+        &self,
+        ba: &CpuBuf,
+        dt: &CpuBuf,
+        a: &CpuBuf,
+        v_heads: usize,
+        rows: usize,
+        gate: &mut CpuBuf,
+        beta: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let both = v_heads.checked_mul(2).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta_rows: the projection size overflows".into())
+        })?;
+        let heads = v_heads.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta_rows: the head count overflows".into())
+        })?;
+        let wide = both.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_gate_beta_rows: the projection size overflows".into())
+        })?;
+        ba.need("gdn_gate_beta_rows ba", wide * 4)?;
+        dt.need("gdn_gate_beta_rows dt", v_heads * 4)?;
+        a.need("gdn_gate_beta_rows a", v_heads * 4)?;
+        gate.need("gdn_gate_beta_rows gate", heads * 4)?;
+        beta.need("gdn_gate_beta_rows beta", heads * 4)?;
+        for row in 0..rows {
+            let from = row * both;
+            for i in 0..v_heads {
+                let to = row * v_heads + i;
+                let alpha = ba.f32_at(from + v_heads + i) + dt.f32_at(i);
+                let softplus = if alpha > 20.0 {
+                    alpha
+                } else {
+                    alpha.exp().ln_1p()
+                };
+                gate.set_f32(to, (softplus * a.f32_at(i)).exp());
+                beta.set_f32(to, 1.0 / (1.0 + (-ba.f32_at(from + i)).exp()));
+            }
+        }
+        Ok(())
+    }
+
+    fn conv1d_depthwise_rows(
+        &self,
+        state: &mut CpuBuf,
+        x: &CpuBuf,
+        kernel: &CpuBuf,
+        channels: usize,
+        taps: usize,
+        rows: usize,
+        row_stride: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if taps == 0 {
+            return Err(KernelError::Backend(
+                "conv1d_depthwise_rows: a kernel with no taps convolves nothing".into(),
+            ));
+        }
+        if row_stride < channels {
+            return Err(KernelError::Backend(format!(
+                "conv1d_depthwise_rows: rows {row_stride} floats apart hold fewer than the \
+                 {channels} channels the convolution reads"
+            )));
+        }
+        let history = taps - 1;
+        let total = channels.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("conv1d_depthwise_rows: the sample count overflows".into())
+        })?;
+        // The last row reads the furthest: it starts `rows - 1` strides in.
+        let reach = match rows {
+            0 => 0,
+            _ => (rows - 1)
+                .checked_mul(row_stride)
+                .and_then(|before| before.checked_add(channels))
+                .ok_or_else(|| {
+                    KernelError::Backend("conv1d_depthwise_rows: the read reach overflows".into())
+                })?,
+        };
+        state.need("conv1d_rows state", channels * history * 4)?;
+        x.need("conv1d_rows x", reach * 4)?;
+        kernel.need("conv1d_rows kernel", taps * channels * 4)?;
+        out.need("conv1d_rows out", total * 4)?;
+
+        for row in 0..rows {
+            let at = row * row_stride;
+            for c in 0..channels {
+                let mut acc = 0.0f32;
+                for t in 0..history {
+                    acc += state.f32_at(t * channels + c) * kernel.f32_at(t * channels + c);
+                }
+                acc += x.f32_at(at + c) * kernel.f32_at(history * channels + c);
+                out.set_f32(row * channels + c, acc);
+            }
+            if history > 0 {
+                let mut next: Vec<f32> = Vec::with_capacity(channels * history);
+                for t in 1..history {
+                    for c in 0..channels {
+                        next.push(state.f32_at(t * channels + c));
+                    }
+                }
+                for c in 0..channels {
+                    next.push(x.f32_at(at + c));
+                }
+                for (i, v) in next.into_iter().enumerate() {
+                    state.set_f32(i, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn gdn_split_silu_rows(
+        &self,
+        x: &CpuBuf,
+        key_dim: usize,
+        value_dim: usize,
+        rows: usize,
+        q: &mut CpuBuf,
+        k: &mut CpuBuf,
+        v: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let width = key_dim
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_add(value_dim))
+            .ok_or_else(|| {
+                KernelError::Backend("gdn_split_silu_rows: the row width overflows".into())
+            })?;
+        let total = width.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        let keys = key_dim.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        let values = value_dim.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_split_silu_rows: the sizes overflow".into())
+        })?;
+        x.need("gdn_split_silu_rows x", total * 4)?;
+        q.need("gdn_split_silu_rows q", keys * 4)?;
+        k.need("gdn_split_silu_rows k", keys * 4)?;
+        v.need("gdn_split_silu_rows v", values * 4)?;
+        for row in 0..rows {
+            let at = row * width;
+            for i in 0..key_dim {
+                let a = x.f32_at(at + i);
+                q.set_f32(row * key_dim + i, a / (1.0 + (-a).exp()));
+                let b = x.f32_at(at + key_dim + i);
+                k.set_f32(row * key_dim + i, b / (1.0 + (-b).exp()));
+            }
+            for i in 0..value_dim {
+                let c = x.f32_at(at + 2 * key_dim + i);
+                v.set_f32(row * value_dim + i, c / (1.0 + (-c).exp()));
+            }
+        }
+        Ok(())
+    }
+
+    fn rmsnorm_heads_scaled_rows(
+        &self,
+        x: &CpuBuf,
+        weight: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+        scale: f32,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let one = heads.checked_mul(head_dim).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_heads_scaled_rows: the sizes overflow".into())
+        })?;
+        let total = one.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("rmsnorm_heads_scaled_rows: the sizes overflow".into())
+        })?;
+        x.need("rmsnorm_heads_scaled_rows x", total * 4)?;
+        weight.need("rmsnorm_heads_scaled_rows weight", head_dim * 4)?;
+        out.need("rmsnorm_heads_scaled_rows out", total * 4)?;
+        for row in 0..rows {
+            for h in 0..heads {
+                let off = row * one + h * head_dim;
+                let mut sum_sq = 0.0f32;
+                for d in 0..head_dim {
+                    let v = x.f32_at(off + d);
+                    sum_sq += v * v;
+                }
+                let inv = 1.0 / (sum_sq / head_dim as f32 + eps).sqrt();
+                for d in 0..head_dim {
+                    out.set_f32(off + d, x.f32_at(off + d) * inv * weight.f32_at(d) * scale);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rmsnorm_heads_rows(
+        &self,
+        x: &mut CpuBuf,
+        weight: &CpuBuf,
+        heads: usize,
+        head_dim: usize,
+        rows: usize,
+        eps: f32,
+    ) -> Result<(), KernelError> {
+        let one = heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| KernelError::Backend("rmsnorm_heads_rows: the sizes overflow".into()))?;
+        let total = one
+            .checked_mul(rows)
+            .ok_or_else(|| KernelError::Backend("rmsnorm_heads_rows: the sizes overflow".into()))?;
+        x.need("rmsnorm_heads_rows x", total * 4)?;
+        weight.need("rmsnorm_heads_rows weight", head_dim * 4)?;
+        for row in 0..rows {
+            for h in 0..heads {
+                let off = row * one + h * head_dim;
+                let mut sum_sq = 0.0f32;
+                for d in 0..head_dim {
+                    let v = x.f32_at(off + d);
+                    sum_sq += v * v;
+                }
+                let inv = 1.0 / (sum_sq / head_dim as f32 + eps).sqrt();
+                for d in 0..head_dim {
+                    x.set_f32(off + d, x.f32_at(off + d) * inv * weight.f32_at(d));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sigmoid_mul_offset_rows(
+        &self,
+        x: &CpuBuf,
+        y: &CpuBuf,
+        y_offset: usize,
+        y_width: usize,
+        len: usize,
+        rows: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        let total = len.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("sigmoid_mul_offset_rows: the sizes overflow".into())
+        })?;
+        // The last row reads the furthest: its gate starts at
+        // `y_offset` inside its own row of `y_width` floats.
+        let reach = match rows {
+            0 => 0,
+            _ => (rows - 1)
+                .checked_mul(y_width)
+                .and_then(|before| before.checked_add(y_offset))
+                .and_then(|start| start.checked_add(len))
+                .ok_or_else(|| {
+                    KernelError::Backend("sigmoid_mul_offset_rows: the gate reach overflows".into())
+                })?,
+        };
+        x.need("sigmoid_mul_offset_rows x", total * 4)?;
+        y.need("sigmoid_mul_offset_rows y", reach * 4)?;
+        out.need("sigmoid_mul_offset_rows out", total * 4)?;
+        for row in 0..rows {
+            for i in 0..len {
+                let at = row * len + i;
+                let g = y.f32_at(row * y_width + y_offset + i);
+                out.set_f32(at, x.f32_at(at) / (1.0 + (-g).exp()));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_rule_rows(
+        &self,
+        q: &CpuBuf,
+        k: &CpuBuf,
+        v: &CpuBuf,
+        gate: &CpuBuf,
+        beta: &CpuBuf,
+        state: &mut CpuBuf,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if k_heads == 0 || v_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(
+                "gdn_delta_rule_rows: a head count or a head width of zero is not a layer".into(),
+            ));
+        }
+        if !v_heads.is_multiple_of(k_heads) {
+            return Err(KernelError::Backend(format!(
+                "gdn_delta_rule_rows: {v_heads} value heads do not divide into {k_heads} key heads"
+            )));
+        }
+        let keys = k_heads
+            .checked_mul(head_dim)
+            .and_then(|one| one.checked_mul(rows))
+            .ok_or_else(|| {
+                KernelError::Backend("gdn_delta_rule_rows: the sizes overflow".into())
+            })?;
+        let values = v_heads
+            .checked_mul(head_dim)
+            .and_then(|one| one.checked_mul(rows))
+            .ok_or_else(|| {
+                KernelError::Backend("gdn_delta_rule_rows: the sizes overflow".into())
+            })?;
+        let heads = v_heads.checked_mul(rows).ok_or_else(|| {
+            KernelError::Backend("gdn_delta_rule_rows: the head count overflows".into())
+        })?;
+        q.need("gdn_rows q", keys * 4)?;
+        k.need("gdn_rows k", keys * 4)?;
+        v.need("gdn_rows v", values * 4)?;
+        gate.need("gdn_rows gate", heads * 4)?;
+        beta.need("gdn_rows beta", heads * 4)?;
+        state.need("gdn_rows state", v_heads * head_dim * head_dim * 4)?;
+        out.need("gdn_rows out", values * 4)?;
+
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for row in 0..rows {
+            for h in 0..v_heads {
+                let kh = h % k_heads;
+                let base = h * head_dim * head_dim;
+                let g = gate.f32_at(row * v_heads + h);
+                let b = beta.f32_at(row * v_heads + h);
+                let q_at = row * k_heads * head_dim + kh * head_dim;
+                let k_at = q_at;
+                let v_at = row * v_heads * head_dim + h * head_dim;
+
+                for i in 0..head_dim * head_dim {
+                    state.set_f32(base + i, state.f32_at(base + i) * g);
+                }
+                for d in 0..head_dim {
+                    let at = base + d * head_dim;
+                    let mut prediction = 0.0f32;
+                    for e in 0..head_dim {
+                        prediction += state.f32_at(at + e) * k.f32_at(k_at + e);
+                    }
+                    let delta = b * (v.f32_at(v_at + d) - prediction);
+                    for e in 0..head_dim {
+                        state.set_f32(at + e, state.f32_at(at + e) + delta * k.f32_at(k_at + e));
+                    }
+                }
+                for d in 0..head_dim {
+                    let at = base + d * head_dim;
+                    let mut acc = 0.0f32;
+                    for e in 0..head_dim {
+                        acc += state.f32_at(at + e) * q.f32_at(q_at + e);
+                    }
+                    out.set_f32(v_at + d, acc * scale);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn rope_imrope(
         &self,
         x: &mut CpuBuf,

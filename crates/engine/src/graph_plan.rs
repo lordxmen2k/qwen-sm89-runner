@@ -20,15 +20,12 @@ pub(crate) const BLOCK: usize = 1;
 pub(crate) const MIX_FFN: usize = 2;
 /// The experts the token routed to, and the scatter of their output.
 pub(crate) const TAIL: usize = 3;
-/// The token mixer of a window of tokens, which is the same launches as
-/// [`BLOCK`] without the scatter: a window scatters every token of it at once,
-/// so its recording holds the token mixer alone.
-///
-/// It is a part of its own because a recording holds the launches it was made
-/// with, and a window must never replay the recording of a single token.
-pub(crate) const BLOCK_WINDOW: usize = 4;
 /// How many sequences one layer records.
-pub(crate) const PARTS: usize = 5;
+///
+/// The token mixer of a window of tokens is not one of them: the buffers of a
+/// window are replaced when a wider window comes, and a recording that pointed
+/// into them would write memory the device no longer holds.
+pub(crate) const PARTS: usize = 4;
 
 /// The slot of one sequence of one layer.
 pub(crate) fn layer_slot(layer: usize, part: usize) -> u32 {
@@ -59,8 +56,6 @@ pub enum CapturePlan {
     Tail,
     /// The token mixer of every layer with its scatter, and the tail.
     TailAndBlock,
-    /// The token mixer of a window of tokens, and the tail.
-    TailAndBlockWindow,
     /// Every sequence of every layer.
     #[default]
     Everything,
@@ -73,7 +68,6 @@ impl CapturePlan {
             CapturePlan::Nothing => false,
             CapturePlan::Tail => part == TAIL,
             CapturePlan::TailAndBlock => part == BLOCK || part == TAIL,
-            CapturePlan::TailAndBlockWindow => part == BLOCK_WINDOW || part == TAIL,
             CapturePlan::Everything => true,
         }
     }
@@ -84,7 +78,6 @@ impl CapturePlan {
             CapturePlan::Nothing => "none",
             CapturePlan::Tail => "tail",
             CapturePlan::TailAndBlock => "block+tail",
-            CapturePlan::TailAndBlockWindow => "window+tail",
             CapturePlan::Everything => "all",
         }
     }
@@ -99,7 +92,6 @@ impl CapturePlan {
             "none" => Some(CapturePlan::Nothing),
             "tail" => Some(CapturePlan::Tail),
             "block+tail" => Some(CapturePlan::TailAndBlock),
-            "window+tail" => Some(CapturePlan::TailAndBlockWindow),
             "all" => Some(CapturePlan::Everything),
             _ => None,
         }
@@ -166,13 +158,12 @@ impl GraphPlan {
 #[cfg(test)]
 mod tests {
     use super::{
-        layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, BLOCK_WINDOW, MIX_ATTN, MIX_FFN, PARTS,
-        TAIL,
+        layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, PARTS, TAIL,
     };
 
     #[test]
     fn a_plan_that_records_nothing_records_no_part() {
-        for part in [MIX_ATTN, BLOCK, MIX_FFN, TAIL, BLOCK_WINDOW] {
+        for part in [MIX_ATTN, BLOCK, MIX_FFN, TAIL] {
             assert!(
                 !CapturePlan::Nothing.records(part),
                 "part {part} is recorded by a plan that records nothing"
@@ -183,7 +174,7 @@ mod tests {
     #[test]
     fn a_plan_that_records_the_tail_records_only_the_tail() {
         assert!(CapturePlan::Tail.records(TAIL));
-        for part in [MIX_ATTN, BLOCK, MIX_FFN, BLOCK_WINDOW] {
+        for part in [MIX_ATTN, BLOCK, MIX_FFN] {
             assert!(
                 !CapturePlan::Tail.records(part),
                 "part {part} is recorded by a plan that records the tail alone"
@@ -197,27 +188,11 @@ mod tests {
         assert!(CapturePlan::TailAndBlock.records(TAIL));
         assert!(!CapturePlan::TailAndBlock.records(MIX_ATTN));
         assert!(!CapturePlan::TailAndBlock.records(MIX_FFN));
-        assert!(
-            !CapturePlan::TailAndBlock.records(BLOCK_WINDOW),
-            "the token mixer of a window is not the token mixer of a token"
-        );
-    }
-
-    #[test]
-    fn a_plan_that_records_the_window_records_the_window_and_the_tail() {
-        assert!(CapturePlan::TailAndBlockWindow.records(BLOCK_WINDOW));
-        assert!(CapturePlan::TailAndBlockWindow.records(TAIL));
-        assert!(!CapturePlan::TailAndBlockWindow.records(MIX_ATTN));
-        assert!(!CapturePlan::TailAndBlockWindow.records(MIX_FFN));
-        assert!(
-            !CapturePlan::TailAndBlockWindow.records(BLOCK),
-            "a window must never replay the recording of a single token"
-        );
     }
 
     #[test]
     fn a_plan_that_records_everything_records_every_part() {
-        for part in [MIX_ATTN, BLOCK, MIX_FFN, TAIL, BLOCK_WINDOW] {
+        for part in [MIX_ATTN, BLOCK, MIX_FFN, TAIL] {
             assert!(
                 CapturePlan::Everything.records(part),
                 "part {part} is left out by the plan that records everything"
@@ -245,7 +220,6 @@ mod tests {
             CapturePlan::Nothing,
             CapturePlan::Tail,
             CapturePlan::TailAndBlock,
-            CapturePlan::TailAndBlockWindow,
             CapturePlan::Everything,
         ] {
             assert_eq!(CapturePlan::from_name(plan.name()), Some(plan));
@@ -261,7 +235,7 @@ mod tests {
             "none ",
             "block",
             "block + tail",
-            "window",
+            "window+tail",
         ] {
             assert_eq!(
                 CapturePlan::from_name(name),
@@ -342,15 +316,13 @@ mod tests {
         assert_eq!(BLOCK, 1);
         assert_eq!(MIX_FFN, 2);
         assert_eq!(TAIL, 3);
-        assert_eq!(BLOCK_WINDOW, 4);
-        assert_eq!(PARTS, 5);
+        assert_eq!(PARTS, 4);
         for layer in 0..64usize {
             let slots = [
                 layer_slot(layer, MIX_ATTN),
                 layer_slot(layer, BLOCK),
                 layer_slot(layer, MIX_FFN),
                 layer_slot(layer, TAIL),
-                layer_slot(layer, BLOCK_WINDOW),
             ];
             for pair in slots.windows(2) {
                 assert_eq!(pair[0] + 1, pair[1], "the parts of a layer are neighbours");
@@ -362,7 +334,7 @@ mod tests {
     fn no_two_layers_share_a_slot() {
         let mut seen = std::collections::HashSet::new();
         for layer in 0..64usize {
-            for part in [MIX_ATTN, BLOCK, MIX_FFN, TAIL, BLOCK_WINDOW] {
+            for part in [MIX_ATTN, BLOCK, MIX_FFN, TAIL] {
                 let slot = layer_slot(layer, part);
                 assert!(seen.insert(slot), "slot {slot} is used twice");
             }

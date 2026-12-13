@@ -954,6 +954,139 @@ pub trait Backend {
         Err(Self::unimplemented("gdn_delta_rule"))
     }
 
+    /// The gate of the recurrence and the beta of the correction of every token
+    /// of a window: [`gdn_gate_beta`](Self::gdn_gate_beta) with `rows` rows of
+    /// `2 * v_heads` floats in `ba` and `rows * v_heads` floats in `gate` and in
+    /// `beta`.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_gate_beta_rows(
+        &self,
+        _ba: &Self::Buf,
+        _dt: &Self::Buf,
+        _a: &Self::Buf,
+        _v_heads: usize,
+        _rows: usize,
+        _gate: &mut Self::Buf,
+        _beta: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gdn_gate_beta_rows"))
+    }
+
+    /// [`conv1d_depthwise`](Self::conv1d_depthwise) for `rows` tokens in a row:
+    /// the rows of `x` are `row_stride` floats apart, `out` holds
+    /// `rows * channels` floats, and the rolling state advances once for every
+    /// token, so the state the window leaves is the state a token at a time
+    /// leaves.
+    ///
+    /// The stride is not the channel count: the convolution reads the first
+    /// `channels` floats of a row, and a caller whose rows carry more than the
+    /// convolution reads says how far apart the rows are.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_depthwise_rows(
+        &self,
+        _state: &mut Self::Buf,
+        _x: &Self::Buf,
+        _kernel: &Self::Buf,
+        _channels: usize,
+        _taps: usize,
+        _rows: usize,
+        _row_stride: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("conv1d_depthwise_rows"))
+    }
+
+    /// [`gdn_split_silu`](Self::gdn_split_silu) for `rows` tokens: `x` holds
+    /// `rows` rows of `2 * key_dim + value_dim` floats, and the query, the key
+    /// and the value receive `rows` rows of their own width.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_split_silu_rows(
+        &self,
+        _x: &Self::Buf,
+        _key_dim: usize,
+        _value_dim: usize,
+        _rows: usize,
+        _q: &mut Self::Buf,
+        _k: &mut Self::Buf,
+        _v: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gdn_split_silu_rows"))
+    }
+
+    /// [`rmsnorm_heads_scaled`](Self::rmsnorm_heads_scaled) for `rows` tokens:
+    /// row `t` owns the heads `t * heads .. (t + 1) * heads` of `x` and of
+    /// `out`, and reads the weights of one head.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_heads_scaled_rows(
+        &self,
+        _x: &Self::Buf,
+        _weight: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _rows: usize,
+        _eps: f32,
+        _scale: f32,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rmsnorm_heads_scaled_rows"))
+    }
+
+    /// [`rmsnorm_heads`](Self::rmsnorm_heads) for `rows` tokens, in place.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_heads_rows(
+        &self,
+        _x: &mut Self::Buf,
+        _weight: &Self::Buf,
+        _heads: usize,
+        _head_dim: usize,
+        _rows: usize,
+        _eps: f32,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("rmsnorm_heads_rows"))
+    }
+
+    /// [`sigmoid_mul_offset`](Self::sigmoid_mul_offset) for `rows` tokens: `x`
+    /// and `out` hold `rows * len` floats and the gate of row `t` starts at
+    /// `t * y_width + y_offset` of `y`.
+    #[allow(clippy::too_many_arguments)]
+    fn sigmoid_mul_offset_rows(
+        &self,
+        _x: &Self::Buf,
+        _y: &Self::Buf,
+        _y_offset: usize,
+        _y_width: usize,
+        _len: usize,
+        _rows: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("sigmoid_mul_offset_rows"))
+    }
+
+    /// [`gdn_delta_rule`](Self::gdn_delta_rule) over `rows` tokens in a row: a
+    /// scan, where a token at a time runs `rows` steps.
+    ///
+    /// `q` and `k` hold `rows` rows of `k_heads * head_dim` floats, `v` and
+    /// `out` hold `rows` rows of `v_heads * head_dim`, and `gate` and `beta`
+    /// hold `rows * v_heads`. The state is read once and written once for the
+    /// whole window, and it is the state a token at a time leaves.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_rule_rows(
+        &self,
+        _q: &Self::Buf,
+        _k: &Self::Buf,
+        _v: &Self::Buf,
+        _gate: &Self::Buf,
+        _beta: &Self::Buf,
+        _state: &mut Self::Buf,
+        _k_heads: usize,
+        _v_heads: usize,
+        _head_dim: usize,
+        _rows: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gdn_delta_rule_rows"))
+    }
+
     /// Rotate a head with interleaved multi-modal positions, for a text token.
     ///
     /// A text token carries the position of the sequence on the first three

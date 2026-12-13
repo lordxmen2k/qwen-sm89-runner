@@ -780,3 +780,288 @@ extern "C" __global__ void sigmoid_scale_rows(
     const float gate = 1.0f / (1.0f + expf(-scalars[row]));
     out[i] = x[i] * gate;
 }
+
+// ------------------------------------------------- the window of a delta net
+//
+// The seven launches below are the launches of a gated delta net with a row on
+// every buffer, so a window of tokens runs them once instead of once a token.
+// Each one is the launch it replaces with the row outside: the arithmetic of an
+// element is the arithmetic of the single-row launch on that row, in the same
+// order, so a window of rows and a row at a time agree to the last bit.
+//
+// The exception is the recurrence itself, which is a scan: a thread owns one
+// row of the state of one head and walks the tokens of the window in order, so
+// the row never leaves the block between two tokens of the window.
+
+// The gate of the recurrence and the beta of the correction of every token of
+// the window: `ba` holds `rows` rows of `2 * v_heads` floats, the betas first.
+extern "C" __global__ void gdn_gate_beta_rows(
+    const float* __restrict__ ba,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    unsigned int v_heads,
+    unsigned int rows,
+    float* __restrict__ gate,
+    float* __restrict__ beta)
+{
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * v_heads) {
+        return;
+    }
+    const unsigned int t = idx / v_heads;
+    const unsigned int h = idx - t * v_heads;
+    const float* row = ba + (size_t)t * 2u * v_heads;
+    const float alpha = row[v_heads + h] + dt[h];
+    const float softplus = alpha > 20.0f ? alpha : log1pf(expf(alpha));
+    gate[idx] = expf(softplus * a[h]);
+    beta[idx] = 1.0f / (1.0f + expf(-row[h]));
+}
+
+// The depthwise causal convolution of every token of the window. One thread
+// per channel, which walks the tokens in order: the arithmetic of a token is
+// the arithmetic of `conv1d_depthwise` on that token, and the rolling state is
+// advanced by the same shift.
+//
+// The rows of `x` are `row_stride` floats apart and not `channels`: the
+// convolution reads the first `channels` of them, and what follows them in the
+// row belongs to another op.
+extern "C" __global__ void conv1d_depthwise_rows(
+    float* __restrict__ state,
+    const float* __restrict__ x,
+    const float* __restrict__ kernel,
+    unsigned int channels,
+    unsigned int taps,
+    unsigned int rows,
+    unsigned int row_stride,
+    float* __restrict__ out)
+{
+    const unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    const unsigned int history = taps - 1;
+    for (unsigned int r = 0; r < rows; ++r) {
+        const float* xr = x + (size_t)r * row_stride;
+        float acc = 0.0f;
+        for (unsigned int t = 0; t < history; ++t) {
+            acc += state[(size_t)t * channels + c] * kernel[(size_t)t * channels + c];
+        }
+        acc += xr[c] * kernel[(size_t)history * channels + c];
+        out[(size_t)r * channels + c] = acc;
+
+        for (unsigned int t = 0; t + 1 < history; ++t) {
+            state[(size_t)t * channels + c] = state[(size_t)(t + 1) * channels + c];
+        }
+        if (history > 0) {
+            state[(size_t)(history - 1) * channels + c] = xr[c];
+        }
+    }
+}
+
+// The silu of the convolution output of every token of the window, split into
+// the query, the key and the value.
+extern "C" __global__ void gdn_split_silu_rows(
+    const float* __restrict__ x,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    unsigned int key_dim,
+    unsigned int value_dim,
+    unsigned int rows)
+{
+    const unsigned int width = 2u * key_dim + value_dim;
+    const unsigned int most = key_dim > value_dim ? key_dim : value_dim;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * most) {
+        return;
+    }
+    const unsigned int t = idx / most;
+    const unsigned int i = idx - t * most;
+    const float* xr = x + (size_t)t * width;
+    if (i < key_dim) {
+        const float a = xr[i];
+        q[(size_t)t * key_dim + i] = a / (1.0f + expf(-a));
+        const float b = xr[key_dim + i];
+        k[(size_t)t * key_dim + i] = b / (1.0f + expf(-b));
+    }
+    if (i < value_dim) {
+        const float c = xr[2u * key_dim + i];
+        v[(size_t)t * value_dim + i] = c / (1.0f + expf(-c));
+    }
+}
+
+// The norm of every head of every token of the window, and a scale of the
+// result. `w` is the weights of one head and is shared by every row.
+extern "C" __global__ void rmsnorm_heads_scaled_rows(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rows,
+    float eps,
+    float scale)
+{
+    extern __shared__ float sdata[];
+    const unsigned int h = blockIdx.x;
+    const unsigned int t = blockIdx.y;
+    if (h >= heads || t >= rows) {
+        return;
+    }
+    const size_t row = (size_t)t * heads * head_dim + (size_t)h * head_dim;
+    const float* xh = x + row;
+    float* oh = out + row;
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        ss += xh[i] * xh[i];
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)head_dim + eps);
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        oh[i] = xh[i] * inv * w[i] * scale;
+    }
+}
+
+// The norm of every head of every token of the window, in place.
+extern "C" __global__ void rmsnorm_heads_rows(
+    float* __restrict__ x,
+    const float* __restrict__ w,
+    unsigned int heads,
+    unsigned int head_dim,
+    unsigned int rows,
+    float eps)
+{
+    extern __shared__ float sdata[];
+    const unsigned int h = blockIdx.x;
+    const unsigned int t = blockIdx.y;
+    if (h >= heads || t >= rows) {
+        return;
+    }
+    float* xh = x + (size_t)t * heads * head_dim + (size_t)h * head_dim;
+    const unsigned int tid = threadIdx.x;
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        ss += xh[i] * xh[i];
+    }
+    sdata[tid] = ss;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(sdata[0] / (float)head_dim + eps);
+    for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+        xh[i] = xh[i] * inv * w[i];
+    }
+}
+
+// The gated norm of every token of the window: the gate is the range of the
+// projection of that token that starts at `y_offset` inside a row of
+// `y_width` floats.
+extern "C" __global__ void sigmoid_mul_offset_rows(
+    const float* __restrict__ x,
+    const float* __restrict__ y,
+    float* __restrict__ out,
+    unsigned int y_offset,
+    unsigned int y_width,
+    unsigned int len,
+    unsigned int rows)
+{
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * len) {
+        return;
+    }
+    const unsigned int t = idx / len;
+    const unsigned int i = idx - t * len;
+    out[idx] = x[idx] / (1.0f + expf(-y[(size_t)t * y_width + y_offset + i]));
+}
+
+// The recurrence of a gated delta net over a window of tokens: a scan.
+//
+// One block owns `blockDim.x` rows of the state of one value head, one row to
+// a thread, and a thread walks the tokens of the window in order. The rows of
+// a head are independent of each other, so a thread needs no barrier between
+// two tokens, and the row it owns lives in shared memory for the whole window:
+// the state is read once and written once however many tokens the window
+// holds, where a token at a time reads and writes it for every token.
+//
+// The five steps of a token are the five steps of `gdn_delta_rule` on that
+// token, in the same order and with the same additions, so a window and a
+// token at a time agree to the last bit.
+extern "C" __global__ void gdn_delta_rule_rows(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    unsigned int k_heads,
+    unsigned int v_heads,
+    unsigned int head_dim,
+    unsigned int rows,
+    float* __restrict__ out)
+{
+    extern __shared__ float srow[];
+    const unsigned int chunk = (head_dim + blockDim.x - 1) / blockDim.x;
+    const unsigned int h = blockIdx.x / chunk;
+    const unsigned int d = (blockIdx.x - h * chunk) * blockDim.x + threadIdx.x;
+    if (h >= v_heads || d >= head_dim) {
+        return;
+    }
+    const unsigned int kh = h % k_heads;
+    const size_t base = (size_t)h * head_dim * head_dim + (size_t)d * head_dim;
+    float* row = srow + (size_t)threadIdx.x * head_dim;
+    const float scale = 1.0f / sqrtf((float)head_dim);
+
+    for (unsigned int e = 0; e < head_dim; ++e) {
+        row[e] = state[base + e];
+    }
+
+    for (unsigned int t = 0; t < rows; ++t) {
+        const float g = gate[(size_t)t * v_heads + h];
+        const float b = beta[(size_t)t * v_heads + h];
+        const float* krow = k + (size_t)t * k_heads * head_dim + (size_t)kh * head_dim;
+        const float* qrow = q + (size_t)t * k_heads * head_dim + (size_t)kh * head_dim;
+
+        // 1. the decay of the whole row.
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            row[e] *= g;
+        }
+        // 2. the prediction the state makes.
+        float prediction = 0.0f;
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            prediction += row[e] * krow[e];
+        }
+        // 3. and 4. the error, scaled by beta, and the correction along the key.
+        const float delta =
+            b * (v[(size_t)t * v_heads * head_dim + (size_t)h * head_dim + d] - prediction);
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            row[e] += delta * krow[e];
+        }
+        // 5. the output, read with the query.
+        float acc = 0.0f;
+        for (unsigned int e = 0; e < head_dim; ++e) {
+            acc += row[e] * qrow[e];
+        }
+        out[(size_t)t * v_heads * head_dim + (size_t)h * head_dim + d] = acc * scale;
+    }
+
+    for (unsigned int e = 0; e < head_dim; ++e) {
+        state[base + e] = row[e];
+    }
+}
+

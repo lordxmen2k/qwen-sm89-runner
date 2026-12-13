@@ -1353,3 +1353,728 @@ fn sigmoid_scale_rows_matches_the_cpu_reference_in_one_launch() {
         g.sigmoid_scale_rows(&empty, &dev_x, rows, len, &mut got),
     );
 }
+
+/// The gate and the beta of a window on the card: every token of it is the
+/// token on its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gdn_gate_beta_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (v_heads, rows) = (32usize, 6usize);
+    let ba = random_f32(rows * 2 * v_heads, 3101);
+    let dt = random_f32(v_heads, 3102);
+    let a = random_f32(v_heads, 3103);
+
+    let mut want_gate = c.alloc(rows * v_heads * 4).unwrap();
+    let mut want_beta = c.alloc(rows * v_heads * 4).unwrap();
+    c.gdn_gate_beta_rows(
+        &cpu_f32(&c, &ba),
+        &cpu_f32(&c, &dt),
+        &cpu_f32(&c, &a),
+        v_heads,
+        rows,
+        &mut want_gate,
+        &mut want_beta,
+    )
+    .unwrap();
+
+    let mut got_gate = g.alloc_bytes(rows * v_heads * 4).unwrap();
+    let mut got_beta = g.alloc_bytes(rows * v_heads * 4).unwrap();
+    g.reset_stats();
+    g.gdn_gate_beta_rows(
+        &g.upload_bytes(&f32_bytes(&ba)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&dt)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&a)).unwrap(),
+        v_heads,
+        rows,
+        &mut got_gate,
+        &mut got_beta,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "gdn_gate_beta_rows gate",
+        &cuda_read(&g, &got_gate),
+        &cpu_read(&c, &want_gate),
+    );
+    assert_close(
+        "gdn_gate_beta_rows beta",
+        &cuda_read(&g, &got_beta),
+        &cpu_read(&c, &want_beta),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the gate and the beta of a window is one launch: {names:?}"
+    );
+
+    // The window and the single token run the same arithmetic, so a row of the
+    // window is that row on its own, to the last bit.
+    let whole_gate = cuda_read(&g, &got_gate);
+    let whole_beta = cuda_read(&g, &got_beta);
+    for t in 0..rows {
+        let mut alone_gate = g.alloc_bytes(v_heads * 4).unwrap();
+        let mut alone_beta = g.alloc_bytes(v_heads * 4).unwrap();
+        g.gdn_gate_beta(
+            &g.upload_bytes(&f32_bytes(&ba[t * 2 * v_heads..(t + 1) * 2 * v_heads]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&dt)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&a)).unwrap(),
+            v_heads,
+            &mut alone_gate,
+            &mut alone_beta,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole_gate[t * v_heads..(t + 1) * v_heads],
+            &cuda_read(&g, &alone_gate)[..],
+            "token {t} of the gate is that token on its own"
+        );
+        assert_eq!(
+            &whole_beta[t * v_heads..(t + 1) * v_heads],
+            &cuda_read(&g, &alone_beta)[..],
+            "token {t} of the beta is that token on its own"
+        );
+    }
+
+    refuses(
+        "gdn_gate_beta_rows of a window it does not hold",
+        g.gdn_gate_beta_rows(
+            &g.upload_bytes(&f32_bytes(&ba[..2 * v_heads])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&dt)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&a)).unwrap(),
+            v_heads,
+            rows,
+            &mut got_gate,
+            &mut got_beta,
+        ),
+    );
+}
+
+/// The convolution of a window on the card: every token of it is the token on
+/// its own, to the last bit, and the window leaves the rolling state a token
+/// at a time leaves.
+///
+/// The rows are wider than the channels the convolution reads, which is the
+/// shape a layer has: the projection carries the gate of the output norm
+/// beside the convolution input.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn conv1d_depthwise_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (channels, taps, rows, row_stride) = (8192usize, 4usize, 6usize, 12288usize);
+    let history = taps - 1;
+    let x = random_f32(rows * row_stride, 3201);
+    let kernel = random_f32(taps * channels, 3202);
+    let start = random_f32(history * channels, 3203);
+
+    let mut want_state = cpu_f32(&c, &start);
+    let mut want = c.alloc(rows * channels * 4).unwrap();
+    c.conv1d_depthwise_rows(
+        &mut want_state,
+        &cpu_f32(&c, &x),
+        &cpu_f32(&c, &kernel),
+        channels,
+        taps,
+        rows,
+        row_stride,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got_state = g.upload_bytes(&f32_bytes(&start)).unwrap();
+    let mut got = g.alloc_bytes(rows * channels * 4).unwrap();
+    g.reset_stats();
+    g.conv1d_depthwise_rows(
+        &mut got_state,
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&kernel)).unwrap(),
+        channels,
+        taps,
+        rows,
+        row_stride,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "conv1d_depthwise_rows out",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+    assert_close(
+        "conv1d_depthwise_rows state",
+        &cuda_read(&g, &got_state),
+        &cpu_read(&c, &want_state),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the convolution of a window is one launch: {names:?}"
+    );
+
+    // A token of the window is that token on its own, and the state a token at
+    // a time leaves is the state the window leaves.
+    let whole = cuda_read(&g, &got);
+    let mut alone_state = g.upload_bytes(&f32_bytes(&start)).unwrap();
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(channels * 4).unwrap();
+        g.conv1d_depthwise(
+            &mut alone_state,
+            &g.upload_bytes(&f32_bytes(&x[t * row_stride..t * row_stride + channels]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&kernel)).unwrap(),
+            channels,
+            taps,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * channels..(t + 1) * channels],
+            &cuda_read(&g, &alone)[..],
+            "token {t} of the window is that token on its own"
+        );
+    }
+    assert_eq!(
+        cuda_read(&g, &got_state),
+        cuda_read(&g, &alone_state),
+        "the window leaves the state a token at a time leaves"
+    );
+
+    refuses(
+        "conv1d_depthwise_rows of rows narrower than the channels",
+        g.conv1d_depthwise_rows(
+            &mut got_state,
+            &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&kernel)).unwrap(),
+            channels,
+            taps,
+            rows,
+            channels - 1,
+            &mut got,
+        ),
+    );
+    refuses(
+        "conv1d_depthwise_rows of a window it does not hold",
+        g.conv1d_depthwise_rows(
+            &mut got_state,
+            &g.upload_bytes(&f32_bytes(&x[..row_stride])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&kernel)).unwrap(),
+            channels,
+            taps,
+            rows,
+            row_stride,
+            &mut got,
+        ),
+    );
+}
+
+/// The split of a window on the card: every token of it is the token on its
+/// own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gdn_split_silu_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (key_dim, value_dim, rows) = (256usize, 512usize, 6usize);
+    let width = 2 * key_dim + value_dim;
+    let x = random_f32(rows * width, 3301);
+
+    let mut want_q = c.alloc(rows * key_dim * 4).unwrap();
+    let mut want_k = c.alloc(rows * key_dim * 4).unwrap();
+    let mut want_v = c.alloc(rows * value_dim * 4).unwrap();
+    c.gdn_split_silu_rows(
+        &cpu_f32(&c, &x),
+        key_dim,
+        value_dim,
+        rows,
+        &mut want_q,
+        &mut want_k,
+        &mut want_v,
+    )
+    .unwrap();
+
+    let mut got_q = g.alloc_bytes(rows * key_dim * 4).unwrap();
+    let mut got_k = g.alloc_bytes(rows * key_dim * 4).unwrap();
+    let mut got_v = g.alloc_bytes(rows * value_dim * 4).unwrap();
+    g.reset_stats();
+    g.gdn_split_silu_rows(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        key_dim,
+        value_dim,
+        rows,
+        &mut got_q,
+        &mut got_k,
+        &mut got_v,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "gdn_split_silu_rows q",
+        &cuda_read(&g, &got_q),
+        &cpu_read(&c, &want_q),
+    );
+    assert_close(
+        "gdn_split_silu_rows k",
+        &cuda_read(&g, &got_k),
+        &cpu_read(&c, &want_k),
+    );
+    assert_close(
+        "gdn_split_silu_rows v",
+        &cuda_read(&g, &got_v),
+        &cpu_read(&c, &want_v),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the split of a window is one launch: {names:?}"
+    );
+
+    let whole_q = cuda_read(&g, &got_q);
+    let whole_k = cuda_read(&g, &got_k);
+    let whole_v = cuda_read(&g, &got_v);
+    for t in 0..rows {
+        let mut alone_q = g.alloc_bytes(key_dim * 4).unwrap();
+        let mut alone_k = g.alloc_bytes(key_dim * 4).unwrap();
+        let mut alone_v = g.alloc_bytes(value_dim * 4).unwrap();
+        g.gdn_split_silu(
+            &g.upload_bytes(&f32_bytes(&x[t * width..(t + 1) * width]))
+                .unwrap(),
+            key_dim,
+            value_dim,
+            &mut alone_q,
+            &mut alone_k,
+            &mut alone_v,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole_q[t * key_dim..(t + 1) * key_dim],
+            &cuda_read(&g, &alone_q)[..],
+            "token {t} of the query is that token on its own"
+        );
+        assert_eq!(
+            &whole_k[t * key_dim..(t + 1) * key_dim],
+            &cuda_read(&g, &alone_k)[..],
+            "token {t} of the key is that token on its own"
+        );
+        assert_eq!(
+            &whole_v[t * value_dim..(t + 1) * value_dim],
+            &cuda_read(&g, &alone_v)[..],
+            "token {t} of the value is that token on its own"
+        );
+    }
+
+    refuses(
+        "gdn_split_silu_rows of a window it does not hold",
+        g.gdn_split_silu_rows(
+            &g.upload_bytes(&f32_bytes(&x[..width])).unwrap(),
+            key_dim,
+            value_dim,
+            rows,
+            &mut got_q,
+            &mut got_k,
+            &mut got_v,
+        ),
+    );
+}
+
+/// The scaled norm of the heads of a window on the card: every token of it is
+/// the token on its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn rmsnorm_heads_scaled_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (heads, head_dim, rows) = (4usize, 128usize, 6usize);
+    let one = heads * head_dim;
+    let x = random_f32(rows * one, 3401);
+    let w = random_f32(head_dim, 3402);
+
+    let mut want = c.alloc(rows * one * 4).unwrap();
+    c.rmsnorm_heads_scaled_rows(
+        &cpu_f32(&c, &x),
+        &cpu_f32(&c, &w),
+        heads,
+        head_dim,
+        rows,
+        1e-6,
+        0.125,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got = g.alloc_bytes(rows * one * 4).unwrap();
+    g.reset_stats();
+    g.rmsnorm_heads_scaled_rows(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        heads,
+        head_dim,
+        rows,
+        1e-6,
+        0.125,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "rmsnorm_heads_scaled_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the scaled norm of a window is one launch: {names:?}"
+    );
+
+    let whole = cuda_read(&g, &got);
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(one * 4).unwrap();
+        g.rmsnorm_heads_scaled(
+            &g.upload_bytes(&f32_bytes(&x[t * one..(t + 1) * one]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+            heads,
+            head_dim,
+            1e-6,
+            0.125,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * one..(t + 1) * one],
+            &cuda_read(&g, &alone)[..],
+            "token {t} of the window is that token on its own"
+        );
+    }
+
+    refuses(
+        "rmsnorm_heads_scaled_rows of a window it does not hold",
+        g.rmsnorm_heads_scaled_rows(
+            &g.upload_bytes(&f32_bytes(&x[..one])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+            heads,
+            head_dim,
+            rows,
+            1e-6,
+            0.125,
+            &mut got,
+        ),
+    );
+}
+
+/// The in-place norm of the heads of a window on the card: every token of it
+/// is the token on its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn rmsnorm_heads_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (heads, head_dim, rows) = (4usize, 128usize, 6usize);
+    let one = heads * head_dim;
+    let x = random_f32(rows * one, 3501);
+    let w = random_f32(head_dim, 3502);
+
+    let mut want = cpu_f32(&c, &x);
+    c.rmsnorm_heads_rows(&mut want, &cpu_f32(&c, &w), heads, head_dim, rows, 1e-6)
+        .unwrap();
+
+    let mut got = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    g.reset_stats();
+    g.rmsnorm_heads_rows(
+        &mut got,
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        heads,
+        head_dim,
+        rows,
+        1e-6,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "rmsnorm_heads_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the norm of a window is one launch: {names:?}");
+
+    let whole = cuda_read(&g, &got);
+    for t in 0..rows {
+        let mut alone = g
+            .upload_bytes(&f32_bytes(&x[t * one..(t + 1) * one]))
+            .unwrap();
+        g.rmsnorm_heads(
+            &mut alone,
+            &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+            heads,
+            head_dim,
+            1e-6,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * one..(t + 1) * one],
+            &cuda_read(&g, &alone)[..],
+            "token {t} of the window is that token on its own"
+        );
+    }
+
+    refuses(
+        "rmsnorm_heads_rows of a window it does not hold",
+        g.rmsnorm_heads_rows(
+            &mut g.upload_bytes(&f32_bytes(&x[..one])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+            heads,
+            head_dim,
+            rows,
+            1e-6,
+        ),
+    );
+}
+
+/// The gated norm of a window on the card: every token of it is the token on
+/// its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn sigmoid_mul_offset_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (len, y_width, y_offset, rows) = (256usize, 384usize, 128usize, 6usize);
+    let x = random_f32(rows * len, 3601);
+    let y = random_f32(rows * y_width, 3602);
+
+    let mut want = c.alloc(rows * len * 4).unwrap();
+    c.sigmoid_mul_offset_rows(
+        &cpu_f32(&c, &x),
+        &cpu_f32(&c, &y),
+        y_offset,
+        y_width,
+        len,
+        rows,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got = g.alloc_bytes(rows * len * 4).unwrap();
+    g.reset_stats();
+    g.sigmoid_mul_offset_rows(
+        &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&y)).unwrap(),
+        y_offset,
+        y_width,
+        len,
+        rows,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "sigmoid_mul_offset_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the gated norm of a window is one launch: {names:?}"
+    );
+
+    let whole = cuda_read(&g, &got);
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(len * 4).unwrap();
+        g.sigmoid_mul_offset(
+            &g.upload_bytes(&f32_bytes(&x[t * len..(t + 1) * len]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&y[t * y_width..(t + 1) * y_width]))
+                .unwrap(),
+            y_offset,
+            len,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * len..(t + 1) * len],
+            &cuda_read(&g, &alone)[..],
+            "token {t} of the window is that token on its own"
+        );
+    }
+
+    refuses(
+        "sigmoid_mul_offset_rows of a gate it does not hold",
+        g.sigmoid_mul_offset_rows(
+            &g.upload_bytes(&f32_bytes(&x)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&y[..y_width])).unwrap(),
+            y_offset,
+            y_width,
+            len,
+            rows,
+            &mut got,
+        ),
+    );
+}
+
+/// The scan of a window on the card: every token of it is the token on its own,
+/// to the last bit, and the scan leaves the state a token at a time leaves.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gdn_delta_rule_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (k_heads, v_heads, head_dim, rows) = (16usize, 32usize, 128usize, 6usize);
+    let keys = k_heads * head_dim;
+    let values = v_heads * head_dim;
+    let q = random_f32(rows * keys, 3701);
+    let k = random_f32(rows * keys, 3702);
+    let v = random_f32(rows * values, 3703);
+    let gate = random_f32(rows * v_heads, 3704);
+    let beta = random_f32(rows * v_heads, 3705);
+    let start = random_f32(v_heads * head_dim * head_dim, 3706);
+
+    let mut want_state = cpu_f32(&c, &start);
+    let mut want = c.alloc(rows * values * 4).unwrap();
+    c.gdn_delta_rule_rows(
+        &cpu_f32(&c, &q),
+        &cpu_f32(&c, &k),
+        &cpu_f32(&c, &v),
+        &cpu_f32(&c, &gate),
+        &cpu_f32(&c, &beta),
+        &mut want_state,
+        k_heads,
+        v_heads,
+        head_dim,
+        rows,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got_state = g.upload_bytes(&f32_bytes(&start)).unwrap();
+    let mut got = g.alloc_bytes(rows * values * 4).unwrap();
+    g.reset_stats();
+    g.gdn_delta_rule_rows(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&k)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&v)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&gate)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&beta)).unwrap(),
+        &mut got_state,
+        k_heads,
+        v_heads,
+        head_dim,
+        rows,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "gdn_delta_rule_rows out",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+    assert_close(
+        "gdn_delta_rule_rows state",
+        &cuda_read(&g, &got_state),
+        &cpu_read(&c, &want_state),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the scan of a window is one launch: {names:?}");
+
+    // A token of the scan is that token on its own, and the state a token at a
+    // time leaves is the state the scan leaves.
+    let whole = cuda_read(&g, &got);
+    let mut alone_state = g.upload_bytes(&f32_bytes(&start)).unwrap();
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(values * 4).unwrap();
+        g.gdn_delta_rule(
+            &g.upload_bytes(&f32_bytes(&q[t * keys..(t + 1) * keys]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&k[t * keys..(t + 1) * keys]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&v[t * values..(t + 1) * values]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&gate[t * v_heads..(t + 1) * v_heads]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&beta[t * v_heads..(t + 1) * v_heads]))
+                .unwrap(),
+            &mut alone_state,
+            k_heads,
+            v_heads,
+            head_dim,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * values..(t + 1) * values],
+            &cuda_read(&g, &alone)[..],
+            "token {t} of the scan is that token on its own"
+        );
+    }
+    assert_eq!(
+        cuda_read(&g, &got_state),
+        cuda_read(&g, &alone_state),
+        "the scan leaves the state a token at a time leaves"
+    );
+
+    refuses(
+        "gdn_delta_rule_rows of a window it does not hold",
+        g.gdn_delta_rule_rows(
+            &g.upload_bytes(&f32_bytes(&q[..keys])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&k[..keys])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&v[..values])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&gate[..v_heads])).unwrap(),
+            &g.upload_bytes(&f32_bytes(&beta[..v_heads])).unwrap(),
+            &mut got_state,
+            k_heads,
+            v_heads,
+            head_dim,
+            rows,
+            &mut got,
+        ),
+    );
+    refuses(
+        "gdn_delta_rule_rows of heads that do not divide",
+        g.gdn_delta_rule_rows(
+            &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&k)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&v)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&gate)).unwrap(),
+            &g.upload_bytes(&f32_bytes(&beta)).unwrap(),
+            &mut got_state,
+            5,
+            v_heads,
+            head_dim,
+            rows,
+            &mut got,
+        ),
+    );
+}

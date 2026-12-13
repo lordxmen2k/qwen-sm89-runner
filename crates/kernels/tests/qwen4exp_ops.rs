@@ -819,3 +819,470 @@ fn a_window_refuses_a_row_it_does_not_hold() {
         "two rows of two are asked of a window of two"
     );
 }
+
+/// The gate and the beta of a window are the gate and the beta of every token
+/// of that window on its own, to the last bit.
+#[test]
+fn the_gate_and_beta_of_a_window_are_the_gate_and_beta_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (v_heads, rows) = (3usize, 4usize);
+    let ba: Vec<f32> = (0..rows * 2 * v_heads)
+        .map(|i| (i as f32) * 0.37 - 1.5)
+        .collect();
+    let dt = f32_buf(&b, &[0.25, -0.5, 1.0]);
+    let a = f32_buf(&b, &[-0.75, 0.5, 0.125]);
+
+    let mut gate = b.alloc(rows * v_heads * 4).unwrap();
+    let mut beta = b.alloc(rows * v_heads * 4).unwrap();
+    b.gdn_gate_beta_rows(
+        &f32_buf(&b, &ba),
+        &dt,
+        &a,
+        v_heads,
+        rows,
+        &mut gate,
+        &mut beta,
+    )
+    .unwrap();
+    let got_gate = read_f32(&b, &gate);
+    let got_beta = read_f32(&b, &beta);
+
+    let mut want_gate = Vec::new();
+    let mut want_beta = Vec::new();
+    for t in 0..rows {
+        let row = &ba[t * 2 * v_heads..(t + 1) * 2 * v_heads];
+        let mut one_gate = b.alloc(v_heads * 4).unwrap();
+        let mut one_beta = b.alloc(v_heads * 4).unwrap();
+        b.gdn_gate_beta(
+            &f32_buf(&b, row),
+            &dt,
+            &a,
+            v_heads,
+            &mut one_gate,
+            &mut one_beta,
+        )
+        .unwrap();
+        want_gate.extend(read_f32(&b, &one_gate));
+        want_beta.extend(read_f32(&b, &one_beta));
+    }
+    assert_eq!(got_gate, want_gate, "the gate of the window");
+    assert_eq!(got_beta, want_beta, "the beta of the window");
+}
+
+/// A window whose projection does not hold every token is refused rather than
+/// read past its end.
+#[test]
+fn the_gate_and_beta_of_a_window_refuse_a_row_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let ba = f32_buf(&b, &[0.0; 4]);
+    let dt = f32_buf(&b, &[0.0, 0.0]);
+    let a = f32_buf(&b, &[0.0, 0.0]);
+    let mut gate = b.alloc(4 * 4).unwrap();
+    let mut beta = b.alloc(4 * 4).unwrap();
+    assert!(
+        b.gdn_gate_beta_rows(&ba, &dt, &a, 2, 2, &mut gate, &mut beta)
+            .is_err(),
+        "two rows of two heads are asked of the projection of one row"
+    );
+}
+
+/// The convolution of a window is the convolution of every token of that
+/// window on its own, and it leaves the rolling state a token at a time
+/// leaves.
+///
+/// The rows of the window are wider than the channels the convolution reads,
+/// as they are when the projection of a layer carries the gate of the output
+/// norm beside the convolution input: a window that read its rows `channels`
+/// apart would answer the same as a token at a time only by accident.
+#[test]
+fn the_convolution_of_a_window_is_the_convolution_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (channels, taps, rows, row_stride) = (3usize, 4usize, 5usize, 7usize);
+    let history = taps - 1;
+    let x: Vec<f32> = (0..rows * row_stride)
+        .map(|i| (i as f32) * 0.5 - 2.0)
+        .collect();
+    let kernel: Vec<f32> = (0..taps * channels)
+        .map(|i| 1.0 - (i as f32) * 0.25)
+        .collect();
+    let start: Vec<f32> = (0..history * channels)
+        .map(|i| (i as f32) * 0.125)
+        .collect();
+
+    let mut state = f32_buf(&b, &start);
+    let mut out = b.alloc(rows * channels * 4).unwrap();
+    b.conv1d_depthwise_rows(
+        &mut state,
+        &f32_buf(&b, &x),
+        &f32_buf(&b, &kernel),
+        channels,
+        taps,
+        rows,
+        row_stride,
+        &mut out,
+    )
+    .unwrap();
+    let got = read_f32(&b, &out);
+    let got_state = read_f32(&b, &state);
+
+    let mut one_state = f32_buf(&b, &start);
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row_out = b.alloc(channels * 4).unwrap();
+        b.conv1d_depthwise(
+            &mut one_state,
+            &f32_buf(&b, &x[t * row_stride..t * row_stride + channels]),
+            &f32_buf(&b, &kernel),
+            channels,
+            taps,
+            &mut row_out,
+        )
+        .unwrap();
+        want.extend(read_f32(&b, &row_out));
+    }
+    assert_eq!(got, want, "a token of the window is that token on its own");
+    assert_eq!(
+        got_state,
+        read_f32(&b, &one_state),
+        "the window leaves the state a token at a time leaves"
+    );
+}
+
+/// A window whose rows are closer together than the channels it reads is
+/// refused rather than read past the end of a row.
+#[test]
+fn a_window_of_tokens_refuses_rows_narrower_than_the_channels() {
+    let b = CpuRefBackend::new();
+    let mut state = f32_buf(&b, &[0.0; 6]);
+    let x = f32_buf(&b, &[0.0; 12]);
+    let kernel = f32_buf(&b, &[1.0; 12]);
+    let mut out = b.alloc(3 * 3 * 4).unwrap();
+    assert!(
+        b.conv1d_depthwise_rows(&mut state, &x, &kernel, 3, 4, 3, 2, &mut out)
+            .is_err(),
+        "two floats apart holds fewer than the three channels the convolution reads"
+    );
+}
+
+/// A window of two tokens with a kernel of ones sums the whole window of each
+/// token, and the rolling state advances by one sample per token.
+#[test]
+fn a_window_of_two_tokens_advances_the_rolling_state_once_a_token() {
+    let b = CpuRefBackend::new();
+    // One channel, three taps: the state holds the two previous samples.
+    let mut state = f32_buf(&b, &[1.0, 2.0]);
+    let x = f32_buf(&b, &[3.0, 4.0]);
+    let kernel = f32_buf(&b, &[1.0, 1.0, 1.0]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    b.conv1d_depthwise_rows(&mut state, &x, &kernel, 1, 3, 2, 1, &mut out)
+        .unwrap();
+    // token 0: 1 + 2 + 3 = 6 and the history becomes [2, 3];
+    // token 1: 2 + 3 + 4 = 9 and the history becomes [3, 4].
+    close(&read_f32(&b, &out), &[6.0, 9.0]);
+    close(&read_f32(&b, &state), &[3.0, 4.0]);
+}
+
+/// A window whose kernel has no taps is refused, as a token at a time is.
+#[test]
+fn a_window_of_tokens_refuses_a_kernel_with_no_taps() {
+    let b = CpuRefBackend::new();
+    let mut state = f32_buf(&b, &[0.0]);
+    let x = f32_buf(&b, &[1.0, 2.0]);
+    let kernel = f32_buf(&b, &[]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    assert!(
+        b.conv1d_depthwise_rows(&mut state, &x, &kernel, 1, 0, 2, 1, &mut out)
+            .is_err(),
+        "a kernel with no taps convolves nothing"
+    );
+}
+
+/// The split of a window is the split of every token of that window on its
+/// own, to the last bit.
+#[test]
+fn the_split_of_a_delta_window_is_the_split_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (key_dim, value_dim, rows) = (2usize, 3usize, 4usize);
+    let width = 2 * key_dim + value_dim;
+    let x: Vec<f32> = (0..rows * width).map(|i| (i as f32) * 0.4 - 3.0).collect();
+
+    let mut q = b.alloc(rows * key_dim * 4).unwrap();
+    let mut k = b.alloc(rows * key_dim * 4).unwrap();
+    let mut v = b.alloc(rows * value_dim * 4).unwrap();
+    b.gdn_split_silu_rows(
+        &f32_buf(&b, &x),
+        key_dim,
+        value_dim,
+        rows,
+        &mut q,
+        &mut k,
+        &mut v,
+    )
+    .unwrap();
+    let got_q = read_f32(&b, &q);
+    let got_k = read_f32(&b, &k);
+    let got_v = read_f32(&b, &v);
+
+    let mut want_q = Vec::new();
+    let mut want_k = Vec::new();
+    let mut want_v = Vec::new();
+    for t in 0..rows {
+        let mut row_q = b.alloc(key_dim * 4).unwrap();
+        let mut row_k = b.alloc(key_dim * 4).unwrap();
+        let mut row_v = b.alloc(value_dim * 4).unwrap();
+        b.gdn_split_silu(
+            &f32_buf(&b, &x[t * width..(t + 1) * width]),
+            key_dim,
+            value_dim,
+            &mut row_q,
+            &mut row_k,
+            &mut row_v,
+        )
+        .unwrap();
+        want_q.extend(read_f32(&b, &row_q));
+        want_k.extend(read_f32(&b, &row_k));
+        want_v.extend(read_f32(&b, &row_v));
+    }
+    assert_eq!(got_q, want_q, "the query of the window");
+    assert_eq!(got_k, want_k, "the key of the window");
+    assert_eq!(got_v, want_v, "the value of the window");
+}
+
+/// The scaled norm of the heads of a window is the scaled norm of the heads
+/// of every token of that window on its own, to the last bit.
+#[test]
+fn the_scaled_norm_of_a_delta_window_is_the_norm_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (heads, head_dim, rows) = (2usize, 3usize, 4usize);
+    let one = heads * head_dim;
+    let x: Vec<f32> = (0..rows * one).map(|i| (i as f32) * 0.3 - 1.0).collect();
+    let w = f32_buf(&b, &[1.0, 0.5, 2.0]);
+    let mut out = b.alloc(rows * one * 4).unwrap();
+    b.rmsnorm_heads_scaled_rows(
+        &f32_buf(&b, &x),
+        &w,
+        heads,
+        head_dim,
+        rows,
+        1e-6,
+        0.5,
+        &mut out,
+    )
+    .unwrap();
+    let got = read_f32(&b, &out);
+
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row_out = b.alloc(one * 4).unwrap();
+        b.rmsnorm_heads_scaled(
+            &f32_buf(&b, &x[t * one..(t + 1) * one]),
+            &w,
+            heads,
+            head_dim,
+            1e-6,
+            0.5,
+            &mut row_out,
+        )
+        .unwrap();
+        want.extend(read_f32(&b, &row_out));
+    }
+    assert_eq!(got, want, "a token of the window is that token on its own");
+}
+
+/// The in-place norm of the heads of a window is the in-place norm of every
+/// token of that window on its own, to the last bit.
+#[test]
+fn the_norm_in_place_of_a_delta_window_is_the_norm_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (heads, head_dim, rows) = (2usize, 3usize, 4usize);
+    let one = heads * head_dim;
+    let x: Vec<f32> = (0..rows * one).map(|i| (i as f32) * 0.3 - 1.0).collect();
+    let w = f32_buf(&b, &[1.0, 0.5, 2.0]);
+    let mut got_buf = f32_buf(&b, &x);
+    b.rmsnorm_heads_rows(&mut got_buf, &w, heads, head_dim, rows, 1e-6)
+        .unwrap();
+    let got = read_f32(&b, &got_buf);
+
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row = f32_buf(&b, &x[t * one..(t + 1) * one]);
+        b.rmsnorm_heads(&mut row, &w, heads, head_dim, 1e-6)
+            .unwrap();
+        want.extend(read_f32(&b, &row));
+    }
+    assert_eq!(got, want, "a token of the window is that token on its own");
+}
+
+/// The gated norm of a window is the gated norm of every token of that window
+/// on its own, and each token reads the gate of its own row of the projection.
+#[test]
+fn the_gated_norm_of_a_window_is_the_gated_norm_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (len, y_width, y_offset, rows) = (2usize, 4usize, 1usize, 3usize);
+    let x: Vec<f32> = (0..rows * len).map(|i| (i as f32) * 0.75 + 1.0).collect();
+    let y: Vec<f32> = (0..rows * y_width)
+        .map(|i| (i as f32) * 0.5 - 2.0)
+        .collect();
+    let mut out = b.alloc(rows * len * 4).unwrap();
+    b.sigmoid_mul_offset_rows(
+        &f32_buf(&b, &x),
+        &f32_buf(&b, &y),
+        y_offset,
+        y_width,
+        len,
+        rows,
+        &mut out,
+    )
+    .unwrap();
+    let got = read_f32(&b, &out);
+
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row_out = b.alloc(len * 4).unwrap();
+        b.sigmoid_mul_offset(
+            &f32_buf(&b, &x[t * len..(t + 1) * len]),
+            &f32_buf(&b, &y[t * y_width..(t + 1) * y_width]),
+            y_offset,
+            len,
+            &mut row_out,
+        )
+        .unwrap();
+        want.extend(read_f32(&b, &row_out));
+    }
+    assert_eq!(got, want, "a token of the window is that token on its own");
+}
+
+/// A window whose projection does not hold the gate of every token is refused
+/// rather than read past its end.
+#[test]
+fn the_gated_norm_of_a_window_refuses_a_gate_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let x = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0]);
+    // Two rows of a width of four with the gate at offset one need the last
+    // row to reach element 4 + 1 + 2 = 7.
+    let y = f32_buf(&b, &[0.0; 6]);
+    let mut out = b.alloc(4 * 4).unwrap();
+    assert!(
+        b.sigmoid_mul_offset_rows(&x, &y, 1, 4, 2, 2, &mut out)
+            .is_err(),
+        "the gate of the second row is not there"
+    );
+}
+
+/// The scan of a window is the delta rule of every token of that window, run
+/// one after the other: the output, and the state the window leaves behind.
+#[test]
+fn the_scan_of_a_window_is_the_delta_rule_of_every_token() {
+    let b = CpuRefBackend::new();
+    let (k_heads, v_heads, head_dim, rows) = (2usize, 4usize, 3usize, 5usize);
+    let keys = k_heads * head_dim;
+    let values = v_heads * head_dim;
+    let q: Vec<f32> = (0..rows * keys)
+        .map(|i| (i as f32) * 0.125 - 0.75)
+        .collect();
+    let k: Vec<f32> = (0..rows * keys)
+        .map(|i| 1.0 - (i as f32) * 0.0625)
+        .collect();
+    let v: Vec<f32> = (0..rows * values)
+        .map(|i| (i as f32) * 0.25 - 1.0)
+        .collect();
+    let gate: Vec<f32> = (0..rows * v_heads)
+        .map(|i| 0.9 - (i as f32) * 0.05)
+        .collect();
+    let beta: Vec<f32> = (0..rows * v_heads)
+        .map(|i| 0.5 + (i as f32) * 0.1)
+        .collect();
+    let start: Vec<f32> = (0..v_heads * head_dim * head_dim)
+        .map(|i| (i as f32) * 0.03125 - 0.25)
+        .collect();
+
+    let mut state = f32_buf(&b, &start);
+    let mut out = b.alloc(rows * values * 4).unwrap();
+    b.gdn_delta_rule_rows(
+        &f32_buf(&b, &q),
+        &f32_buf(&b, &k),
+        &f32_buf(&b, &v),
+        &f32_buf(&b, &gate),
+        &f32_buf(&b, &beta),
+        &mut state,
+        k_heads,
+        v_heads,
+        head_dim,
+        rows,
+        &mut out,
+    )
+    .unwrap();
+    let got = read_f32(&b, &out);
+    let got_state = read_f32(&b, &state);
+
+    let mut one_state = f32_buf(&b, &start);
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row_out = b.alloc(values * 4).unwrap();
+        b.gdn_delta_rule(
+            &f32_buf(&b, &q[t * keys..(t + 1) * keys]),
+            &f32_buf(&b, &k[t * keys..(t + 1) * keys]),
+            &f32_buf(&b, &v[t * values..(t + 1) * values]),
+            &f32_buf(&b, &gate[t * v_heads..(t + 1) * v_heads]),
+            &f32_buf(&b, &beta[t * v_heads..(t + 1) * v_heads]),
+            &mut one_state,
+            k_heads,
+            v_heads,
+            head_dim,
+            &mut row_out,
+        )
+        .unwrap();
+        want.extend(read_f32(&b, &row_out));
+    }
+    assert_eq!(got, want, "a token of the window is that token on its own");
+    assert_eq!(
+        got_state,
+        read_f32(&b, &one_state),
+        "the scan leaves the state a token at a time leaves"
+    );
+}
+
+/// A scan of two tokens of one head of width one, written out: the second
+/// token reads the state the first one leaves, and not the state the window
+/// started with.
+#[test]
+fn a_scan_of_two_tokens_matches_the_definition_written_out() {
+    let b = CpuRefBackend::new();
+    let mut state = f32_buf(&b, &[1.0]);
+    let q = f32_buf(&b, &[1.0, 2.0]);
+    let k = f32_buf(&b, &[1.0, 1.0]);
+    let v = f32_buf(&b, &[2.0, 4.0]);
+    let gate = f32_buf(&b, &[0.5, 0.25]);
+    let beta = f32_buf(&b, &[1.0, 0.5]);
+    let mut out = b.alloc(2 * 4).unwrap();
+    b.gdn_delta_rule_rows(&q, &k, &v, &gate, &beta, &mut state, 1, 1, 1, 2, &mut out)
+        .unwrap();
+
+    // token 0: s = 1.0 * 0.5 = 0.5 ; p = 0.5 * 1 = 0.5 ;
+    //          delta = 1.0 * (2.0 - 0.5) = 1.5 ; s = 0.5 + 1.5 = 2.0 ;
+    //          out = 2.0 * 1.0 / sqrt(1) = 2.0
+    // token 1: s = 2.0 * 0.25 = 0.5 ; p = 0.5 * 1 = 0.5 ;
+    //          delta = 0.5 * (4.0 - 0.5) = 1.75 ; s = 0.5 + 1.75 = 2.25 ;
+    //          out = 2.25 * 2.0 / sqrt(1) = 4.5
+    close(&read_f32(&b, &out), &[2.0, 4.5]);
+    close(&read_f32(&b, &state), &[2.25]);
+}
+
+/// A scan whose value heads do not divide into its key heads is refused, as a
+/// token at a time is.
+#[test]
+fn a_scan_refuses_value_heads_that_do_not_divide_into_key_heads() {
+    let b = CpuRefBackend::new();
+    let mut state = f32_buf(&b, &[0.0; 3]);
+    let q = f32_buf(&b, &[0.0; 4]);
+    let k = f32_buf(&b, &[0.0; 4]);
+    let v = f32_buf(&b, &[0.0; 6]);
+    let gate = f32_buf(&b, &[0.0; 3]);
+    let beta = f32_buf(&b, &[0.0; 3]);
+    let mut out = b.alloc(6 * 4).unwrap();
+    assert!(
+        b.gdn_delta_rule_rows(&q, &k, &v, &gate, &beta, &mut state, 2, 3, 1, 2, &mut out)
+            .is_err(),
+        "three value heads do not divide into two key heads"
+    );
+}

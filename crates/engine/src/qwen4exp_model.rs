@@ -30,8 +30,14 @@ use model::qwen4exp::{Qwen4ExpAttention, Qwen4ExpConfig, Qwen4ExpLayer, Qwen4Exp
 
 use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
-use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, BLOCK_WINDOW, MIX_ATTN, MIX_FFN, TAIL};
-use crate::moe_forward::{moe_compute, moe_fetch, moe_has_shared, moe_prepare, moe_router, moe_shared, moe_shared_window, moe_window_compute, moe_window_fetch, moe_window_router, moe_window_routes, window_pairs, ExpertUse, MoeScratch, MoeShape, WindowMoeScratch};
+use crate::graph_plan::{
+    layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, TAIL,
+};
+use crate::moe_forward::{
+    moe_compute, moe_fetch, moe_has_shared, moe_prepare, moe_router, moe_shared, moe_shared_window,
+    moe_window_compute, moe_window_fetch, moe_window_router, moe_window_routes, window_pairs,
+    ExpertUse, MoeScratch, MoeShape, WindowMoeScratch,
+};
 use crate::qwen4exp::{hc_combine, hc_combine_rows, hc_mix_rows, HcMixRowsScratch, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
@@ -216,11 +222,58 @@ enum Exchange {
     Inject,
     /// What a block wrote.
     Block,
-    /// The query, the key, the value and the gate of a gated delta net, as its
-    /// projection leaves them.
-    Qkvz,
-    /// The input of the output projection of a gated delta net.
-    Normed,
+}
+
+/// The buffers a gated delta net reads a window of tokens with.
+///
+/// A prompt is read layer by layer rather than token by token, and the
+/// recurrence of a gated delta net is a scan: a token cannot be computed before
+/// the token before it. The scan runs inside one launch instead, so a window
+/// needs every value the recurrence reads and writes for every token of it.
+struct GdnRowsScratch<B: Backend> {
+    /// The beta and the alpha of every token: `tokens` rows of `2 * v_heads`.
+    ba: B::Buf,
+    /// The gate of the recurrence of every token.
+    gate: B::Buf,
+    /// The beta of the correction of every token.
+    beta: B::Buf,
+    /// What the convolution writes for every token: `tokens` rows of
+    /// `conv_dim` floats.
+    conv_out: B::Buf,
+    /// The query, the key and the value the convolution leaves.
+    q_lin: B::Buf,
+    k_lin: B::Buf,
+    v_lin: B::Buf,
+    /// The query and the key as unit vectors, which is what the recurrence
+    /// reads.
+    q_scaled: B::Buf,
+    k_scaled: B::Buf,
+    /// What the recurrence writes for every token.
+    gdn_out: B::Buf,
+}
+
+impl<B: Backend> GdnRowsScratch<B> {
+    fn new(
+        backend: &B,
+        tokens: usize,
+        key_dim: usize,
+        value_dim: usize,
+        conv_dim: usize,
+        v_heads: usize,
+    ) -> Result<Self, EngineError> {
+        Ok(GdnRowsScratch {
+            ba: backend.alloc(tokens * 2 * v_heads * 4)?,
+            gate: backend.alloc(tokens * v_heads * 4)?,
+            beta: backend.alloc(tokens * v_heads * 4)?,
+            conv_out: backend.alloc(tokens * conv_dim * 4)?,
+            q_lin: backend.alloc(tokens * key_dim * 4)?,
+            k_lin: backend.alloc(tokens * key_dim * 4)?,
+            v_lin: backend.alloc(tokens * value_dim * 4)?,
+            q_scaled: backend.alloc(tokens * key_dim * 4)?,
+            k_scaled: backend.alloc(tokens * key_dim * 4)?,
+            gdn_out: backend.alloc(tokens * value_dim * 4)?,
+        })
+    }
 }
 
 /// The buffers a window of tokens is read with.
@@ -253,6 +306,8 @@ struct Window<B: Backend> {
     scatter_scaled: B::Buf,
     /// The buffers the two mixers of a layer read the whole window with.
     mix: HcMixRowsScratch<B>,
+    /// The buffers a gated delta net reads the whole window with.
+    gdn: GdnRowsScratch<B>,
     /// The buffers the mixture-of-experts layer reads the window with.
     moe: WindowMoeScratch<B>,
     /// How many tokens the buffers hold.
@@ -1305,48 +1360,43 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             )?;
             self.mark("mix_attn", started);
 
-            // The token mixer, which is the part of a layer that still reads one
-            // token at a time. What it leaves for every token is the block
-            // output, and the window scatters all of it in one launch after.
-            let linear = matches!(layer.attention, Qwen4ExpAttention::Linear { .. });
-            if linear {
-                // The two big projections of a gated delta net, once for the
-                // whole window: 26.2 MB of weights that a token at a time reads
-                // for every token of it.
-                let started = Instant::now();
-                self.linear_window_qkvz(&layer, tokens.len())?;
-                self.mark("attention_linear:qkvz", started);
-            }
-            for offset in 0..tokens.len() {
-                self.to_scratch(Exchange::Mixed, offset)?;
-                match &layer.attention {
-                    Qwen4ExpAttention::Linear { .. } => {
-                        self.to_scratch(Exchange::Qkvz, offset)?;
-                        self.record_or_replay(
-                            "attention_linear",
-                            layer_slot(i, BLOCK_WINDOW),
-                            |engine| {
-                                engine.linear_prepare(i, &layer).map(|recordable| Prepared {
-                                    recordable,
-                                    used: 0,
-                                })
-                            },
-                            |engine, _| engine.linear_token_launches(i, &layer),
-                        )?;
-                        self.to_window(Exchange::Normed, offset)?;
-                    }
-                    Qwen4ExpAttention::Full { .. } => {
+            // The token mixer of the window. A gated delta net is a scan, so it
+            // runs for the whole window at once and nothing here is recorded:
+            // the buffers of a window are replaced when a wider window comes,
+            // and a recording that pointed into them would write memory the
+            // device no longer holds. What it leaves for every token is the
+            // block output, and the window scatters all of it in one launch
+            // after.
+            match &layer.attention {
+                Qwen4ExpAttention::Linear { .. } => {
+                    // Everything the layer launches with goes onto the device
+                    // before the first launch of the window, and the two small
+                    // tensors the recurrence reads are decoded once here.
+                    self.linear_prepare(i, &layer)?;
+                    // The two big projections of a gated delta net, once for
+                    // the whole window: 26.2 MB of weights that a token at a
+                    // time reads for every token of it.
+                    let started = Instant::now();
+                    self.linear_window_qkvz(&layer, tokens.len())?;
+                    self.mark("attention_linear:qkvz", started);
+                    let started = Instant::now();
+                    self.linear_window_scan(i, &layer, tokens.len())?;
+                    self.mark("attention_linear:scan", started);
+                    let started = Instant::now();
+                    self.linear_window_out(&layer, tokens.len())?;
+                    self.mark("attention_linear:out", started);
+                }
+                Qwen4ExpAttention::Full { .. } => {
+                    // A sparse attention reads the host for the cells it picks,
+                    // so it is still a token at a time.
+                    for offset in 0..tokens.len() {
+                        self.to_scratch(Exchange::Mixed, offset)?;
                         self.timed_host("attention_full", |engine| {
                             engine.attention(i, &layer, start + offset)
                         })?;
                         self.to_window(Exchange::Block, offset)?;
                     }
                 }
-            }
-            if linear {
-                let started = Instant::now();
-                self.linear_window_out(&layer, tokens.len())?;
-                self.mark("attention_linear:out", started);
             }
 
             // The scatter of what the token mixer wrote, for the whole window.
@@ -1630,6 +1680,14 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         };
         let moe = WindowMoeScratch::new(&self.backend, &shape, tokens)?;
         let mix = HcMixRowsScratch::new(&self.backend, tokens, hc, h, self.cfg.hc_low_rank)?;
+        let gdn = GdnRowsScratch::new(
+            &self.backend,
+            tokens,
+            self.cfg.key_dim(),
+            self.cfg.value_dim(),
+            self.cfg.conv_dim(),
+            self.cfg.ssm_dt_rank,
+        )?;
         let window = Window {
             residual: self.backend.alloc(tokens * hc_dim * 4)?,
             mixed: self.backend.alloc(tokens * h * 4)?,
@@ -1643,6 +1701,7 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             scatter_weights: self.backend.alloc(tokens * hc * 4)?,
             scatter_scaled: self.backend.alloc(tokens * hc * 4)?,
             mix,
+            gdn,
             moe,
             tokens,
         };
@@ -1735,21 +1794,6 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 self.backend
                     .copy_range(&self.scratch.block, 0, &mut window.block, row * h, h)?
             }
-            Exchange::Normed => {
-                let value_dim = self.cfg.value_dim();
-                self.backend.copy_range(
-                    &self.scratch.normed,
-                    0,
-                    &mut window.normed,
-                    row * value_dim,
-                    value_dim,
-                )?
-            }
-            Exchange::Qkvz => {
-                return Err(EngineError::UnsupportedShape(
-                    "the projection of a window is not written one token at a time".to_owned(),
-                ))
-            }
         }
         Ok(())
     }
@@ -1778,21 +1822,6 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             Exchange::Block => {
                 self.backend
                     .copy_range(&window.block, row * h, &mut self.scratch.block, 0, h)?
-            }
-            Exchange::Qkvz => {
-                let width = self.cfg.conv_dim() + self.cfg.value_dim();
-                self.backend.copy_range(
-                    &window.qkvz,
-                    row * width,
-                    &mut self.scratch.qkvz,
-                    0,
-                    width,
-                )?
-            }
-            Exchange::Normed => {
-                return Err(EngineError::UnsupportedShape(
-                    "the output projection of a window is not read one token at a time".to_owned(),
-                ))
             }
         }
         Ok(())
@@ -2617,6 +2646,227 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             value_dim,
             &mut self.scratch.normed,
         )?;
+        Ok(())
+    }
+
+    /// The gated delta net of a whole window of tokens, from the beta
+    /// projection to the gated norm: what it leaves in `window.normed` is the
+    /// input of the output projection of every token of the window.
+    ///
+    /// The recurrence is a scan, so it cannot be split into one launch a
+    /// token; it runs inside one launch instead, with the state of a head read
+    /// once and written once for the whole window. Everything around it is a
+    /// token at a time only because the launches were shaped for one token, so
+    /// every one of them here takes the whole window.
+    fn linear_window_scan(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+        tokens: usize,
+    ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Linear {
+            beta_alpha, norm, ..
+        } = &layer.attention
+        else {
+            return Err(EngineError::UnsupportedShape(format!(
+                "layer {index_of_layer} is not a linear layer"
+            )));
+        };
+        let state = self.cfg.ssm_state;
+        let k_heads = self.cfg.ssm_group_count;
+        let v_heads = self.cfg.ssm_dt_rank;
+        let key_dim = self.cfg.key_dim();
+        let value_dim = self.cfg.value_dim();
+        let conv_dim = self.cfg.conv_dim();
+        let taps = self.cfg.ssm_conv_kernel;
+        let eps = self.cfg.rms_norm_eps;
+        // The gate of the output norm is a range of the projection, which is
+        // `conv_dim + value_dim` floats wide: the first `conv_dim` of them are
+        // what the convolution reads.
+        let qkvz_width = conv_dim + value_dim;
+
+        // The two tensors this reads are made resident together: asking for
+        // them one at a time can hand back the first one after the second one
+        // gave it away, and the sequence would then read memory the device no
+        // longer holds.
+        {
+            let hosts = [
+                host_bytes(&self.model, &self.index, beta_alpha)?,
+                host_bytes(&self.model, &self.index, norm)?,
+            ];
+            let held: Vec<(&str, &[u8])> =
+                vec![(beta_alpha.as_str(), hosts[0]), (norm.as_str(), hosts[1])];
+            self.residency.hold_all(&self.backend, &held)?;
+        }
+
+        {
+            let meta = self.index.get(beta_alpha)?;
+            let buf = self.residency.get(beta_alpha)?;
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.gemm(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                tokens,
+                &window.mixed,
+                &mut window.gdn.ba,
+            )?;
+        }
+
+        // The gate of the recurrence and the beta of the correction of every
+        // token, from the projection and the two constants the layer keeps on
+        // the device.
+        {
+            let consts = self.gdn_consts[index_of_layer].as_ref().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the gate constants of layer {index_of_layer}"))
+            })?;
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.gdn_gate_beta_rows(
+                &window.gdn.ba,
+                &consts.0,
+                &consts.1,
+                v_heads,
+                tokens,
+                &mut window.gdn.gate,
+                &mut window.gdn.beta,
+            )?;
+        }
+
+        // The convolution reads the history and the new sample of every token,
+        // and tap zero belongs to the oldest sample of the window.
+        {
+            let kernel = self.conv_kernel[index_of_layer].as_ref().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the convolution of layer {index_of_layer}"))
+            })?;
+            let history = self.conv_state[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!(
+                    "the convolution state of layer {index_of_layer}"
+                ))
+            })?;
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.conv1d_depthwise_rows(
+                history,
+                &window.qkvz,
+                kernel,
+                conv_dim,
+                taps,
+                tokens,
+                qkvz_width,
+                &mut window.gdn.conv_out,
+            )?;
+        }
+
+        // The silu of the convolution output, split into the query, the key and
+        // the value, in one launch.
+        {
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.gdn_split_silu_rows(
+                &window.gdn.conv_out,
+                key_dim,
+                value_dim,
+                tokens,
+                &mut window.gdn.q_lin,
+                &mut window.gdn.k_lin,
+                &mut window.gdn.v_lin,
+            )?;
+        }
+
+        // The query and the key reach the recurrence as unit vectors, which is
+        // the norm and its scale in one launch each.
+        let unit = 1.0 / (state as f32).sqrt();
+        {
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.rmsnorm_heads_scaled_rows(
+                &window.gdn.q_lin,
+                &self.ones,
+                k_heads,
+                state,
+                tokens,
+                eps / state as f32,
+                unit,
+                &mut window.gdn.q_scaled,
+            )?;
+        }
+        {
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.rmsnorm_heads_scaled_rows(
+                &window.gdn.k_lin,
+                &self.ones,
+                k_heads,
+                state,
+                tokens,
+                eps / state as f32,
+                unit,
+                &mut window.gdn.k_scaled,
+            )?;
+        }
+
+        // The recurrence itself, over the whole window: a scan.
+        {
+            let state_buf = self.ssm_state[index_of_layer].as_mut().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the state of layer {index_of_layer}"))
+            })?;
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.gdn_delta_rule_rows(
+                &window.gdn.q_scaled,
+                &window.gdn.k_scaled,
+                &window.gdn.v_lin,
+                &window.gdn.gate,
+                &window.gdn.beta,
+                state_buf,
+                k_heads,
+                v_heads,
+                state,
+                tokens,
+                &mut window.gdn.gdn_out,
+            )?;
+        }
+
+        // The gated norm: a norm over one head of every token, times the
+        // sigmoid of the gate of that token.
+        {
+            let buf = self.residency.get(norm)?;
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.rmsnorm_heads_rows(
+                &mut window.gdn.gdn_out,
+                buf,
+                v_heads,
+                state,
+                tokens,
+                eps,
+            )?;
+        }
+        {
+            let window = self.window.as_mut().ok_or_else(|| {
+                EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+            })?;
+            self.backend.sigmoid_mul_offset_rows(
+                &window.gdn.gdn_out,
+                &window.qkvz,
+                conv_dim,
+                qkvz_width,
+                value_dim,
+                tokens,
+                &mut window.normed,
+            )?;
+        }
         Ok(())
     }
 
