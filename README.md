@@ -419,7 +419,7 @@ window, the models directory and the calibration.
 cargo test --workspace
 ```
 
-1164 passed, 0 failed, 146 ignored at the last code change. The ignored tests need
+1182 passed, 0 failed, 155 ignored at the last code change. The ignored tests need
 a card and the NVIDIA driver, the real 35B model, or the models directory of
 this machine. Some of them can be run on purpose:
 ```powershell
@@ -455,42 +455,49 @@ fit the card, so both read from the file on every token.
 |---|---|---|
 | decode at 2048 and deeper | 40.9 t/s (24.46 ms a token) | 45.4-45.7 t/s, median 45.5 |
 | decode at 512..1024 | 45.3 t/s (22.09 ms a token) | not measured at that depth |
-| prompt processing | 49.0 t/s (256 tokens) | 413-491 t/s at 2048, 361-404 at 512 |
-| launches a token | 248 | — |
+| prompt processing | 73.7 t/s (256 tokens, windows of 64) | 413-491 t/s at 2048, 361-404 at 512 |
+| launches a token, decode | 248 | — |
+| launches a token, prompt | 320 (81 843 for 256 tokens) | — |
 
 Decode is 11% behind llama.cpp at depth, and the spread of llama.cpp's own
 three runs — 45.38 to 45.74 t/s — is far narrower than that gap. Prompt
-processing is still 7 to 10 times behind, and what is left of the reason is
-the trunk: the state of a gated delta net is a recurrence over tokens, so the
-layers of one token have to finish before the input of the next one exists,
-and a window of tokens cannot be read together until that state is computed
-as a scan over the window. A window does share the two things around the
-trunk — the experts and the projection of the vocabulary — and what that
-saves was measured from both states of the machine's file cache. On the card,
-at the same budget of 9913 MiB, over the same 256 tokens read both ways, with
-the file cache emptied before each run by reading 17 GiB of another model:
+processing is still 5 to 7 times behind, and what is left of the reason is
+the trunk: the projections of a gated delta net are read for one token at a
+time, 26.3 MB of weights a token, and the state it feeds is a recurrence over
+tokens, so the layers of one token have to finish before the input of the
+next one exists, and a window of tokens cannot be read together until that
+state is computed as a scan over the window. A window does share what is
+around the trunk — the experts, the two mixers of a layer and the projection
+of the vocabulary — and what that saves was measured with the file already in
+memory and, before the mixers were batched, with the file cache emptied. On
+the card, at the same budget of 9913 MiB, over the same 256 tokens read both
+ways, with the file cache emptied before each run by reading 17 GiB of
+another model:
 
 | | expert reads | cold file cache | the file already in memory |
 |---|---|---|---|
-| one token at a time, as the product read a prompt before | 81 920 | 43.660 s, 5.9 t/s | 5.325 to 5.344 s, 48.0 t/s |
-| windows of 64 tokens, as the product reads it now | 10 495 | 39.758 s, 6.4 t/s | 5.120 to 5.143 s, 49.8 t/s |
+| one token at a time, as the product read a prompt before | 81 920 | 43.660 s, 5.9 t/s | 5.153 s, 49.7 t/s |
+| windows of 64 tokens, as the product reads it now | 10 495 | not measured again | 3.474 s, 73.7 t/s |
 
 The windows read 7.81 times fewer experts, and the two paths give the same
-logits to the last bit in every round. What they save in time is small: 1.10
-times from a cold cache and 1.04 times from a warm one. What a cold prompt
-costs does not follow the number of reads — 10 495 reads and 81 920 reads cost
-within a tenth of each other — which reads as the rows of the expert table
-that are touched for the first time costing the time, and both paths touching
-the same experts. That last sentence is the reading of the two cold numbers
-and not a measurement of its own.
+logits to the last bit in every round. The cold column was measured before
+the mixers and the scatter of a window were read for the whole window at
+once, and it has not been measured again since; the warm column is the second
+round of the last run of `hybrid_prompt_speed`, where the two paths are 1.48
+times apart.
+What a cold prompt costs does not follow the number of reads — 10 495 reads
+and 81 920 reads cost within a tenth of each other — which reads as the rows
+of the expert table that are touched for the first time costing the time,
+and both paths touching the same experts. That last sentence is the reading
+of the two cold numbers and not a measurement of its own.
 
 In the code, the mixture of experts reads every expert the window routes to
-once instead of once for every token, and the projection of the vocabulary
-runs for the last token of the window alone. How much of the 1.04 each of the
-two saves was not measured. The 49.0 t/s in the table above was measured on
-the engine's prompt path, one call for the whole prompt; the runtime now reads
-a prompt of the hybrid the same way, and 49.8 to 50.0 t/s is that path
-measured again.
+once instead of once for every token, the projection of the vocabulary runs
+for the last token of the window alone, the two mixers of a layer are two
+batched passes over their weights for the whole window instead of one pass
+a token, and the scatter of a window is one launch. The 73.7 t/s in the table
+above is the engine's prompt path, one call for the whole prompt, which is
+how the runtime reads a prompt of the hybrid.
 
 The note of 2026-12-12 argued from those bytes that a window would save little:
 on 436 tokens of real text a window of 64 tokens needs 6.87 times fewer expert
@@ -499,9 +506,10 @@ the 5306 (layer, expert) pairs the prompt needed when the prompt was done, and a
 token moves 6.2 MiB against the 520 MiB it would move if the device held no
 expert at all, so the cost of a token would be its compute and not its bytes.
 The measurement above does not bear that out: the windows read 7.81 times
-fewer experts, and they are 1.04 times faster where the machine already holds
-the file and 1.10 times faster where it does not. The bytes were not what the
-time followed, and this file no longer argues from them.
+fewer experts and are 1.48 times faster where the machine already holds the
+file, and the next thing they share — the mixers of a layer — was worth more
+than the experts were. The bytes were not what the time followed, and this
+file no longer argues from them.
 
 Recording the per-layer launch sequences is what took the launches of a token
 from 1698 to 248, and the sequence of 2500 tokens from 65.4 s to 60.4 s:
@@ -628,34 +636,37 @@ cargo test --release -p barracuda --test real_model_profile the_time_of_one_toke
   convention it would need. A
   mixture-of-experts model whose blocks are attention plus experts is checked
   against a reference written from the arithmetic, on the CPU and on the card.
-- **A prompt of the hybrid is read in windows of tokens, but the trunk of a
-  window is still read one token at a time.** A dense model reads its prompt in
+- **A prompt of the hybrid is read in windows of tokens, but the token mixer of
+  a window is still read one token at a time.** A dense model reads its prompt in
   windows of 16 tokens: the projections of a layer are one launch for the
   window, so the weights are read once for it instead of once for every token
   of it. Measured on this machine, on the card, 512 tokens of
   `Qwen3-0.6B-IQ4_XS`: 2.267 s one token at a time, 225.9 tokens/s, against
   1.471 s in windows, 348.2 tokens/s — 1.54 times faster, and the same logits
   to the last bit. The hybrid reads its prompt in windows of 64 tokens, and on
-  the same card, at 256 tokens and the same budget of 9913 MiB, that is 5.120 s
-  to 5.143 s against 5.325 s to 5.344 s one token at a time when the machine
-  holds the file, and 39.758 s against 43.660 s when it does not — 7.81 times
-  fewer expert reads, the same logits to the last bit, 1.04 times faster from a
-  warm cache and 1.10 times faster from a cold one. With the file in memory, a
-  window of 8 reads 31 434
+  the same card, at 256 tokens and the same budget of 9913 MiB, that is 3.474 s
+  against 5.153 s one token at a time when the machine holds the file — 7.81
+  times fewer expert reads, the same logits to the last bit, 1.48 times faster
+  from a warm cache. With the file in memory, a window of 8 reads 31 434
   experts and measures 45.9 tokens/s, a window of 16 reads 22 353 and 49.0, a
   window of 32 reads 15 468 and 51.7, and a window of 64 reads 10 495 and 49.9;
-  64 is what the engine reads by default, because it reads the fewest experts
-  and a larger window answers a stop later. What a window shares is the
+  those four rates were measured before the mixers of a layer were read for the
+  whole window, and they have not been measured again. 64 is what the engine
+  reads by default, because it reads the fewest experts and a larger window
+  answers a stop later. What a window shares is the
   experts, every one the window routes to read once instead of once for every
-  token, and the projection of the vocabulary, which runs for the last token of
-  the window alone. What it cannot share is the trunk: the gated delta net of
-  the 30 linear layers is a recurrence over tokens, so the layers of one token
-  have to finish before the input of the next one exists, and reading a window
-  together needs that state computed as a scan over the window. That scan does
-  not exist yet, so a stop is read between two windows of the prompt rather
-  than between two tokens of it, and the prompt of the hybrid still costs about
-  50 tokens a second against the 361 to 491 llama.cpp measured on the same file
-  at 512 and at 2048 tokens.
+  token, the two mixers of a layer, whose two projections are two passes over
+  their weights for the window, the scatter of the window, which is one launch,
+  and the projection of the vocabulary, which runs for the last token of
+  the window alone. What it cannot share is the token mixer: the gated delta
+  net of the 30 linear layers reads 26.3 MB of weights for every token and its
+  state is a recurrence over tokens, so the layers of one token have to finish
+  before the input of the next one exists, and reading a window together needs
+  that state computed as a scan over the window. That scan does not exist yet,
+  so a stop is read between two windows of the prompt rather than between two
+  tokens of it, and the prompt of the hybrid still costs about 74 tokens a
+  second against the 361 to 491 llama.cpp measured on the same file at 512 and
+  at 2048 tokens.
 - **The first call after a load is several times slower than the ones after
   it.** In the window of the product, on the 35B at a context of 32768 tokens,
   the first call read a prompt of 116 tokens at 5.19 tokens a second and
