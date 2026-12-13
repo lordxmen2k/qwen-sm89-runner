@@ -1040,6 +1040,16 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.experts.budget()
     }
 
+    /// How many experts the device can hold at once.
+    pub fn expert_slots(&self) -> usize {
+        self.experts.slots()
+    }
+
+    /// The bytes of one expert slot: the largest expert of the model.
+    pub fn expert_slot_bytes(&self) -> usize {
+        self.experts.slot_bytes()
+    }
+
     /// Whether the device holds this expert of this layer right now.
     pub fn holds_expert(&self, layer: usize, expert: usize) -> bool {
         self.experts.holds(layer, expert)
@@ -1551,6 +1561,10 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         layer: &Qwen4ExpLayer,
         tokens: usize,
     ) -> Result<(), EngineError> {
+        // Nothing is in use when a tail begins: the launches that read the
+        // experts of the layer before this one have run. Letting them go here
+        // is also what frees the slab of a pass that stopped halfway.
+        self.experts.release();
         let shape = MoeShape {
             experts: self.cfg.expert_count,
             used: self.cfg.expert_used_count,
@@ -1606,6 +1620,10 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         // The experts of the window, each of them once, and the products that
         // read them: the activation of a token against every expert it routes
         // to, in one pass over the weights of that expert.
+        //
+        // The two halves are measured apart: the fetch is where the bytes of an
+        // expert the device does not hold cross the bus, and the compute is
+        // where the weights that are held are read.
         let started = self.mark_start();
         {
             let window = self.window.as_mut().ok_or_else(missing)?;
@@ -1619,6 +1637,11 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 &pairs,
                 &mut window.moe,
             )?;
+        }
+        self.mark("window_tail:fetch", started);
+        let started = self.mark_start();
+        {
+            let window = self.window.as_mut().ok_or_else(missing)?;
             moe_window_compute(
                 &self.backend,
                 &self.index,
@@ -2076,6 +2099,11 @@ impl<B: Backend> Qwen4ExpEngine<B> {
     /// needs are asked for here, which is why this is the part of a layer a
     /// window of tokens reads together.
     fn layer_tail(&mut self, i: usize, layer: &Qwen4ExpLayer) -> Result<(), EngineError> {
+        // Nothing is in use when a tail begins: the launches that read the
+        // experts of the layer before this one have run. Letting them go here
+        // is also what frees the slab of a pass that stopped halfway, whose
+        // experts would otherwise stay held for as long as the engine lives.
+        self.experts.release();
         // The experts the token routed to, and the scatter of their output.
         let shape = MoeShape {
             experts: self.cfg.expert_count,

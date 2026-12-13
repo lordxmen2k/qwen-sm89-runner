@@ -1514,6 +1514,11 @@ impl<B: Backend> Engine<B> {
         let up_host = host_bytes(&self.model, &self.index, &moe.up_experts)?;
         let down_host = host_bytes(&self.model, &self.index, &moe.down_experts)?;
 
+        // Nothing is in use when a layer begins: the launches that read the
+        // experts of the layer before this one have run. Letting them go here
+        // is also what frees the slab of a pass that stopped halfway, whose
+        // experts would otherwise stay held for as long as the engine lives.
+        self.experts.release();
         // Every routed expert gets its slot, and the three projections of the
         // experts are then read by one launch each: the offsets of the experts
         // in the slab are handed to a gather, which is what takes a layer from

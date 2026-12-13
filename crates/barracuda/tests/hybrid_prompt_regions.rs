@@ -208,6 +208,7 @@ fn the_regions_of_a_prompt_read_in_windows_are_measured() {
     engine.reset();
 
     engine.set_region_timing(true);
+    engine.record_expert_use(true);
     engine.reset_stats();
     let start = Instant::now();
     engine
@@ -235,6 +236,34 @@ fn the_regions_of_a_prompt_read_in_windows_are_measured() {
         println!("{name} | {calls} | {total:.1} | {each:.3} | {share:.1}%");
     }
     println!("the prompt is {tokens} tokens in windows of {window}");
+
+    // What the expert cache could hold, beside what the prompt asked it to
+    // hold. A prompt that touches more distinct experts than the slab has slots
+    // asks for some of them again, and the uploads above are the price of that.
+    println!(
+        "expert cache: {} slots of {} bytes, holding {} experts, budget {:?}",
+        engine.expert_slots(),
+        engine.expert_slot_bytes(),
+        engine.resident_experts(),
+        engine.expert_budget().map(|bytes| bytes / (1024 * 1024))
+    );
+    if let Some(record) = engine.expert_use() {
+        let mut distinct = 0usize;
+        let mut widest = 0usize;
+        for layer in 0..cfg.trunk_layers {
+            let mut seen = std::collections::BTreeSet::new();
+            for experts in record.layer(layer) {
+                seen.extend(experts.iter().copied());
+            }
+            distinct += seen.len();
+            widest = widest.max(seen.len());
+        }
+        println!(
+            "the prompt touched {distinct} distinct experts of the {} layers, at most {widest} in one layer",
+            cfg.trunk_layers
+        );
+    }
+    engine.record_expert_use(false);
 
     // What the device was asked to do for the whole prompt, whatever the
     // regions measured: a launch the regions do not name is still a launch.
