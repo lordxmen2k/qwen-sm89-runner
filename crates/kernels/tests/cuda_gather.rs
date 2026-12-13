@@ -175,6 +175,102 @@ fn a_weighted_sum_on_the_card_matches_the_cpu_reference() {
     assert_close("weighted_sum", &got, &want);
 }
 
+/// The window form on the card: one launch for every row, each row the plain
+/// weighted sum of the lists it owns to the last bit, and a row whose lists
+/// reach past the end is refused rather than read.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_weighted_sum_of_every_row_on_the_card_matches_the_rows_on_their_own() {
+    let gpu = CudaBackend::new().expect("the card");
+
+    let (rows, len) = (5usize, 2048usize);
+    let mut state = 131u64;
+    let mut next = |n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|_| (xorshift(&mut state) >> 40) as f32 / ((1u64 << 24) as f32) - 0.5)
+            .collect()
+    };
+    // Six lists: row 0 owns three, row 1 owns none, row 2 owns one, row 3 owns
+    // two and row 4 owns none.
+    let first = [0u32, 3, 3, 4, 6];
+    let counts = [3u32, 0, 1, 2, 0];
+    let inputs = next(6 * len);
+    let weights = next(6);
+
+    let gx = gpu.upload_bytes(&f32_bytes(&inputs)).unwrap();
+    let gw = gpu.upload_bytes(&f32_bytes(&weights)).unwrap();
+    let mut first_of = gpu.alloc_bytes(rows * 4).unwrap();
+    let mut count_of = gpu.alloc_bytes(rows * 4).unwrap();
+    let mut gy = gpu.alloc_bytes(rows * len * 4).unwrap();
+    gpu.weighted_sum_rows(
+        &gx,
+        &gw,
+        &first,
+        &counts,
+        &mut first_of,
+        &mut count_of,
+        rows,
+        len,
+        &mut gy,
+    )
+    .unwrap();
+    gpu.sync().unwrap();
+    let mut raw = vec![0u8; rows * len * 4];
+    gpu.download_bytes(&gy, &mut raw).unwrap();
+    let got = read_f32(&raw);
+
+    for t in 0..rows {
+        let f = first[t] as usize;
+        let n = counts[t] as usize;
+        let at = t * len;
+        if n == 0 {
+            assert!(
+                got[at..at + len].iter().all(|v| *v == 0.0),
+                "row {t} owns no list and must be zero"
+            );
+            continue;
+        }
+        let row_x = gpu
+            .upload_bytes(&f32_bytes(&inputs[f * len..(f + n) * len]))
+            .unwrap();
+        let row_w = gpu.upload_bytes(&f32_bytes(&weights[f..f + n])).unwrap();
+        let mut alone = gpu.alloc_bytes(len * 4).unwrap();
+        gpu.weighted_sum(&row_x, &row_w, len, n, &mut alone)
+            .unwrap();
+        gpu.sync().unwrap();
+        let mut raw = vec![0u8; len * 4];
+        gpu.download_bytes(&alone, &mut raw).unwrap();
+        let want = read_f32(&raw);
+        for i in 0..len {
+            assert_eq!(
+                got[at + i].to_bits(),
+                want[i].to_bits(),
+                "row {t} element {i}: the window gave {}, the row on its own gave {}",
+                got[at + i],
+                want[i]
+            );
+        }
+    }
+
+    // A row that owns a list past the end of the inputs is refused.
+    let mut out = gpu.alloc_bytes(len * 4).unwrap();
+    let refused = gpu.weighted_sum_rows(
+        &gx,
+        &gw,
+        &[0u32],
+        &[7u32],
+        &mut first_of,
+        &mut count_of,
+        1,
+        len,
+        &mut out,
+    );
+    assert!(
+        refused.is_err(),
+        "a list past the end of the inputs must be refused, got {refused:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
 fn an_axpy_on_the_card_adds_in_place() {

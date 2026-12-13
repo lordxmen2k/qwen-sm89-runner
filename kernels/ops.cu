@@ -522,6 +522,38 @@ extern "C" __global__ void weighted_sum(
     out[i] = acc;
 }
 
+// The same sum for every token of a window at once: token `t` owns the lists
+// `first[t] .. first[t] + count[t]` of `in` and of `weights`, and its answer
+// lands in row `t` of `out`. A token that owns no list gets zeros, which is
+// what the caller of the plain kernel writes for it.
+//
+// The additions of a token happen in the order of the plain kernel, from a
+// zero, so a row here is the row of a weighted_sum of the lists of that token
+// to the last bit.
+extern "C" __global__ void weighted_sum_rows(
+    const float* __restrict__ in,
+    const float* __restrict__ weights,
+    const unsigned int* __restrict__ first,
+    const unsigned int* __restrict__ count,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int len)
+{
+    const unsigned int at = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int t = at / len;
+    if (t >= rows) {
+        return;
+    }
+    const unsigned int i = at - t * len;
+    const unsigned int f = first[t];
+    const unsigned int n = count[t];
+    float acc = 0.0f;
+    for (unsigned int e = 0; e < n; ++e) {
+        acc += weights[f + e] * in[(size_t)(f + e) * len + i];
+    }
+    out[(size_t)t * len + i] = acc;
+}
+
 // ----------------------------------------------------------------- kv_write
 
 extern "C" __global__ void kv_write_f16(

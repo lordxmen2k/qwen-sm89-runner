@@ -3,7 +3,8 @@ use half::f16;
 use quant::{dequantize, GgmlType};
 
 use crate::{
-    gemm_gather_layout, gemm_layout, gemv_at_layout, Backend, KernelError, KvDType, RopeParams,
+    gemm_gather_layout, gemm_layout, gemv_at_layout, weighted_sum_rows_layout, Backend,
+    KernelError, KvDType, RopeParams,
 };
 
 /// A plain byte buffer. Every backend buffer is byte-addressed: f32 arrays are
@@ -351,6 +352,7 @@ impl Backend for CpuRefBackend {
             count,
             starts,
             tokens,
+            tokens,
             x.len(),
             y.len(),
         )?;
@@ -370,6 +372,63 @@ impl Backend for CpuRefBackend {
                         acc += row[c] * x.f32_at(t * cols + c);
                     }
                     y.set_f32(t * rows + r, acc);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same product with the row of the activation and the row of the
+    /// answer named apart.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_gather_pairs(
+        &self,
+        ty: GgmlType,
+        w: &CpuBuf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        starts: &[u32],
+        x_rows: &[u32],
+        y_rows: &[u32],
+        x: &CpuBuf,
+        y: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if count == 0 || rows == 0 || cols == 0 || x_rows.is_empty() || y_rows.is_empty() {
+            return Ok(());
+        }
+        let _matrix_bytes = gemm_gather_layout(
+            ty,
+            w.len(),
+            offsets,
+            rows,
+            cols,
+            count,
+            starts,
+            x_rows,
+            y_rows,
+            x.len(),
+            y.len(),
+        )?;
+        let row_bytes = quant::byte_len(ty.id(), cols as u64)?;
+        let src = w.as_bytes();
+        let mut row = vec![0.0f32; cols];
+        for e in 0..count {
+            let offset = offsets[e] as usize;
+            let from = starts[e] as usize;
+            let to = starts[e + 1] as usize;
+            for r in 0..rows {
+                let at = offset + r * row_bytes;
+                dequantize(ty, &src[at..at + row_bytes], &mut row)?;
+                for i in from..to {
+                    let xt = x_rows[i] as usize;
+                    let yt = y_rows[i] as usize;
+                    let mut acc = 0.0f32;
+                    for c in 0..cols {
+                        acc += row[c] * x.f32_at(xt * cols + c);
+                    }
+                    y.set_f32(yt * rows + r, acc);
                 }
             }
         }
@@ -399,6 +458,44 @@ impl Backend for CpuRefBackend {
                 acc += weights.f32_at(e) * inputs.f32_at(e * len + i);
             }
             out.set_f32(i, acc);
+        }
+        Ok(())
+    }
+
+    fn weighted_sum_rows(
+        &self,
+        inputs: &CpuBuf,
+        weights: &CpuBuf,
+        first: &[u32],
+        counts: &[u32],
+        _first_of: &mut CpuBuf,
+        _count_of: &mut CpuBuf,
+        rows: usize,
+        len: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if len == 0 || rows == 0 {
+            return Ok(());
+        }
+        weighted_sum_rows_layout(
+            inputs.len(),
+            weights.len(),
+            first,
+            counts,
+            rows,
+            len,
+            out.len(),
+        )?;
+        for t in 0..rows {
+            let f = first[t] as usize;
+            let n = counts[t] as usize;
+            for i in 0..len {
+                let mut acc = 0.0f32;
+                for e in 0..n {
+                    acc += weights.f32_at(f + e) * inputs.f32_at((f + e) * len + i);
+                }
+                out.set_f32(t * len + i, acc);
+            }
         }
         Ok(())
     }

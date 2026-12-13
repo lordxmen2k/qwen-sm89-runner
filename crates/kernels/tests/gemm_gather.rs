@@ -79,6 +79,121 @@ fn matrices(
 }
 
 #[test]
+fn the_pairs_form_reads_one_row_of_the_activation_and_writes_another() {
+    let b = CpuRefBackend::new();
+    let (rows, cols, batch) = (5usize, 256usize, 4usize);
+    let ty = GgmlType::Q4K;
+    let (w, offsets) = matrices(ty, rows, cols, 3, 21);
+    let x = random_f32(batch * cols, 22);
+
+    // Four pairs. Pair 0 reads token 0 and writes row 0, pair 1 reads token 0
+    // and writes row 1, pair 2 reads token 2 and writes row 2 and pair 3 reads
+    // token 1 and writes row 3. Matrix 0 owns pairs 0 and 2, matrix 1 owns
+    // pair 1 and matrix 2 owns pair 3.
+    let matrix_of = [0usize, 1, 0, 2];
+    let x_row = [0u32, 0, 2, 1];
+    let y_row = [0u32, 1, 2, 3];
+    let order = [0usize, 2, 1, 3];
+    let starts = vec![0u32, 2, 3, 4];
+    let x_rows: Vec<u32> = order.iter().map(|p| x_row[*p]).collect();
+    let y_rows: Vec<u32> = order.iter().map(|p| y_row[*p]).collect();
+
+    let mut wb = b.alloc(w.len()).unwrap();
+    b.upload(&mut wb, &w).unwrap();
+    let xb = f32_buf(&b, &x);
+    let mut yb = b.alloc(4 * rows * 4).unwrap();
+    b.gemm_gather_pairs(
+        ty, &wb, &offsets, rows, cols, 3, &starts, &x_rows, &y_rows, &xb, &mut yb,
+    )
+    .unwrap();
+    let got = read_f32(&b, &yb);
+
+    // One gathered GEMV per pair, which is what the grouped answer has to be.
+    let mut want = vec![0f32; 4 * rows];
+    let mut one = b.alloc(rows * 4).unwrap();
+    for p in 0..4 {
+        let xr = x_row[p] as usize;
+        let yr = y_row[p] as usize;
+        let xb = f32_buf(&b, &x[xr * cols..(xr + 1) * cols]);
+        b.gemv_gather(
+            ty,
+            &wb,
+            &[offsets[matrix_of[p]]],
+            rows,
+            cols,
+            1,
+            0,
+            &xb,
+            &mut one,
+        )
+        .unwrap();
+        want[yr * rows..(yr + 1) * rows].copy_from_slice(&read_f32(&b, &one));
+    }
+
+    assert_eq!(got.len(), want.len(), "y holds four rows of rows floats");
+    for (i, (a, c)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "element {i}: the pairs answer gave {a}, the gathered gemv gave {c}"
+        );
+    }
+}
+
+#[test]
+fn the_pairs_form_refuses_a_row_that_is_not_there() {
+    let b = CpuRefBackend::new();
+    let (rows, cols) = (5usize, 256usize);
+    let ty = GgmlType::Q4K;
+    let (w, offsets) = matrices(ty, rows, cols, 1, 31);
+    let mut wb = b.alloc(w.len()).unwrap();
+    b.upload(&mut wb, &w).unwrap();
+    let xb = f32_buf(&b, &random_f32(2 * cols, 32));
+    let mut yb = b.alloc(2 * rows * 4).unwrap();
+
+    // The activation holds two rows and the pair asks for the third.
+    match b.gemm_gather_pairs(
+        ty,
+        &wb,
+        &offsets,
+        rows,
+        cols,
+        1,
+        &[0, 1],
+        &[2],
+        &[0],
+        &xb,
+        &mut yb,
+    ) {
+        Err(KernelError::BadSize {
+            name: "gemm_gather x",
+            ..
+        }) => {}
+        other => panic!("expected BadSize for an activation row that is not there, got {other:?}"),
+    }
+    // The answer holds two rows and the pair writes the third.
+    match b.gemm_gather_pairs(
+        ty,
+        &wb,
+        &offsets,
+        rows,
+        cols,
+        1,
+        &[0, 1],
+        &[0],
+        &[2],
+        &xb,
+        &mut yb,
+    ) {
+        Err(KernelError::BadSize {
+            name: "gemm_gather y",
+            ..
+        }) => {}
+        other => panic!("expected BadSize for an answer row that is not there, got {other:?}"),
+    }
+}
+
+#[test]
 fn the_reference_gemm_gather_is_the_gemv_gather_of_every_token_bit_for_bit() {
     let b = CpuRefBackend::new();
     let (rows, cols, batch) = (5usize, 256usize, 6usize);

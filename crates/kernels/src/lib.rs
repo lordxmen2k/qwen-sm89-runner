@@ -289,6 +289,37 @@ pub trait Backend {
         ))
     }
 
+    /// The same product with the row of the activation and the row of the
+    /// answer named apart: entry `i` of a group reads row `x_rows[i]` of `x`
+    /// and writes row `y_rows[i]` of `y`.
+    ///
+    /// This is what a pair of a token and an expert needs. A token that uses
+    /// two experts is one row of the activation and two rows of the answer, so
+    /// the activation does not have to be copied into a row per pair for the
+    /// kernel to find it. The lists are grouped exactly as
+    /// [`Self::gemm_gather`] groups them: the entries of matrix `e` are
+    /// `x_rows[starts[e]..starts[e + 1]]` and the same positions of `y_rows`.
+    ///
+    /// A row of the answer is the same sum, in the same order, as the gathered
+    /// GEMV of the same matrix and the same vector.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_gather_pairs(
+        &self,
+        _ty: GgmlType,
+        _w: &Self::Buf,
+        _offsets: &[u64],
+        _rows: usize,
+        _cols: usize,
+        _count: usize,
+        _starts: &[u32],
+        _x_rows: &[u32],
+        _y_rows: &[u32],
+        _x: &Self::Buf,
+        _y: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("gemm_gather_pairs"))
+    }
+
     /// `out[i] = Σ_e weights[e] * inputs[e * len + i]` for `count` lists of
     /// `len` f32 elements: the routed experts of a layer, each with the weight
     /// the router gave it.
@@ -300,6 +331,34 @@ pub trait Backend {
         count: usize,
         out: &mut Self::Buf,
     ) -> Result<(), KernelError>;
+
+    /// The same sum for every row of a window at once: row `t` of `out` is
+    /// `Σ_e weights[first[t] + e] * inputs[(first[t] + e) * len + i]` over the
+    /// `counts[t]` lists that row `t` owns, and a row that owns no list is
+    /// zero.
+    ///
+    /// The backend copies `first` and `counts` into `first_of` and `count_of`
+    /// and launches once, so a caller keeps the two device buffers for as long
+    /// as it reads windows of this shape. Both lists hold `rows` elements, and
+    /// every list a row owns has to lie inside `inputs` and `weights`; one that
+    /// does not is refused and nothing is written. The additions of a row
+    /// happen in the order of [`Self::weighted_sum`], from a zero, so a row
+    /// here is that row summed on its own to the last bit.
+    #[allow(clippy::too_many_arguments)]
+    fn weighted_sum_rows(
+        &self,
+        _inputs: &Self::Buf,
+        _weights: &Self::Buf,
+        _first: &[u32],
+        _counts: &[u32],
+        _first_of: &mut Self::Buf,
+        _count_of: &mut Self::Buf,
+        _rows: usize,
+        _len: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("weighted_sum_rows"))
+    }
 
     /// `y[i] += alpha * x[i]` for `len` f32 elements, so an expert output can
     /// be accumulated with its routing weight.
@@ -1179,6 +1238,85 @@ pub(crate) fn gemm_layout(
     Ok(GemvLayout { row_bytes, need })
 }
 
+/// The checks every `weighted_sum_rows` has to pass, shared by both backends so
+/// that the device refuses exactly what the CPU reference refuses.
+///
+/// A row that owns a list which reaches past the end of the inputs or of the
+/// weights is an error, never a read past the end of an allocation: the lists
+/// live on the device, so this is the one place that sees them.
+pub(crate) fn weighted_sum_rows_layout(
+    inputs_len: usize,
+    weights_len: usize,
+    first: &[u32],
+    counts: &[u32],
+    rows: usize,
+    len: usize,
+    out_len: usize,
+) -> Result<(), KernelError> {
+    for (name, list) in [
+        ("weighted_sum_rows first", first),
+        ("weighted_sum_rows counts", counts),
+    ] {
+        if list.len() < rows {
+            return Err(KernelError::BadSize {
+                name,
+                got: list.len(),
+                want: rows,
+            });
+        }
+    }
+    let out_want = rows
+        .checked_mul(len)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            KernelError::Backend(
+                "weighted_sum_rows: the answer size does not fit in a usize".into(),
+            )
+        })?;
+    if out_len < out_want {
+        return Err(KernelError::BadSize {
+            name: "weighted_sum_rows out",
+            got: out_len,
+            want: out_want,
+        });
+    }
+    for t in 0..rows {
+        let from = first[t] as usize;
+        let n = counts[t] as usize;
+        let end = from
+            .checked_add(n)
+            .ok_or_else(|| KernelError::Backend("weighted_sum_rows: the lists overflow".into()))?;
+        let reach = end
+            .checked_mul(len)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                KernelError::Backend(
+                    "weighted_sum_rows: the input size does not fit in a usize".into(),
+                )
+            })?;
+        if inputs_len < reach {
+            return Err(KernelError::BadSize {
+                name: "weighted_sum_rows inputs",
+                got: inputs_len,
+                want: reach,
+            });
+        }
+        let weight_want = end.checked_mul(4).ok_or_else(|| {
+            KernelError::Backend(
+                "weighted_sum_rows: the weight size does not fit in a usize".into(),
+            )
+        })?;
+        if weights_len < weight_want {
+            return Err(KernelError::BadSize {
+                name: "weighted_sum_rows weights",
+                got: weights_len,
+                want: weight_want,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The checks every `gemm_gather` has to pass, shared by both backends so that
 /// the device refuses exactly what the CPU reference refuses.
 ///
@@ -1193,7 +1331,8 @@ pub(crate) fn gemm_gather_layout(
     cols: usize,
     count: usize,
     starts: &[u32],
-    tokens: &[u32],
+    x_rows: &[u32],
+    y_rows: &[u32],
     x_len: usize,
     y_len: usize,
 ) -> Result<usize, KernelError> {
@@ -1261,46 +1400,52 @@ pub(crate) fn gemm_gather_layout(
         }
     }
     let used = starts[count] as usize;
-    if used > tokens.len() {
-        return Err(KernelError::BadSize {
-            name: "gemm_gather tokens",
-            got: tokens.len(),
-            want: used,
-        });
-    }
-
-    // The buffers have to reach the largest token of the groups, so a token
-    // index that names a row of `x` or `y` that is not there is refused here
-    // rather than read by a kernel.
-    let largest = tokens[..used].iter().copied().max().unwrap_or(0) as usize;
-    let reach = largest
-        .checked_add(1)
-        .ok_or_else(|| KernelError::Backend("gemm_gather: the token count overflows".into()))?;
-    let x_want = reach
-        .checked_mul(cols)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| {
-            KernelError::Backend("gemm_gather: the activation size does not fit in a usize".into())
-        })?;
-    if x_len < x_want {
-        return Err(KernelError::BadSize {
-            name: "gemm_gather x",
-            got: x_len,
-            want: x_want,
-        });
-    }
-    let y_want = reach
-        .checked_mul(rows)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| {
-            KernelError::Backend("gemm_gather: the answer size does not fit in a usize".into())
-        })?;
-    if y_len < y_want {
-        return Err(KernelError::BadSize {
-            name: "gemm_gather y",
-            got: y_len,
-            want: y_want,
-        });
+    for (name, list) in [("x rows", x_rows), ("y rows", y_rows)] {
+        if used > list.len() {
+            return Err(KernelError::BadSize {
+                name: "gemm_gather tokens",
+                got: list.len(),
+                want: used,
+            });
+        }
+        // The buffers have to reach the largest row the groups name, so a row
+        // index that names a row of `x` or `y` that is not there is refused
+        // here rather than read by a kernel.
+        let largest = list[..used].iter().copied().max().unwrap_or(0) as usize;
+        let reach = largest
+            .checked_add(1)
+            .ok_or_else(|| KernelError::Backend("gemm_gather: the token count overflows".into()))?;
+        let want = if name == "x rows" {
+            reach
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| {
+                    KernelError::Backend(
+                        "gemm_gather: the activation size does not fit in a usize".into(),
+                    )
+                })?
+        } else {
+            reach
+                .checked_mul(rows)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| {
+                    KernelError::Backend(
+                        "gemm_gather: the answer size does not fit in a usize".into(),
+                    )
+                })?
+        };
+        let got = if name == "x rows" { x_len } else { y_len };
+        if got < want {
+            return Err(KernelError::BadSize {
+                name: if name == "x rows" {
+                    "gemm_gather x"
+                } else {
+                    "gemm_gather y"
+                },
+                got,
+                want,
+            });
+        }
     }
     Ok(matrix_bytes)
 }

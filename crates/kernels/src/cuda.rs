@@ -12,8 +12,9 @@ use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
 
 use crate::{
-    download_site, gemm_gather_layout, gemm_layout, gemv_at_layout, Backend, BackendStats,
-    DownloadSite, KernelError, KvDType, RopeParams, GEMM_MAX_BATCH, UNLABELLED_SITE,
+    download_site, gemm_gather_layout, gemm_layout, gemv_at_layout, weighted_sum_rows_layout,
+    Backend, BackendStats, DownloadSite, KernelError, KvDType, RopeParams, GEMM_MAX_BATCH,
+    UNLABELLED_SITE,
 };
 
 /// Every kernel this backend can launch. The list grows as kernels are added;
@@ -141,6 +142,7 @@ const KERNEL_NAMES: &[&str] = &[
     "gdn_gate_beta",
     "sigmoid_scale",
     "sigmoid_scale_rows",
+    "weighted_sum_rows",
     "attention_cells_f32",
 ];
 
@@ -1221,8 +1223,8 @@ impl Backend for CudaBackend {
     /// The gathered batched form: `count` matrices against the tokens routed
     /// to them, in one launch.
     ///
-    /// The three lists are copied into one buffer that is kept between calls,
-    /// so the device allocator is not asked for memory three times a layer. An
+    /// The lists are copied into one buffer that is kept between calls, so the
+    /// device allocator is not asked for memory three times a layer. An
     /// allocation made while the stream is recording becomes part of the
     /// recording, so a caller that records a gathered batched product asks for
     /// the buffer first, through [`Backend::reserve_gemm_gather`].
@@ -1240,152 +1242,32 @@ impl Backend for CudaBackend {
         x: &CudaBuf,
         y: &mut CudaBuf,
     ) -> Result<(), KernelError> {
-        if count == 0 || rows == 0 || cols == 0 || tokens.is_empty() {
-            return Ok(());
-        }
-        gemm_gather_layout(
-            ty,
-            w.data.len(),
-            offsets,
-            rows,
-            cols,
-            count,
-            starts,
-            tokens,
-            x.data.len(),
-            y.data.len(),
-        )?;
-
-        let used = starts[count] as usize;
-        let offsets_bytes = count * 8;
-        let starts_bytes = (count + 1) * 4;
-        let tokens_bytes = used * 4;
-        let total = offsets_bytes + starts_bytes + tokens_bytes;
-
-        let mut guard = self.gather_batch_scratch.lock().map_err(|_| {
-            KernelError::Backend("gemm_gather: the scratch lock is poisoned".into())
-        })?;
-        if guard.as_ref().is_none_or(|b| b.len() < total) {
-            let status = self
-                .stream
-                .capture_status()
-                .map_err(|e| KernelError::Backend(format!("gemm_gather: capture status: {e}")))?;
-            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
-                return Err(KernelError::Backend(format!(
-                    "gemm_gather: the buffer for {count} matrices and {used} tokens does not exist \
-                     and cannot be allocated while the stream is recording; ask for it with \
-                     reserve_gemm_gather before the recording starts"
-                )));
-            }
-            *guard = Some(self.alloc_bytes(total)?);
-        }
-        let scratch = guard.as_mut().ok_or_else(|| {
-            KernelError::Backend("gemm_gather: the scratch buffer is missing".into())
-        })?;
-
-        // The copies read the memory of the caller's lists, not a copy of them:
-        // a sequence of launches that was recorded once reads these bytes again
-        // when it replays, and the caller is the one that keeps them alive and
-        // writes the groups of the next chunk into them. A copy made here would
-        // be released when this call returns, and the recording would read
-        // memory that has been freed.
-        //
-        // SAFETY: the three lists are plain integers, which have no padding and
-        // no invalid bit patterns, so the bytes that follow the first element
-        // are exactly the bytes the kernel reads, in the order it reads them on
-        // a little-endian target; the slices are only read, never written.
-        let raw_offsets: &[u8] =
-            unsafe { std::slice::from_raw_parts(offsets.as_ptr().cast(), offsets_bytes) };
-        let raw_starts: &[u8] =
-            unsafe { std::slice::from_raw_parts(starts.as_ptr().cast(), starts_bytes) };
-        let raw_tokens: &[u8] =
-            unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast(), tokens_bytes) };
-        {
-            let mut view = scratch
-                .data
-                .try_slice_mut(0..offsets_bytes)
-                .ok_or_else(|| {
-                    KernelError::Backend("gemm_gather: the offset window is missing".into())
-                })?;
-            self.stream
-                .memcpy_htod(raw_offsets, &mut view)
-                .map_err(|e| KernelError::Backend(format!("gemm_gather offsets: {e}")))?;
-        }
-        {
-            let mut view = scratch
-                .data
-                .try_slice_mut(offsets_bytes..offsets_bytes + starts_bytes)
-                .ok_or_else(|| {
-                    KernelError::Backend("gemm_gather: the start window is missing".into())
-                })?;
-            self.stream
-                .memcpy_htod(raw_starts, &mut view)
-                .map_err(|e| KernelError::Backend(format!("gemm_gather starts: {e}")))?;
-        }
-        {
-            let mut view = scratch
-                .data
-                .try_slice_mut(offsets_bytes + starts_bytes..total)
-                .ok_or_else(|| {
-                    KernelError::Backend("gemm_gather: the token window is missing".into())
-                })?;
-            self.stream
-                .memcpy_htod(raw_tokens, &mut view)
-                .map_err(|e| KernelError::Backend(format!("gemm_gather tokens: {e}")))?;
-        }
-
-        let scratch = guard.as_ref().ok_or_else(|| {
-            KernelError::Backend("gemm_gather: the scratch buffer is missing".into())
-        })?;
-        let offsets_view = scratch.data.try_slice(0..offsets_bytes).ok_or_else(|| {
-            KernelError::Backend("gemm_gather: the offset window is missing".into())
-        })?;
-        let starts_view = scratch
-            .data
-            .try_slice(offsets_bytes..offsets_bytes + starts_bytes)
-            .ok_or_else(|| {
-                KernelError::Backend("gemm_gather: the start window is missing".into())
-            })?;
-        let tokens_view = scratch
-            .data
-            .try_slice(offsets_bytes + starts_bytes..total)
-            .ok_or_else(|| {
-                KernelError::Backend("gemm_gather: the token window is missing".into())
-            })?;
-
-        let name = gemm_gather_kernel(ty);
-        let rows_u32 = as_u32(rows, "gemm_gather rows")?;
-        let cols_u32 = as_u32(cols, "gemm_gather cols")?;
-        let count_u32 = as_u32(count, "gemm_gather count")?;
-        let rows_per_block = GEMV_THREADS / 32;
-        let cfg = LaunchConfig {
-            grid_dim: (rows_u32.div_ceil(rows_per_block).max(1), count_u32, 1),
-            block_dim: (GEMV_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let f = self.func(name)?;
-        let mut builder = self.stream.launch_builder(f);
-        builder.arg(&w.data);
-        builder.arg(&offsets_view);
-        builder.arg(&starts_view);
-        builder.arg(&tokens_view);
-        builder.arg(&x.data);
-        builder.arg(&mut y.data);
-        builder.arg(&rows_u32);
-        builder.arg(&cols_u32);
-        builder.arg(&count_u32);
-        // SAFETY: the host checked that every matrix lies inside `w` on a block
-        // boundary, that the groups are in order and inside `tokens`, and that
-        // `x` and `y` reach the largest token of the groups; the kernel reads
-        // the `count` offsets, the `count + 1` starts and the `used` tokens it
-        // was handed, and writes `rows` floats per token of those groups.
-        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
-            KernelError::Backend(format!(
-                "launch {name} rows={rows} cols={cols} count={count} tokens={used}: {e}"
-            ))
-        })
+        self.gather_pairs(
+            ty, w, offsets, rows, cols, count, starts, tokens, tokens, x, y,
+        )
     }
 
+    /// The same product with the row of the activation and the row of the
+    /// answer named apart, in one launch over the same kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_gather_pairs(
+        &self,
+        ty: GgmlType,
+        w: &CudaBuf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        starts: &[u32],
+        x_rows: &[u32],
+        y_rows: &[u32],
+        x: &CudaBuf,
+        y: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        self.gather_pairs(
+            ty, w, offsets, rows, cols, count, starts, x_rows, y_rows, x, y,
+        )
+    }
     fn weighted_sum(
         &self,
         inputs: &CudaBuf,
@@ -1415,6 +1297,87 @@ impl Backend for CudaBackend {
         // the weights `count` floats and the output `len` floats.
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!("launch weighted_sum len={len} count={count}: {e}"))
+        })
+    }
+
+    /// The sum of every row of a window in one launch: one thread per element
+    /// of the answer, which walks the lists its row owns in the order of
+    /// [`Self::weighted_sum`].
+    #[allow(clippy::too_many_arguments)]
+    fn weighted_sum_rows(
+        &self,
+        inputs: &CudaBuf,
+        weights: &CudaBuf,
+        first: &[u32],
+        counts: &[u32],
+        first_of: &mut CudaBuf,
+        count_of: &mut CudaBuf,
+        rows: usize,
+        len: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if len == 0 || rows == 0 {
+            return Ok(());
+        }
+        weighted_sum_rows_layout(
+            inputs.data.len(),
+            weights.data.len(),
+            first,
+            counts,
+            rows,
+            len,
+            out.data.len(),
+        )?;
+        need(first_of, "weighted_sum_rows first_of", rows * 4)?;
+        need(count_of, "weighted_sum_rows count_of", rows * 4)?;
+        {
+            let mut view = first_of
+                .data
+                .try_slice_mut(0..rows * 4)
+                .ok_or_else(|| KernelError::Backend("weighted_sum_rows: no first window".into()))?;
+            // SAFETY: `first` holds at least `rows` u32 values, which have no
+            // padding and no invalid bit patterns, so these are exactly the
+            // bytes the kernel reads on a little-endian target.
+            let raw: &[u8] = unsafe { std::slice::from_raw_parts(first.as_ptr().cast(), rows * 4) };
+            self.stream
+                .memcpy_htod(raw, &mut view)
+                .map_err(|e| KernelError::Backend(format!("weighted_sum_rows first: {e}")))?;
+        }
+        {
+            let mut view = count_of
+                .data
+                .try_slice_mut(0..rows * 4)
+                .ok_or_else(|| KernelError::Backend("weighted_sum_rows: no count window".into()))?;
+            // SAFETY: as above, for `counts`.
+            let raw: &[u8] =
+                unsafe { std::slice::from_raw_parts(counts.as_ptr().cast(), rows * 4) };
+            self.stream
+                .memcpy_htod(raw, &mut view)
+                .map_err(|e| KernelError::Backend(format!("weighted_sum_rows counts: {e}")))?;
+        }
+
+        let f = self.func("weighted_sum_rows")?;
+        let rows_u32 = as_u32(rows, "weighted_sum_rows rows")?;
+        let len_u32 = as_u32(len, "weighted_sum_rows len")?;
+        let total = as_u32(rows * len, "weighted_sum_rows elements")?;
+        let cfg = elementwise_launch_config(total);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&inputs.data);
+        builder.arg(&weights.data);
+        builder.arg(&first_of.data);
+        builder.arg(&count_of.data);
+        builder.arg(&mut out.data);
+        builder.arg(&rows_u32);
+        builder.arg(&len_u32);
+        // SAFETY: the host checked that every list a row owns lies inside the
+        // inputs and the weights, that the two lists hold `rows` elements each
+        // and that the answer holds `rows * len` floats; a thread reads the
+        // lists of its own row and writes the element of its own row that no
+        // other thread writes.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch weighted_sum_rows rows={rows} len={len}: {e}"
+            ))
         })
     }
 
@@ -2934,7 +2897,8 @@ impl Backend for CudaBackend {
         let total = count
             .checked_mul(8)
             .and_then(|n| n.checked_add((count + 1).checked_mul(4)?))
-            .and_then(|n| n.checked_add(tokens.checked_mul(4)?))
+            // The two row lists of the kernel are copied one after the other.
+            .and_then(|n| n.checked_add(tokens.checked_mul(8)?))
             .ok_or_else(|| {
                 KernelError::Backend("reserve_gemm_gather: the buffer size overflows".into())
             })?;
@@ -3419,5 +3383,164 @@ mod tests {
             needs_snapshot(1, 3, 1, 0, 4),
             "a source that starts inside the destination"
         );
+    }
+}
+
+impl CudaBackend {
+    /// The gathered batched product, with the two row lists the kernel reads.
+    ///
+    /// The four lists are copied into one buffer that is kept between calls, so
+    /// the device allocator is not asked for memory four times a layer. An
+    /// allocation made while the stream is recording becomes part of the
+    /// recording, so a caller that records a gathered batched product asks for
+    /// the buffer first, through [`Backend::reserve_gemm_gather`].
+    #[allow(clippy::too_many_arguments)]
+    fn gather_pairs(
+        &self,
+        ty: GgmlType,
+        w: &CudaBuf,
+        offsets: &[u64],
+        rows: usize,
+        cols: usize,
+        count: usize,
+        starts: &[u32],
+        x_rows: &[u32],
+        y_rows: &[u32],
+        x: &CudaBuf,
+        y: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if count == 0 || rows == 0 || cols == 0 || x_rows.is_empty() || y_rows.is_empty() {
+            return Ok(());
+        }
+        gemm_gather_layout(
+            ty,
+            w.data.len(),
+            offsets,
+            rows,
+            cols,
+            count,
+            starts,
+            x_rows,
+            y_rows,
+            x.data.len(),
+            y.data.len(),
+        )?;
+
+        let used = starts[count] as usize;
+        let offsets_bytes = count * 8;
+        let starts_bytes = (count + 1) * 4;
+        let tokens_bytes = used * 4;
+        let x_rows_at = offsets_bytes + starts_bytes;
+        let y_rows_at = x_rows_at + tokens_bytes;
+        let total = y_rows_at + tokens_bytes;
+
+        let mut guard = self.gather_batch_scratch.lock().map_err(|_| {
+            KernelError::Backend("gemm_gather: the scratch lock is poisoned".into())
+        })?;
+        if guard.as_ref().is_none_or(|b| b.len() < total) {
+            let status = self
+                .stream
+                .capture_status()
+                .map_err(|e| KernelError::Backend(format!("gemm_gather: capture status: {e}")))?;
+            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(KernelError::Backend(format!(
+                    "gemm_gather: the buffer for {count} matrices and {used} tokens does not \
+                     exist and cannot be allocated while the stream is recording; ask for it \
+                     with reserve_gemm_gather before the recording starts"
+                )));
+            }
+            *guard = Some(self.alloc_bytes(total)?);
+        }
+        let scratch = guard.as_mut().ok_or_else(|| {
+            KernelError::Backend("gemm_gather: the scratch buffer is missing".into())
+        })?;
+
+        // The copies read the memory of the caller's lists, not a copy of them:
+        // a sequence of launches that was recorded once reads these bytes again
+        // when it replays, and the caller is the one that keeps them alive and
+        // writes the groups of the next chunk into them. A copy made here would
+        // be released when this call returns, and the recording would read
+        // memory that has been freed.
+        //
+        // SAFETY: the four lists are plain integers, which have no padding and
+        // no invalid bit patterns, so the bytes that follow the first element
+        // are exactly the bytes the kernel reads, in the order it reads them on
+        // a little-endian target; the slices are only read, never written.
+        let lists: [(*const u8, usize, usize, &str); 4] = [
+            (offsets.as_ptr().cast(), 0, offsets_bytes, "offsets"),
+            (
+                starts.as_ptr().cast(),
+                offsets_bytes,
+                starts_bytes,
+                "starts",
+            ),
+            (x_rows.as_ptr().cast(), x_rows_at, tokens_bytes, "x rows"),
+            (y_rows.as_ptr().cast(), y_rows_at, tokens_bytes, "y rows"),
+        ];
+        for (ptr, at, bytes, what) in lists {
+            let raw: &[u8] = unsafe { std::slice::from_raw_parts(ptr, bytes) };
+            let mut view = scratch.data.try_slice_mut(at..at + bytes).ok_or_else(|| {
+                KernelError::Backend(format!("gemm_gather: the {what} window is missing"))
+            })?;
+            self.stream
+                .memcpy_htod(raw, &mut view)
+                .map_err(|e| KernelError::Backend(format!("gemm_gather {what}: {e}")))?;
+        }
+
+        let scratch = guard.as_ref().ok_or_else(|| {
+            KernelError::Backend("gemm_gather: the scratch buffer is missing".into())
+        })?;
+        let offsets_view = scratch.data.try_slice(0..offsets_bytes).ok_or_else(|| {
+            KernelError::Backend("gemm_gather: the offset window is missing".into())
+        })?;
+        let starts_view = scratch
+            .data
+            .try_slice(offsets_bytes..x_rows_at)
+            .ok_or_else(|| {
+                KernelError::Backend("gemm_gather: the start window is missing".into())
+            })?;
+        let x_rows_view = scratch
+            .data
+            .try_slice(x_rows_at..y_rows_at)
+            .ok_or_else(|| {
+                KernelError::Backend("gemm_gather: the x row window is missing".into())
+            })?;
+        let y_rows_view = scratch.data.try_slice(y_rows_at..total).ok_or_else(|| {
+            KernelError::Backend("gemm_gather: the y row window is missing".into())
+        })?;
+
+        let name = gemm_gather_kernel(ty);
+        let rows_u32 = as_u32(rows, "gemm_gather rows")?;
+        let cols_u32 = as_u32(cols, "gemm_gather cols")?;
+        let count_u32 = as_u32(count, "gemm_gather count")?;
+        let rows_per_block = GEMV_THREADS / 32;
+        let cfg = LaunchConfig {
+            grid_dim: (rows_u32.div_ceil(rows_per_block).max(1), count_u32, 1),
+            block_dim: (GEMV_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let f = self.func(name)?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&w.data);
+        builder.arg(&offsets_view);
+        builder.arg(&starts_view);
+        builder.arg(&x_rows_view);
+        builder.arg(&y_rows_view);
+        builder.arg(&x.data);
+        builder.arg(&mut y.data);
+        builder.arg(&rows_u32);
+        builder.arg(&cols_u32);
+        builder.arg(&count_u32);
+        // SAFETY: the host checked that every matrix lies inside `w` on a block
+        // boundary, that the groups are in order and inside both row lists, and
+        // that `x` and `y` reach the largest row the groups name; the kernel
+        // reads the `count` offsets, the `count + 1` starts and the `used` rows
+        // of each list it was handed, and writes `rows` floats per row of those
+        // groups.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch {name} rows={rows} cols={cols} count={count} tokens={used}: {e}"
+            ))
+        })
     }
 }

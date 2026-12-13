@@ -555,8 +555,10 @@ extern "C" __global__ void gemm_bf16(
     }
 }
 
-// The gathered batched form: y[t * rows + r] = W_e[r] . x[t * cols ..] for
-// every token `t` that is routed to matrix `e`.
+// The gathered batched form: y[yt * rows + r] = W_e[r] . x[xt * cols ..] for
+// every pair of a matrix `e` and a token routed to it, where `xt` and `yt` are
+// the two lists of the pair: the row of the activation it reads and the row of
+// the answer it writes.
 //
 // This is the shape a prompt has inside a mixture-of-experts layer. A gathered
 // GEMV multiplies one matrix by one vector, so a prompt of N tokens reads the
@@ -565,6 +567,12 @@ extern "C" __global__ void gemm_bf16(
 // for the whole group. The group is walked in slices of at most
 // BARRACUDA_GEMM_MAX_BATCH tokens, so a matrix with more tokens than that is
 // read once per slice.
+//
+// The two lists are the same list when a pair reads the row it writes, which
+// is what a caller that keeps one row per pair asks for, and they are different
+// lists when a pair reads the activation of its token and writes a row of its
+// own: a token that uses two experts is then one row of `x` and two rows of
+// `y`, and no copy of the activation is needed to say so.
 //
 // The grid is two-dimensional: blockIdx.y names the matrix and blockIdx.x
 // walks the rows, so a matrix with no tokens costs one block that returns at
@@ -591,7 +599,8 @@ extern "C" __global__ void NAME(                                               \
     const unsigned char* __restrict__ w,                                       \
     const unsigned long long* __restrict__ offsets,                            \
     const unsigned int* __restrict__ starts,                                   \
-    const unsigned int* __restrict__ tokens,                                   \
+    const unsigned int* __restrict__ xtokens,                                  \
+    const unsigned int* __restrict__ ytokens,                                  \
     const float* __restrict__ x,                                               \
     float* __restrict__ y,                                                     \
     unsigned int rows,                                                         \
@@ -613,12 +622,14 @@ extern "C" __global__ void NAME(                                               \
          chunk += (unsigned int)BARRACUDA_GEMM_MAX_BATCH) {                    \
         const unsigned int n = barracuda_gemm_batch(end_token - chunk);        \
         unsigned int tok[BARRACUDA_GEMM_MAX_BATCH];                            \
+        unsigned int ytok[BARRACUDA_GEMM_MAX_BATCH];                           \
         float acc[BARRACUDA_GEMM_MAX_BATCH];                                   \
         float part[BARRACUDA_GEMM_MAX_BATCH];                                  \
         for (unsigned int b = 0; b < BARRACUDA_GEMM_MAX_BATCH; ++b) {          \
             acc[b] = 0.0f;                                                     \
             part[b] = 0.0f;                                                    \
-            tok[b] = (b < n) ? tokens[chunk + b] : 0u;                         \
+            tok[b] = (b < n) ? xtokens[chunk + b] : 0u;                        \
+            ytok[b] = (b < n) ? ytokens[chunk + b] : 0u;                       \
         }                                                                      \
         if (FLAT) {                                                            \
             const unsigned char* row_weights =                                 \
@@ -684,7 +695,7 @@ extern "C" __global__ void NAME(                                               \
             if (b < n) {                                                       \
                 const float sum = barracuda_warp_sum(acc[b]);                  \
                 if (lane == 0) {                                               \
-                    y[(size_t)tok[b] * rows + row] = sum;                      \
+                    y[(size_t)ytok[b] * rows + row] = sum;                     \
                 }                                                              \
             }                                                                  \
         }                                                                      \

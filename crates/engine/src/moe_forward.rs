@@ -734,8 +734,6 @@ pub(crate) fn moe_shared_window<B: Backend>(
 /// one row per pair of a token and an expert rather than one row per expert of
 /// a single token.
 pub(crate) struct WindowMoeScratch<B: Backend> {
-    /// The activation of every pair: the activation of its token, copied.
-    pub pair_x: B::Buf,
     /// The gate projection of every pair.
     pub gate: B::Buf,
     /// The up projection of every pair.
@@ -746,6 +744,12 @@ pub(crate) struct WindowMoeScratch<B: Backend> {
     pub down: B::Buf,
     /// The routing weight of every pair, in the order of the slots.
     pub weights: B::Buf,
+    /// For every pair, grouped by expert, the token whose activation it reads.
+    pub token_rows: Vec<u32>,
+    /// For every token of the window, the first pair it owns.
+    pub first_of: B::Buf,
+    /// For every token of the window, how many pairs it owns.
+    pub count_of: B::Buf,
     /// The gate of the shared expert for every token of the window.
     pub shared_scalars: B::Buf,
     /// The gate projection of the shared expert for every token.
@@ -758,16 +762,6 @@ pub(crate) struct WindowMoeScratch<B: Backend> {
     pub shared_down: B::Buf,
     /// What the shared expert wrote for every token, scaled by its own gate.
     pub shared_out: B::Buf,
-    /// The down projections of the pairs of one token, and their weights, and
-    /// the answer of that token.
-    ///
-    /// The weighted sum reads a list from the start of a buffer, so the pairs
-    /// of a token are gathered into one before it runs.
-    pub one_down: B::Buf,
-    pub one_weights: B::Buf,
-    pub one_out: B::Buf,
-    /// Zeros, for a token that routed nowhere.
-    pub zero: B::Buf,
     /// Where the gate projection of every expert of the window lies in the slab.
     pub gate_offsets: Vec<u64>,
     /// Where the up projection of every expert of the window lies in the slab.
@@ -788,25 +782,22 @@ impl<B: Backend> WindowMoeScratch<B> {
         let hidden = shape.hidden.max(1);
         let pairs = tokens.max(1).saturating_mul(used);
         let shared = shape.shared_width.max(1);
-        let mut zero = backend.alloc(hidden * 4)?;
-        backend.upload(&mut zero, &f32_bytes(&vec![0.0f32; hidden]))?;
+        let rows = tokens.max(1);
         Ok(WindowMoeScratch {
-            pair_x: backend.alloc(pairs * hidden * 4)?,
             gate: backend.alloc(pairs * width * 4)?,
             up: backend.alloc(pairs * width * 4)?,
             tmp: backend.alloc(pairs * width * 4)?,
             down: backend.alloc(pairs * hidden * 4)?,
             weights: backend.alloc(pairs * 4)?,
-            shared_scalars: backend.alloc(tokens.max(1) * 4)?,
-            shared_gate: backend.alloc(tokens.max(1) * shared.max(1) * 4)?,
-            shared_up: backend.alloc(tokens.max(1) * shared.max(1) * 4)?,
-            shared_tmp: backend.alloc(tokens.max(1) * shared.max(1) * 4)?,
-            shared_down: backend.alloc(tokens.max(1) * hidden * 4)?,
-            shared_out: backend.alloc(tokens.max(1) * hidden * 4)?,
-            one_down: backend.alloc(used * hidden * 4)?,
-            one_weights: backend.alloc(used * 4)?,
-            one_out: backend.alloc(hidden * 4)?,
-            zero,
+            token_rows: vec![0u32; pairs],
+            first_of: backend.alloc(rows * 4)?,
+            count_of: backend.alloc(rows * 4)?,
+            shared_scalars: backend.alloc(rows * 4)?,
+            shared_gate: backend.alloc(rows * shared * 4)?,
+            shared_up: backend.alloc(rows * shared * 4)?,
+            shared_tmp: backend.alloc(rows * shared * 4)?,
+            shared_down: backend.alloc(rows * hidden * 4)?,
+            shared_out: backend.alloc(rows * hidden * 4)?,
             gate_offsets: vec![0u64; pairs],
             up_offsets: vec![0u64; pairs],
             down_offsets: vec![0u64; pairs],
@@ -959,15 +950,23 @@ pub(crate) fn moe_window_compute<B: Backend>(
         EngineError::MissingTensor("the slab of the experts is not there".to_string())
     })?;
 
-    // The activation of a pair is the activation of its token, and a token
-    // that uses several experts has one row per expert.
-    for (slot, token) in pairs.token_of.iter().enumerate() {
-        backend.copy_range(x, *token as usize * h, &mut scratch.pair_x, slot * h, h)?;
-    }
-
     let count = pairs.experts.len();
     let used = pairs.token_of.len();
-    backend.gemm_gather(
+
+    // A pair reads the activation of its token and writes a row of its own, so
+    // the two row lists are different: the activation is not copied into a row
+    // per pair, and the token that uses two experts is one row of `x` and two
+    // rows of `y`. The gate and the up projection read the activation of the
+    // token; the down projection reads the SwiGLU of the pair, whose rows are
+    // the slots.
+    scratch.token_rows.clear();
+    scratch.token_rows.extend(
+        pairs
+            .slots
+            .iter()
+            .map(|slot| pairs.token_of[*slot as usize]),
+    );
+    backend.gemm_gather_pairs(
         gate_meta.ty,
         slab,
         &scratch.gate_offsets[..count],
@@ -975,11 +974,12 @@ pub(crate) fn moe_window_compute<B: Backend>(
         h,
         count,
         &pairs.starts,
+        &scratch.token_rows,
         &pairs.slots,
-        &scratch.pair_x,
+        x,
         &mut scratch.gate,
     )?;
-    backend.gemm_gather(
+    backend.gemm_gather_pairs(
         up_meta.ty,
         slab,
         &scratch.up_offsets[..count],
@@ -987,8 +987,9 @@ pub(crate) fn moe_window_compute<B: Backend>(
         h,
         count,
         &pairs.starts,
+        &scratch.token_rows,
         &pairs.slots,
-        &scratch.pair_x,
+        x,
         &mut scratch.up,
     )?;
     backend.silu_mul(
@@ -997,7 +998,7 @@ pub(crate) fn moe_window_compute<B: Backend>(
         used * shape.width,
         &mut scratch.tmp,
     )?;
-    backend.gemm_gather(
+    backend.gemm_gather_pairs(
         down_meta.ty,
         slab,
         &scratch.down_offsets[..count],
@@ -1006,28 +1007,25 @@ pub(crate) fn moe_window_compute<B: Backend>(
         count,
         &pairs.starts,
         &pairs.slots,
+        &pairs.slots,
         &scratch.tmp,
         &mut scratch.down,
     )?;
 
-    // The answer of a token is the weighted sum of the pairs of that token.
-    for token in 0..tokens {
-        let first = pairs.first_of[token] as usize;
-        let n = pairs.count_of[token] as usize;
-        if n == 0 {
-            backend.copy_range(&scratch.zero, 0, out, token * h, h)?;
-            continue;
-        }
-        backend.copy_range(&scratch.down, first * h, &mut scratch.one_down, 0, n * h)?;
-        backend.copy_range(&scratch.weights, first, &mut scratch.one_weights, 0, n)?;
-        backend.weighted_sum(
-            &scratch.one_down,
-            &scratch.one_weights,
-            h,
-            n,
-            &mut scratch.one_out,
-        )?;
-        backend.copy_range(&scratch.one_out, 0, out, token * h, h)?;
-    }
+    // The answer of a token is the weighted sum of the pairs of that token, and
+    // the whole window is one launch: the lists a token owns are named on the
+    // host and copied by the kernel call, so nothing is gathered for a token
+    // before it is summed.
+    backend.weighted_sum_rows(
+        &scratch.down,
+        &scratch.weights,
+        &pairs.first_of,
+        &pairs.count_of,
+        &mut scratch.first_of,
+        &mut scratch.count_of,
+        tokens,
+        h,
+        out,
+    )?;
     Ok(())
 }

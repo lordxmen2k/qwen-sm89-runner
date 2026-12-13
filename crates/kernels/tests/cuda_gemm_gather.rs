@@ -464,3 +464,79 @@ fn an_empty_gemm_gather_launches_nothing() {
 
     assert_eq!(after, before, "an empty request launched a kernel");
 }
+
+/// The pairs form on the card: a pair reads the row of the activation it is
+/// given and writes the row of the answer it is given, so a row of the answer
+/// is the gathered GEMV of the matrix of its pair and the vector of its pair,
+/// to the last bit, and no copy of the activation stands between them.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_pair_reads_one_row_and_writes_another_to_the_last_bit() {
+    let g = CudaBackend::new().unwrap();
+    let (rows, cols, batch) = (33usize, 512usize, 4usize);
+    let ty = GgmlType::Q4K;
+    let (w, offsets) = matrices(ty, rows, cols, 3, &[0, 2], 41);
+
+    let mut state = 42u64;
+    let x: Vec<f32> = (0..batch * cols)
+        .map(|_| (xorshift(&mut state) >> 40) as f32 / ((1u64 << 24) as f32) - 0.5)
+        .collect();
+
+    // Four pairs over three matrices. Pair 0 reads token 0 and writes row 0,
+    // pair 1 reads token 0 and writes row 1, pair 2 reads token 2 and writes
+    // row 2, pair 3 reads token 1 and writes row 3. Matrix 0 owns pairs 0 and
+    // 2, matrix 1 owns pair 1 and matrix 2 owns pair 3.
+    let matrix_of = [0usize, 1, 0, 2];
+    let x_row = [0u32, 0, 2, 1];
+    let y_row = [0u32, 1, 2, 3];
+    let order = [0usize, 2, 1, 3];
+    let starts = [0u32, 2, 3, 4];
+    let x_rows: Vec<u32> = order.iter().map(|p| x_row[*p]).collect();
+    let y_rows: Vec<u32> = order.iter().map(|p| y_row[*p]).collect();
+
+    let wb = g.upload_bytes(&w).unwrap();
+    let xb = g.upload_bytes(&f32_bytes(&x)).unwrap();
+    let mut yb = g.alloc_bytes(4 * rows * 4).unwrap();
+    g.gemm_gather_pairs(
+        ty, &wb, &offsets, rows, cols, 3, &starts, &x_rows, &y_rows, &xb, &mut yb,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    let mut raw = vec![0u8; 4 * rows * 4];
+    g.download_bytes(&yb, &mut raw).unwrap();
+    let got = read_f32(&raw);
+
+    for p in 0..4 {
+        let xr = x_row[p] as usize;
+        let yr = y_row[p] as usize;
+        let row = g
+            .upload_bytes(&f32_bytes(&x[xr * cols..(xr + 1) * cols]))
+            .unwrap();
+        let mut alone = g.alloc_bytes(rows * 4).unwrap();
+        g.gemv_gather(
+            ty,
+            &wb,
+            &[offsets[matrix_of[p]]],
+            rows,
+            cols,
+            1,
+            0,
+            &row,
+            &mut alone,
+        )
+        .unwrap();
+        g.sync_stream().unwrap();
+        let mut raw = vec![0u8; rows * 4];
+        g.download_bytes(&alone, &mut raw).unwrap();
+        let want = read_f32(&raw);
+        for r in 0..rows {
+            assert_eq!(
+                got[yr * rows + r].to_bits(),
+                want[r].to_bits(),
+                "pair {p} row {r}: the window gave {}, the gathered gemv gave {}",
+                got[yr * rows + r],
+                want[r]
+            );
+        }
+    }
+}

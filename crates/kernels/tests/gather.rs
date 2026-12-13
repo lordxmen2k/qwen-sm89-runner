@@ -313,6 +313,93 @@ fn a_weighted_sum_refuses_buffers_that_are_too_small() {
     }
 }
 
+/// Every row of a window is summed on its own, so a row here is the plain
+/// weighted sum of the lists that row owns, to the last bit, and a row that
+/// owns no list is zero.
+#[test]
+fn every_row_of_a_window_is_the_weighted_sum_of_its_own_lists() {
+    let b = CpuRefBackend::new();
+    // Four lists of three values. Row 0 owns lists 0 and 1, row 1 owns none
+    // and row 2 owns lists 2 and 3.
+    let inputs: Vec<f32> = vec![
+        1.0, 2.0, 3.0, //
+        10.0, 20.0, 30.0, //
+        100.0, 200.0, 300.0, //
+        1000.0, 2000.0, 3000.0,
+    ];
+    let weights = [0.5f32, -2.0, 0.25, 4.0];
+    let first = [0u32, 2, 2];
+    let counts = [2u32, 0, 2];
+    let x = f32_buf(&b, &inputs);
+    let w = f32_buf(&b, &weights);
+    let mut first_of = b.alloc(3 * 4).unwrap();
+    let mut count_of = b.alloc(3 * 4).unwrap();
+    let mut out = b.alloc(3 * 3 * 4).unwrap();
+    b.weighted_sum_rows(
+        &x,
+        &w,
+        &first,
+        &counts,
+        &mut first_of,
+        &mut count_of,
+        3,
+        3,
+        &mut out,
+    )
+    .unwrap();
+    let got = read_f32(&b, &out);
+
+    let mut want = Vec::new();
+    for t in 0..3 {
+        let f = first[t] as usize;
+        let n = counts[t] as usize;
+        if n == 0 {
+            want.extend([0.0f32; 3]);
+            continue;
+        }
+        let row_x = f32_buf(&b, &inputs[f * 3..(f + n) * 3]);
+        let row_w = f32_buf(&b, &weights[f..f + n]);
+        let mut row_out = b.alloc(3 * 4).unwrap();
+        b.weighted_sum(&row_x, &row_w, 3, n, &mut row_out).unwrap();
+        want.extend(read_f32(&b, &row_out));
+    }
+
+    assert_eq!(got.len(), want.len(), "the answer holds rows * len floats");
+    for (i, (a, c)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "element {i}: the window gave {a}, the row on its own gave {c}"
+        );
+    }
+}
+
+/// A row that owns a list reaching past the end of the inputs is refused rather
+/// than read past the end of an allocation.
+#[test]
+fn a_row_that_reaches_past_the_lists_is_refused() {
+    let b = CpuRefBackend::new();
+    let x = f32_buf(&b, &[1.0, 2.0, 3.0]);
+    let w = f32_buf(&b, &[1.0]);
+    let mut first_of = b.alloc(4).unwrap();
+    let mut count_of = b.alloc(4).unwrap();
+    let mut out = b.alloc(3 * 4).unwrap();
+    match b.weighted_sum_rows(
+        &x,
+        &w,
+        &[0u32],
+        &[2u32],
+        &mut first_of,
+        &mut count_of,
+        1,
+        3,
+        &mut out,
+    ) {
+        Err(KernelError::BadSize { .. }) => {}
+        other => panic!("expected BadSize for a list past the end, got {other:?}"),
+    }
+}
+
 /// The fused `axpy` still adds: the card computes it in one launch now, and
 /// the CPU reference is the oracle of what it must equal.
 #[test]
