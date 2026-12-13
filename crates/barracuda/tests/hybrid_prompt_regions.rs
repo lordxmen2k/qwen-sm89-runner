@@ -189,6 +189,10 @@ fn the_regions_of_a_prompt_read_in_windows_are_measured() {
         budget_mib * 1024 * 1024,
     )
     .expect("the engine is built");
+    // The window this test measures is the one it was asked for, and not the
+    // one the engine would read by default: a reader who sets the variable
+    // and reads the table has to be measuring what they set.
+    engine.set_prompt_window(window);
     println!("model: {}", path.display());
     println!(
         "tokens: {tokens}, window: {window}, device budget: {budget_mib} MiB, recording: {}",

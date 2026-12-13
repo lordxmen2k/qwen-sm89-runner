@@ -207,11 +207,27 @@ const KV_MIN_ROWS: usize = 256;
 ///
 /// The number is a trade the routing of the model decides: a window reads every
 /// expert its tokens route to once, where a path that reads one token at a time
-/// reads each of them once for every token that chose it. On the 35B, measured
-/// over a prompt of real text, a window of 16 tokens reads 3.10 times fewer
-/// experts and a window of 64 reads 6.86 times fewer. A larger window reads
-/// fewer experts again and answers a stop later.
-pub const PROMPT_WINDOW: usize = 64;
+/// reads each of them once for every token that chose it. A larger window
+/// reads fewer experts again and answers a stop later, because a stop is read
+/// between two windows.
+///
+/// Measured on the 35B on this card, on the prompt of `hybrid_prompt_speed`,
+/// which is synthetic and not text:
+///
+/// | tokens | window | tokens/s | expert reads |
+/// |---|---|---|---|
+/// | 256 | 64 | 109.9 | 10 495 |
+/// | 256 | 128 | 117.5 | 7 001 |
+/// | 256 | 256 | 121.4 | 4 674 |
+/// | 1024 | 64 | 95.9 | 39 396 |
+/// | 1024 | 256 | 107.1 | 15 623 |
+/// | 1024 | 512 | 110.9 | 9 509 |
+///
+/// The curve is still rising at 512 but it is flattening: 64 to 256 is 11.9%
+/// at 1024 tokens and 256 to 512 is 3.5%. 512 is what this engine reads by
+/// default, which is also the batch llama.cpp reads a prompt with by default.
+/// A caller that has to answer a stop sooner asks for a smaller window.
+pub const PROMPT_WINDOW: usize = 512;
 
 /// What a window of tokens and a single token exchange, row by row.
 #[derive(Debug, Clone, Copy)]
