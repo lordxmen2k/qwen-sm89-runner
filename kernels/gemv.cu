@@ -316,21 +316,51 @@ __device__ __forceinline__ unsigned int barracuda_gemm_batch(unsigned int batch)
         : (unsigned int)BARRACUDA_GEMM_MAX_BATCH;
 }
 
-// The rows one warp owns in a batched product.
+// The rows one warp owns in a batched product: one.
 //
 // A warp that owns one row reads the activation of the whole batch once for
-// every row of the weights, so the bytes that cross the bus are the rows of the
-// weights times the size of the activation: a [12288, 2048] weight against 16
-// tokens reads 1.6 GB of activation for the 17 MB of its own weights, and the
-// card runs out of loads long before it runs out of arithmetic. A warp that
-// owns several rows reads the activation once for all of them, and that traffic
-// falls by the number of rows it owns.
+// every row of the weights, so the bytes it asks for are the rows of the weights
+// times the size of the activation: a [12288, 2048] weight against 16 tokens
+// reads 1.6 GB of activation for the 17 MB of its own weights. A warp that owns
+// several rows reads the activation once for all of them, and that traffic falls
+// by the number of rows it owns. That was the reason this kernel used to hold
+// the paths of one, two and four rows behind a switch on an argument.
+//
+// Measured, the switch cost more than the traffic it saved. ptxas gives a
+// function the registers its widest path needs, and the host has always asked
+// for one row, so the four-row path charged the one-row path for accumulators
+// it never used. With the committed kernel as the reference, one row a warp
+// against the same body with the paths taken out, 16 vectors a launch, fastest
+// of seven interleaved rounds, and the answer identical to the last bit in
+// every case:
+//
+// | type   | shape       | committed | paths 2/1 | path 1 | path 1, unroll 2 |
+// |--------|-------------|-----------|-----------|--------|------------------|
+// | q8_0   | 12288x2048  |  0.573 ms |  1.79x    | 0.55x  | 1.73x            |
+// | q8_0   | 2048x4096   |  0.189 ms |  1.43x    | 0.44x  | 1.52x            |
+// | q5_k   | 12288x2048  |  0.562 ms |  1.03x    | 1.28x  | 1.52x            |
+// | q5_k   | 2048x4096   |  0.192 ms |  1.03x    | 1.29x  | 1.49x            |
+// | q6_k   | 12288x2048  |  0.614 ms |  0.99x    | 0.89x  | 1.00x            |
+// | q6_k   | 2048x4096   |  0.201 ms |  0.99x    | 0.85x  | 0.95x            |
+// | iq4_xs | 12288x2048  |  0.467 ms |  1.00x    | 1.28x  | 1.59x            |
+// | iq4_xs | 2048x4096   |  0.158 ms |  1.01x    | 1.24x  | 1.58x            |
+//
+// The registers are what moved: q8_0 goes from 220 to 80 and iq4_xs from 255
+// with 320 bytes of spill to 182 with none.
+//
+// Two things in that table are worth saying plainly. A kernel holding the
+// one-row path alone is slower than the one holding all three, which is the
+// opposite of what the registers predict; the cause is that ptxas does not
+// unroll its loop over the blocks of a row at all, so every iteration waits on
+// the load of its weight block, and `_Pragma("unroll 2")` below is what puts
+// the unrolling back. And q6_k gains nothing either way, so nothing here is
+// claimed for it.
 //
 // The accumulation of a row does not change: a row is still the sum of its
 // blocks, a block is still the sum of the elements its lane owns, in the same
 // order, and the warp reduction is still over the 32 lanes. A row computed here
-// and the same row computed by a warp that owns one row agree to the last bit,
-// which is what keeps a window and a token at a time on the same numbers.
+// and the same row computed by a gemv agree to the last bit, which is what
+// keeps a window and a token at a time on the same numbers.
 #define BARRACUDA_GEMM_BODY(ROWS, ELEM, BLOCK, TYPESIZE)                        \
 {                                                                              \
     const unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;    \
@@ -353,6 +383,12 @@ __device__ __forceinline__ unsigned int barracuda_gemm_batch(unsigned int batch)
                 acc[r][b] = 0.0f;                                              \
             }                                                                  \
         }                                                                      \
+        /* Two blocks of a row a time. Left to itself ptxas does not unroll    \
+           this loop when the function holds one path, and then every          \
+           iteration waits on the load of its own weight block; two blocks a   \
+           time gives it two loads in flight. Four is too many: q8_0 loses     \
+           what two gains. */                                                  \
+        _Pragma("unroll 2")                                                    \
         for (unsigned int i = 0; i < nblocks; ++i) {                           \
             const unsigned int base = i * (BLOCK) + first;                     \
             for (unsigned int r = 0; r < (ROWS); ++r) {                        \
@@ -457,10 +493,10 @@ __device__ __forceinline__ unsigned int barracuda_gemm_batch(unsigned int batch)
 // the guard `b < n` is taken by the whole warp or by none of it, and the warp
 // reduction below always has all 32 lanes.
 //
-// `rows_per_warp` says how many rows a warp owns, and the host picks it from
-// the shape: a weight with many rows gives a warp several of them, and a
-// weight with few rows keeps one warp per row so the card still has work to
-// spread over its multiprocessors.
+// There is no argument saying how many rows a warp owns, because there is only
+// one answer and the switch that used to offer three cost the one it chose
+// 1.5x to 1.8x on the types this model launches most. The note above the body
+// has the measurements.
 #define BARRACUDA_GEMM(NAME, ELEM, BLOCK, TYPESIZE)                            \
 extern "C" __global__ void NAME(                                              \
     const unsigned char* __restrict__ w,                                      \
@@ -468,20 +504,9 @@ extern "C" __global__ void NAME(                                              \
     float* __restrict__ y,                                                    \
     unsigned int rows,                                                        \
     unsigned int cols,                                                        \
-    unsigned int batch,                                                       \
-    unsigned int rows_per_warp)                                               \
+    unsigned int batch)                                                       \
 {                                                                             \
-    switch (rows_per_warp) {                                                  \
-        case 4u:                                                              \
-            BARRACUDA_GEMM_BODY(4, ELEM, BLOCK, TYPESIZE)                     \
-            break;                                                             \
-        case 2u:                                                              \
-            BARRACUDA_GEMM_BODY(2, ELEM, BLOCK, TYPESIZE)                     \
-            break;                                                             \
-        default:                                                              \
-            BARRACUDA_GEMM_BODY(1, ELEM, BLOCK, TYPESIZE)                     \
-            break;                                                             \
-    }                                                                         \
+    BARRACUDA_GEMM_BODY(1, ELEM, BLOCK, TYPESIZE)                             \
 }
 
 BARRACUDA_GEMM(gemm_q4_0, q4_0_elem, 32, 18)
@@ -532,6 +557,15 @@ extern "C" __global__ void gemv_bf16(
 // the rows a warp owns are read for the same activations, exactly as in the
 // quantized form: the accumulation of a row is unchanged, so a row here and the
 // same row of a warp that owns one row agree to the last bit.
+//
+// A warp owns one row, for the reason given above the quantized body. The
+// measured gain here is the largest of any type, because the flat body has no
+// `part` array and the four-row path was almost all of its registers: f32 goes
+// from 161 to 48 and bf16 from 164 to 48, and against the committed kernel the
+// same two shapes run 3.03x and 2.09x for f32 and 2.44x and 1.96x for bf16.
+// The loop below is left to the compiler: unrolling it by two costs f32 30% of
+// that, because a row of a flat type is read in one stride and there is no
+// weight block to wait on.
 #define BARRACUDA_GEMM_FLAT_BODY(ROWS, TYPESIZE, LOAD)                          \
 {                                                                              \
     const unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;    \
@@ -590,20 +624,9 @@ extern "C" __global__ void NAME(                                              \
     float* __restrict__ y,                                                    \
     unsigned int rows,                                                        \
     unsigned int cols,                                                        \
-    unsigned int batch,                                                       \
-    unsigned int rows_per_warp)                                               \
+    unsigned int batch)                                                       \
 {                                                                             \
-    switch (rows_per_warp) {                                                  \
-        case 4u:                                                              \
-            BARRACUDA_GEMM_FLAT_BODY(4, TYPESIZE, LOAD)                       \
-            break;                                                             \
-        case 2u:                                                              \
-            BARRACUDA_GEMM_FLAT_BODY(2, TYPESIZE, LOAD)                       \
-            break;                                                             \
-        default:                                                              \
-            BARRACUDA_GEMM_FLAT_BODY(1, TYPESIZE, LOAD)                       \
-            break;                                                             \
-    }                                                                         \
+    BARRACUDA_GEMM_FLAT_BODY(1, TYPESIZE, LOAD)                               \
 }
 
 __device__ __forceinline__ float barracuda_f32_load(const unsigned char* p, unsigned int c) {

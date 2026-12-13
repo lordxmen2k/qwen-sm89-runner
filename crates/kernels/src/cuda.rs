@@ -742,54 +742,22 @@ fn gemv_launch_config(rows: u32) -> LaunchConfig {
     }
 }
 
-/// The rows one warp of a batched product owns: one, for every shape.
+/// The launch of a batched product of `rows` rows.
 ///
-/// A warp that owns one row reads the activation of the whole batch once for
-/// every row of the weights, so the bytes that cross the bus are the rows of
-/// the weights times the size of the activation. A warp that owns several rows
-/// reads the activation once for all of them, and that traffic falls by the
-/// number of rows it owns. That is worth a great deal when the activation
-/// crosses the bus and nothing here: a launch carries at most
-/// [`GEMM_MAX_BATCH`] vectors, so the activation of the widest projection of
-/// the 35B model is 16 * 2048 floats, 128 KB, which stays in the caches and is
-/// nearly free to read again. What a warp that owns four rows does pay is a
-/// hundred more registers on its accumulators, and the card runs fewer warps
-/// for them.
+/// The kernel gives one warp to each row, exactly as a GEMV does, so this is
+/// the grid of [`gemv_launch_config`].
 ///
-/// Measured on the 35B model on this card, one row a warp was faster on every
-/// shape it launches:
-///
-/// | shape | 4 or 2 rows a warp | 1 row a warp |
-/// |---|---|---|
-/// | qkvz, 12288 x 2048 | 352.9 ms | 271.1 ms |
-/// | the mixer, 8192 x 256 | 135.1 ms | 103.2 ms |
-/// | out, 2048 x 4096 | 122.2 ms | 100.5 ms |
-/// | the shared expert, 2048 x 512 | 108.7 ms | 99.0 ms |
-///
-/// and the whole prompt went from 2.618 s to 2.376 s. The paths of two and
-/// four rows stay in the kernel, for a shape whose activation does not fit in
-/// the caches, which this model has none of. They are not taken out on the
-/// strength of this: a kernel built with the one-row path alone measured
-/// 3.106 s on the same work, which is slower than asking this kernel for one
-/// row, and why is not established.
-///
-/// The choice changes nothing a caller can see: a row is summed in the same
-/// order whatever the warp owns, so the answer of a row does not depend on it.
-fn gemm_rows_per_warp(_rows: usize) -> u32 {
-    1
-}
-
-/// The launch of a batched product of `rows` rows whose warps own
-/// `rows_per_warp` rows each.
-fn gemm_launch_config(rows: u32, rows_per_warp: u32) -> LaunchConfig {
-    let warps = rows.div_ceil(rows_per_warp.max(1)).max(1);
-    let warps_per_block = GEMV_THREADS / 32;
-    let blocks = warps.div_ceil(warps_per_block).max(1);
-    LaunchConfig {
-        grid_dim: (blocks, 1, 1),
-        block_dim: (GEMV_THREADS, 1, 1),
-        shared_mem_bytes: 0,
-    }
+/// It used to take the rows a warp owns as well, and to ask a kernel that held
+/// the paths of one, two and four rows behind a switch. The host always asked
+/// for one, and ptxas gives a function the registers its widest path needs, so
+/// the four-row path charged the one-row path for accumulators it never used:
+/// 220 registers instead of 80 on q8_0, and 255 with 320 bytes of spill on
+/// iq4_xs. Taking the paths out is worth 1.5x to 1.8x on the types this model
+/// launches most and 2x to 3x on the unquantized ones; the table above
+/// `BARRACUDA_GEMM_BODY` in `kernels/gemv.cu` has the per-type numbers, and the
+/// note there says why the one-row kernel needed its loop unrolled to get them.
+fn gemm_launch_config(rows: u32) -> LaunchConfig {
+    gemv_launch_config(rows)
 }
 
 /// The launch of a wide GEMV: the same grid as the generic one, and shared
@@ -1259,9 +1227,7 @@ impl Backend for CudaBackend {
         let name = gemm_kernel(ty);
         let rows_u32 = as_u32(rows, "gemm rows")?;
         let cols_u32 = as_u32(cols, "gemm cols")?;
-        let rows_per_warp = gemm_rows_per_warp(rows);
-        let cfg = gemm_launch_config(rows_u32, rows_per_warp);
-        let rows_per_warp_u32 = as_u32(rows_per_warp as usize, "gemm rows per warp")?;
+        let cfg = gemm_launch_config(rows_u32);
         let x_len = x.data.len();
         let y_len = y.data.len();
         let mut done = 0usize;
@@ -1294,14 +1260,13 @@ impl Backend for CudaBackend {
             builder.arg(&rows_u32);
             builder.arg(&cols_u32);
             builder.arg(&n_u32);
-            builder.arg(&rows_per_warp_u32);
             // SAFETY: the host checked that `w` holds `rows * byte_len(ty, cols)`
             // bytes, that `x` holds `batch * cols` floats and that `y` holds
             // `batch * rows` floats; this launch reads and writes the `n * cols`
             // floats of `x` and the `n * rows` floats of `y` that its views
-            // cover, and nothing else. A warp owns at most `rows_per_warp` rows
-            // and returns when its first row is past `rows`, so no warp reads a
-            // row the weights do not hold.
+            // cover, and nothing else. A warp owns one row and returns when
+            // that row is past `rows`, so no warp reads a row the weights do
+            // not hold.
             unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
                 KernelError::Backend(format!(
                     "launch {name} rows={rows} cols={cols} batch={n} at {done}: {e}"
