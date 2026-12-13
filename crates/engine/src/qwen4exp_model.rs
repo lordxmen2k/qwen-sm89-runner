@@ -216,6 +216,11 @@ enum Exchange {
     Inject,
     /// What a block wrote.
     Block,
+    /// The query, the key, the value and the gate of a gated delta net, as its
+    /// projection leaves them.
+    Qkvz,
+    /// The input of the output projection of a gated delta net.
+    Normed,
 }
 
 /// The buffers a window of tokens is read with.
@@ -234,6 +239,12 @@ struct Window<B: Backend> {
     inject: B::Buf,
     /// What the mixture-of-experts layer writes for every token.
     block: B::Buf,
+    /// The query, the key, the value and the gate of every token of the window,
+    /// as the projection of the layer leaves them: `tokens` rows.
+    qkvz: B::Buf,
+    /// The input of the output projection of a linear layer, for every token of
+    /// the window: `tokens` rows.
+    normed: B::Buf,
     /// One score per expert, for every token of the window.
     router: B::Buf,
     /// The scatter weights of the whole window, and the same after the
@@ -1297,10 +1308,20 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             // The token mixer, which is the part of a layer that still reads one
             // token at a time. What it leaves for every token is the block
             // output, and the window scatters all of it in one launch after.
+            let linear = matches!(layer.attention, Qwen4ExpAttention::Linear { .. });
+            if linear {
+                // The two big projections of a gated delta net, once for the
+                // whole window: 26.2 MB of weights that a token at a time reads
+                // for every token of it.
+                let started = Instant::now();
+                self.linear_window_qkvz(&layer, tokens.len())?;
+                self.mark("attention_linear:qkvz", started);
+            }
             for offset in 0..tokens.len() {
                 self.to_scratch(Exchange::Mixed, offset)?;
                 match &layer.attention {
                     Qwen4ExpAttention::Linear { .. } => {
+                        self.to_scratch(Exchange::Qkvz, offset)?;
                         self.record_or_replay(
                             "attention_linear",
                             layer_slot(i, BLOCK_WINDOW),
@@ -1310,16 +1331,22 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                                     used: 0,
                                 })
                             },
-                            |engine, _| engine.linear_launches(i, &layer),
+                            |engine, _| engine.linear_token_launches(i, &layer),
                         )?;
+                        self.to_window(Exchange::Normed, offset)?;
                     }
                     Qwen4ExpAttention::Full { .. } => {
                         self.timed_host("attention_full", |engine| {
                             engine.attention(i, &layer, start + offset)
                         })?;
+                        self.to_window(Exchange::Block, offset)?;
                     }
                 }
-                self.to_window(Exchange::Block, offset)?;
+            }
+            if linear {
+                let started = Instant::now();
+                self.linear_window_out(&layer, tokens.len())?;
+                self.mark("attention_linear:out", started);
             }
 
             // The scatter of what the token mixer wrote, for the whole window.
@@ -1608,6 +1635,10 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             mixed: self.backend.alloc(tokens * h * 4)?,
             inject: self.backend.alloc(tokens * hc * 4)?,
             block: self.backend.alloc(tokens * h * 4)?,
+            qkvz: self
+                .backend
+                .alloc(tokens * (self.cfg.conv_dim() + self.cfg.value_dim()) * 4)?,
+            normed: self.backend.alloc(tokens * self.cfg.value_dim() * 4)?,
             router: self.backend.alloc(tokens * shape.experts.max(1) * 4)?,
             scatter_weights: self.backend.alloc(tokens * hc * 4)?,
             scatter_scaled: self.backend.alloc(tokens * hc * 4)?,
@@ -1704,6 +1735,21 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 self.backend
                     .copy_range(&self.scratch.block, 0, &mut window.block, row * h, h)?
             }
+            Exchange::Normed => {
+                let value_dim = self.cfg.value_dim();
+                self.backend.copy_range(
+                    &self.scratch.normed,
+                    0,
+                    &mut window.normed,
+                    row * value_dim,
+                    value_dim,
+                )?
+            }
+            Exchange::Qkvz => {
+                return Err(EngineError::UnsupportedShape(
+                    "the projection of a window is not written one token at a time".to_owned(),
+                ))
+            }
         }
         Ok(())
     }
@@ -1732,6 +1778,21 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             Exchange::Block => {
                 self.backend
                     .copy_range(&window.block, row * h, &mut self.scratch.block, 0, h)?
+            }
+            Exchange::Qkvz => {
+                let width = self.cfg.conv_dim() + self.cfg.value_dim();
+                self.backend.copy_range(
+                    &window.qkvz,
+                    row * width,
+                    &mut self.scratch.qkvz,
+                    0,
+                    width,
+                )?
+            }
+            Exchange::Normed => {
+                return Err(EngineError::UnsupportedShape(
+                    "the output projection of a window is not read one token at a time".to_owned(),
+                ))
             }
         }
         Ok(())
@@ -2367,12 +2428,56 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         index_of_layer: usize,
         layer: &Qwen4ExpLayer,
     ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Linear { qkv_gate, out, .. } = &layer.attention else {
+            return Err(EngineError::UnsupportedShape(format!(
+                "layer {index_of_layer} is not a linear layer"
+            )));
+        };
+        {
+            let meta = self.index.get(qkv_gate)?;
+            let host = host_bytes(&self.model, &self.index, qkv_gate)?;
+            let buf = self.residency.take(&self.backend, qkv_gate, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.mixed,
+                &mut self.scratch.qkvz,
+            )?;
+        }
+        self.linear_token_launches(index_of_layer, layer)?;
+        {
+            let meta = self.index.get(out)?;
+            let host = host_bytes(&self.model, &self.index, out)?;
+            let buf = self.residency.take(&self.backend, out, host)?;
+            self.backend.gemv(
+                meta.ty,
+                buf,
+                meta.rows,
+                meta.cols,
+                &self.scratch.normed,
+                &mut self.scratch.block,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The launches of a gated delta net that read one token, from the beta
+    /// projection to the gated norm: what is left in `scratch.normed` is the
+    /// input of the output projection.
+    ///
+    /// The two big projections are not here. A token reads 17.3 MB of weights
+    /// for the query, the key, the value and the gate, and 8.9 MB for the
+    /// output projection, so a window of tokens reads them once for the whole
+    /// window instead; the beta projection is 139 KB and stays with the token.
+    fn linear_token_launches(
+        &mut self,
+        index_of_layer: usize,
+        layer: &Qwen4ExpLayer,
+    ) -> Result<(), EngineError> {
         let Qwen4ExpAttention::Linear {
-            qkv_gate,
-            beta_alpha,
-            out,
-            norm,
-            ..
+            beta_alpha, norm, ..
         } = &layer.attention
         else {
             return Err(EngineError::UnsupportedShape(format!(
@@ -2388,19 +2493,6 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         let taps = self.cfg.ssm_conv_kernel;
         let eps = self.cfg.rms_norm_eps;
 
-        {
-            let meta = self.index.get(qkv_gate)?;
-            let host = host_bytes(&self.model, &self.index, qkv_gate)?;
-            let buf = self.residency.take(&self.backend, qkv_gate, host)?;
-            self.backend.gemv(
-                meta.ty,
-                buf,
-                meta.rows,
-                meta.cols,
-                &self.scratch.mixed,
-                &mut self.scratch.qkvz,
-            )?;
-        }
         {
             let meta = self.index.get(beta_alpha)?;
             let host = host_bytes(&self.model, &self.index, beta_alpha)?;
@@ -2525,20 +2617,66 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             value_dim,
             &mut self.scratch.normed,
         )?;
+        Ok(())
+    }
 
-        {
-            let meta = self.index.get(out)?;
-            let host = host_bytes(&self.model, &self.index, out)?;
-            let buf = self.residency.take(&self.backend, out, host)?;
-            self.backend.gemv(
-                meta.ty,
-                buf,
-                meta.rows,
-                meta.cols,
-                &self.scratch.normed,
-                &mut self.scratch.block,
-            )?;
-        }
+    /// The query, the key, the value and the gate of every token of the window,
+    /// in one pass over the weights.
+    fn linear_window_qkvz(
+        &mut self,
+        layer: &Qwen4ExpLayer,
+        tokens: usize,
+    ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Linear { qkv_gate, .. } = &layer.attention else {
+            return Err(EngineError::UnsupportedShape(
+                "the window asked a linear layer for its projection".to_owned(),
+            ));
+        };
+        let meta: TensorMeta = self.index.get(qkv_gate)?;
+        let host = host_bytes(&self.model, &self.index, qkv_gate)?;
+        let buf = self.residency.take(&self.backend, qkv_gate, host)?;
+        let window = self.window.as_mut().ok_or_else(|| {
+            EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+        })?;
+        self.backend.gemm(
+            meta.ty,
+            buf,
+            meta.rows,
+            meta.cols,
+            tokens,
+            &window.mixed,
+            &mut window.qkvz,
+        )?;
+        Ok(())
+    }
+
+    /// The output projection of every token of the window, in one pass over the
+    /// weights, which leaves the block of the whole window.
+    fn linear_window_out(
+        &mut self,
+        layer: &Qwen4ExpLayer,
+        tokens: usize,
+    ) -> Result<(), EngineError> {
+        let Qwen4ExpAttention::Linear { out, .. } = &layer.attention else {
+            return Err(EngineError::UnsupportedShape(
+                "the window asked a linear layer for its output projection".to_owned(),
+            ));
+        };
+        let meta: TensorMeta = self.index.get(out)?;
+        let host = host_bytes(&self.model, &self.index, out)?;
+        let buf = self.residency.take(&self.backend, out, host)?;
+        let window = self.window.as_mut().ok_or_else(|| {
+            EngineError::MissingTensor("the window of a prompt is not there".to_owned())
+        })?;
+        self.backend.gemm(
+            meta.ty,
+            buf,
+            meta.rows,
+            meta.cols,
+            tokens,
+            &window.normed,
+            &mut window.block,
+        )?;
         Ok(())
     }
 
