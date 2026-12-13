@@ -169,6 +169,38 @@ const REDUCE_BLOCK: u32 = 256;
 /// 48 KB is the limit on sm_89, and it caps the attention context.
 const MAX_SHARED_BYTES: usize = 48 * 1024;
 
+/// The threads that share one row of the state in the gated delta rule.
+///
+/// A row owned by one thread leaves the card with `v_heads * head_dim` threads,
+/// which for the 35B is 128 blocks of 32: about 4% of what it can hold. It has
+/// to be a power of two no larger than a warp, and `kernels/qwen4exp.cu` says
+/// what it buys and what it costs.
+///
+/// A whole warp a row was measured in the engine, at 256 and at 512 tokens,
+/// against every smaller split and against the one-thread-a-row it replaced:
+///
+/// | tokens | 1 (before) | 2 | 4 | 8 | 16 | 32 |
+/// |---|---|---|---|---|---|---|
+/// | 256 | 178.7 / 179.5 | 178.7 / 179.2 | 176.9 / 178.2 | 192.5 / 193.0 | 198.2 / 201.3 | 200.1 / 202.3 |
+/// | 512 | 168.5 / 168.0 | | | | 186.8 / 186.5 | 188.8 / 189.5 |
+///
+/// Sixteen is within a percent and a half of thirty-two and would leave a block
+/// of 512 threads, which is the only reason to prefer it; nothing else in the
+/// sweep separates them, and thirty-two won all six pairings.
+const GDN_SPLIT: u32 = 32;
+
+/// The split a launch may ask for, or the reason it may not.
+fn checked_gdn_split(block: u32) -> Result<u32, KernelError> {
+    let split = GDN_SPLIT;
+    if !split.is_power_of_two() || split > 32 || block % split != 0 {
+        return Err(KernelError::Backend(format!(
+            "gdn_delta_rule: {split} threads a row is not a power of two that divides a block of \
+             {block}"
+        )));
+    }
+    Ok(split)
+}
+
 /// Multiply a list of counts into a byte count. A size that cannot even be
 /// computed is a caller error, so it is reported instead of overflowing.
 fn byte_count(counts: &[usize], what: &str) -> Result<usize, KernelError> {
@@ -3442,6 +3474,7 @@ impl Backend for CudaBackend {
         )?;
 
         let f = self.func("gdn_delta_rule")?;
+        let split = checked_gdn_split(REDUCE_BLOCK)?;
         let k_heads_u32 = as_u32(k_heads, "gdn key head count")?;
         let v_heads_u32 = as_u32(v_heads, "gdn value head count")?;
         let head_dim_u32 = as_u32(head_dim, "gdn head dimension")?;
@@ -3460,12 +3493,13 @@ impl Backend for CudaBackend {
         builder.arg(&k_heads_u32);
         builder.arg(&v_heads_u32);
         builder.arg(&head_dim_u32);
+        builder.arg(&split);
         builder.arg(&mut out.data);
         // SAFETY: the host checked that q and k hold k_heads * head_dim
         // floats, that v and out hold v_heads * head_dim floats, that gate and
         // beta hold v_heads floats and that the state holds
         // v_heads * head_dim * head_dim floats; every block owns the state of
-        // one value head.
+        // one value head, `split` threads to a row of it.
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch gdn_delta_rule k_heads={k_heads} v_heads={v_heads} head_dim={head_dim}: {e}"
@@ -3993,23 +4027,28 @@ impl Backend for CudaBackend {
             return Ok(());
         }
 
-        // A thread owns a whole row of a head, so a block needs
-        // `block * head_dim` floats of shared memory. A warp of rows is the
+        // A block owns `rows_per_block` rows of a head and `split` threads own
+        // a row, so it needs `rows_per_block * head_dim` floats of shared
+        // memory and `rows_per_block * split` threads. Thirty-two rows is the
         // most a head of 128 floats can hold in the shared memory a block may
-        // ask for without an opt-in, and a head too wide for one row is
-        // refused rather than launched into memory that is not there.
-        let mut block: usize = 32;
-        while block > 1 && block * head_dim * 4 > MAX_SHARED_BYTES {
-            block /= 2;
+        // ask for without an opt-in, and a head too wide for one row is refused
+        // rather than launched into memory that is not there. Neither a row
+        // count nor a split is larger than a warp, so a block never asks for
+        // more than the 1024 threads a block may hold.
+        let split = checked_gdn_split(32)?;
+        let mut rows_per_block: usize = 32;
+        while rows_per_block > 1 && rows_per_block * head_dim * 4 > MAX_SHARED_BYTES {
+            rows_per_block /= 2;
         }
-        let shared = block * head_dim * 4;
+        let shared = rows_per_block * head_dim * 4;
         if shared > MAX_SHARED_BYTES {
             return Err(KernelError::Backend(format!(
                 "gdn_delta_rule_rows: one row of a head of {head_dim} floats needs {shared} bytes \
                  of shared memory and a block may ask for {MAX_SHARED_BYTES}"
             )));
         }
-        let chunks = head_dim.div_ceil(block);
+        let block = rows_per_block * split as usize;
+        let chunks = head_dim.div_ceil(rows_per_block);
         let blocks = v_heads.checked_mul(chunks).ok_or_else(|| {
             KernelError::Backend("gdn_delta_rule_rows: the block count overflows".into())
         })?;
@@ -4035,14 +4074,16 @@ impl Backend for CudaBackend {
         builder.arg(&v_heads_u32);
         builder.arg(&head_dim_u32);
         builder.arg(&rows_u32);
+        builder.arg(&split);
         builder.arg(&mut out.data);
         // SAFETY: the host checked that q and k hold rows * k_heads * head_dim
         // floats, that v and out hold rows * v_heads * head_dim floats, that
         // gate and beta hold rows * v_heads floats and that the state holds
         // v_heads * head_dim * head_dim floats, and it sized the shared memory
-        // of a block to block * head_dim floats; a thread owns one row of the
-        // state of one head and writes only that row and its own element of
-        // every token, so no two threads touch the same element.
+        // of a block to rows_per_block * head_dim floats; the `split` threads
+        // of a group own disjoint spans of one row of the state of one head and
+        // write only their span and the element of the row that part 0 writes,
+        // so no two threads touch the same element.
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch gdn_delta_rule_rows k_heads={k_heads} v_heads={v_heads} \

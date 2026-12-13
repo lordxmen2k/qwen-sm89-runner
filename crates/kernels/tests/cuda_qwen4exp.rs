@@ -2079,6 +2079,117 @@ fn gdn_delta_rule_rows_matches_the_rows_on_their_own() {
     );
 }
 
+/// A head that the threads sharing a row do not divide evenly: some threads own
+/// one element more than the others, and a head narrower than the group leaves
+/// threads with nothing. The scan still answers what the reference answers, and
+/// still leaves the state a token at a time leaves.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn gdn_delta_rule_rows_splits_a_head_the_group_does_not_divide() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    // A hundred is not a multiple of any power of two a warp holds, and it is
+    // wider than a head of eight, so both the whole spans and the remainder
+    // are read by threads that share a row.
+    let (k_heads, v_heads, head_dim, rows) = (2usize, 4usize, 100usize, 3usize);
+    let keys = k_heads * head_dim;
+    let values = v_heads * head_dim;
+    let q = random_f32(rows * keys, 3901);
+    let k = random_f32(rows * keys, 3902);
+    let v = random_f32(rows * values, 3903);
+    let gate = random_f32(rows * v_heads, 3904);
+    let beta = random_f32(rows * v_heads, 3905);
+    let start = random_f32(v_heads * head_dim * head_dim, 3906);
+
+    let mut want_state = cpu_f32(&c, &start);
+    let mut want = c.alloc(rows * values * 4).unwrap();
+    c.gdn_delta_rule_rows(
+        &cpu_f32(&c, &q),
+        &cpu_f32(&c, &k),
+        &cpu_f32(&c, &v),
+        &cpu_f32(&c, &gate),
+        &cpu_f32(&c, &beta),
+        &mut want_state,
+        k_heads,
+        v_heads,
+        head_dim,
+        rows,
+        &mut want,
+    )
+    .unwrap();
+
+    let mut got_state = g.upload_bytes(&f32_bytes(&start)).unwrap();
+    let mut got = g.alloc_bytes(rows * values * 4).unwrap();
+    g.reset_stats();
+    g.gdn_delta_rule_rows(
+        &g.upload_bytes(&f32_bytes(&q)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&k)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&v)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&gate)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&beta)).unwrap(),
+        &mut got_state,
+        k_heads,
+        v_heads,
+        head_dim,
+        rows,
+        &mut got,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "an uneven head, out",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+    assert_close(
+        "an uneven head, state",
+        &cuda_read(&g, &got_state),
+        &cpu_read(&c, &want_state),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(launches, 1, "the scan of a window is one launch: {names:?}");
+
+    // The scan and a token at a time share the partition and the reduction, so
+    // they agree to the last bit whatever the split leaves over.
+    let whole = cuda_read(&g, &got);
+    let mut alone_state = g.upload_bytes(&f32_bytes(&start)).unwrap();
+    for t in 0..rows {
+        let mut alone = g.alloc_bytes(values * 4).unwrap();
+        g.gdn_delta_rule(
+            &g.upload_bytes(&f32_bytes(&q[t * keys..(t + 1) * keys]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&k[t * keys..(t + 1) * keys]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&v[t * values..(t + 1) * values]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&gate[t * v_heads..(t + 1) * v_heads]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&beta[t * v_heads..(t + 1) * v_heads]))
+                .unwrap(),
+            &mut alone_state,
+            k_heads,
+            v_heads,
+            head_dim,
+            &mut alone,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * values..(t + 1) * values],
+            &cuda_read(&g, &alone)[..],
+            "token {t} of the scan is that token on its own"
+        );
+    }
+    assert_eq!(
+        cuda_read(&g, &got_state),
+        cuda_read(&g, &alone_state),
+        "the scan leaves the state a token at a time leaves"
+    );
+}
+
 /// A window is rotated by one launch, and every token of it is rotated by its
 /// own position: the window is what a token at a time leaves, bit for bit.
 #[test]

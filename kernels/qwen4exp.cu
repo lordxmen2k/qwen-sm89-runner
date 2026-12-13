@@ -473,6 +473,51 @@ extern "C" __global__ void conv1d_depthwise(
 // the correction writes that row -- so a thread may own a whole row and no
 // barrier is needed.
 //
+// The threads that share one row of the state.
+//
+// A row is read four times and written three times by every token of a window,
+// and a row of 128 floats owned by one thread leaves the card with 4096
+// threads: 128 blocks of 32, about 4% of what it can hold. Splitting a row
+// across `split` threads multiplies the threads without changing what the row
+// computes, at the cost of one butterfly per sum.
+//
+// `split` is a power of two no larger than a warp, so the lanes of a group are
+// consecutive and the butterfly stays inside one warp. Both kernels of the
+// recurrence take the same `split` and use this partition and this reduction,
+// in the same order, so a window and a token at a time still agree to the last
+// bit.
+__device__ __forceinline__ void barracuda_gdn_span(
+    unsigned int head_dim,
+    unsigned int split,
+    unsigned int part,
+    unsigned int* first,
+    unsigned int* count)
+{
+    const unsigned int per = head_dim / split;
+    const unsigned int rem = head_dim % split;
+    *first = part * per + (part < rem ? part : rem);
+    *count = per + (part < rem ? 1u : 0u);
+}
+
+// The sum of a value over the group that shares a row. Every lane of the group
+// leaves with the whole sum. The mask names the lanes of the group and nothing
+// else, so a warp whose other groups are not in this step is still correct.
+//
+// A group of a whole warp is named without a shift: `1u << 32` is not defined,
+// and the card happens to leave a zero there, which the subtraction then turns
+// into every lane. Nothing here may depend on that.
+__device__ __forceinline__ float barracuda_gdn_group_sum(
+    float value, unsigned int split, unsigned int part)
+{
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int lanes = split >= 32u ? 0xffffffffu : (1u << split) - 1u;
+    const unsigned int mask = lanes << (lane - part);
+    for (unsigned int offset = split >> 1u; offset > 0u; offset >>= 1u) {
+        value += __shfl_xor_sync(mask, value, offset);
+    }
+    return value;
+}
+
 // The key head of a value head is its own index modulo the key heads, so
 // with 16 key heads and 32 value heads the heads 0 and 16 share key head 0.
 // The output carries the scale of the reference op; the state does not.
@@ -486,12 +531,15 @@ extern "C" __global__ void gdn_delta_rule(
     unsigned int k_heads,
     unsigned int v_heads,
     unsigned int head_dim,
+    unsigned int split,
     float* __restrict__ out)
 {
     const unsigned int h = blockIdx.x;
     if (h >= v_heads) {
         return;
     }
+    const unsigned int part = threadIdx.x % split;
+    const unsigned int group = blockDim.x / split;
     const unsigned int kh = h % k_heads;
     const size_t base = (size_t)h * head_dim * head_dim;
     const float g = gate[h];
@@ -499,30 +547,39 @@ extern "C" __global__ void gdn_delta_rule(
     const float* krow = k + (size_t)kh * head_dim;
     const float* qrow = q + (size_t)kh * head_dim;
     const float scale = 1.0f / sqrtf((float)head_dim);
+    unsigned int first = 0u;
+    unsigned int count = 0u;
+    barracuda_gdn_span(head_dim, split, part, &first, &count);
 
-    for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    // Every thread of a group owns the same row, so a group leaves the loop
+    // together and the butterfly below always has all of its lanes.
+    for (unsigned int d = threadIdx.x / split; d < head_dim; d += group) {
         float* row = state + base + (size_t)d * head_dim;
 
         // 1. the decay of the whole row.
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             row[e] *= g;
         }
         // 2. the prediction the state makes.
         float prediction = 0.0f;
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             prediction += row[e] * krow[e];
         }
+        prediction = barracuda_gdn_group_sum(prediction, split, part);
         // 3. and 4. the error, scaled by beta, and the correction along the key.
         const float delta = b * (v[(size_t)h * head_dim + d] - prediction);
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             row[e] += delta * krow[e];
         }
         // 5. the output, read with the query.
         float acc = 0.0f;
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             acc += row[e] * qrow[e];
         }
-        out[(size_t)h * head_dim + d] = acc * scale;
+        acc = barracuda_gdn_group_sum(acc, split, part);
+        if (part == 0u) {
+            out[(size_t)h * head_dim + d] = acc * scale;
+        }
     }
 }
 
@@ -1139,16 +1196,17 @@ extern "C" __global__ void sigmoid_mul_offset_rows(
 
 // The recurrence of a gated delta net over a window of tokens: a scan.
 //
-// One block owns `blockDim.x` rows of the state of one value head, one row to
-// a thread, and a thread walks the tokens of the window in order. The rows of
-// a head are independent of each other, so a thread needs no barrier between
-// two tokens, and the row it owns lives in shared memory for the whole window:
-// the state is read once and written once however many tokens the window
-// holds, where a token at a time reads and writes it for every token.
+// One block owns `blockDim.x / split` rows of the state of one value head,
+// `split` threads to a row, and a thread walks the tokens of the window in
+// order. The rows of a head are independent of each other, so a group needs no
+// barrier between two tokens, and the row it owns lives in shared memory for
+// the whole window: the state is read once and written once however many
+// tokens the window holds, where a token at a time reads and writes it for
+// every token.
 //
 // The five steps of a token are the five steps of `gdn_delta_rule` on that
-// token, in the same order and with the same additions, so a window and a
-// token at a time agree to the last bit.
+// token, in the same order, over the same spans and with the same butterflies,
+// so a window and a token at a time agree to the last bit.
 extern "C" __global__ void gdn_delta_rule_rows(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -1160,21 +1218,28 @@ extern "C" __global__ void gdn_delta_rule_rows(
     unsigned int v_heads,
     unsigned int head_dim,
     unsigned int rows,
+    unsigned int split,
     float* __restrict__ out)
 {
     extern __shared__ float srow[];
-    const unsigned int chunk = (head_dim + blockDim.x - 1) / blockDim.x;
+    const unsigned int part = threadIdx.x % split;
+    const unsigned int slot = threadIdx.x / split;
+    const unsigned int group = blockDim.x / split;
+    const unsigned int chunk = (head_dim + group - 1) / group;
     const unsigned int h = blockIdx.x / chunk;
-    const unsigned int d = (blockIdx.x - h * chunk) * blockDim.x + threadIdx.x;
+    const unsigned int d = (blockIdx.x - h * chunk) * group + slot;
     if (h >= v_heads || d >= head_dim) {
         return;
     }
     const unsigned int kh = h % k_heads;
     const size_t base = (size_t)h * head_dim * head_dim + (size_t)d * head_dim;
-    float* row = srow + (size_t)threadIdx.x * head_dim;
+    float* row = srow + (size_t)slot * head_dim;
     const float scale = 1.0f / sqrtf((float)head_dim);
+    unsigned int first = 0u;
+    unsigned int count = 0u;
+    barracuda_gdn_span(head_dim, split, part, &first, &count);
 
-    for (unsigned int e = 0; e < head_dim; ++e) {
+    for (unsigned int e = first; e < first + count; ++e) {
         row[e] = state[base + e];
     }
 
@@ -1185,29 +1250,33 @@ extern "C" __global__ void gdn_delta_rule_rows(
         const float* qrow = q + (size_t)t * k_heads * head_dim + (size_t)kh * head_dim;
 
         // 1. the decay of the whole row.
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             row[e] *= g;
         }
         // 2. the prediction the state makes.
         float prediction = 0.0f;
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             prediction += row[e] * krow[e];
         }
+        prediction = barracuda_gdn_group_sum(prediction, split, part);
         // 3. and 4. the error, scaled by beta, and the correction along the key.
         const float delta =
             b * (v[(size_t)t * v_heads * head_dim + (size_t)h * head_dim + d] - prediction);
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             row[e] += delta * krow[e];
         }
         // 5. the output, read with the query.
         float acc = 0.0f;
-        for (unsigned int e = 0; e < head_dim; ++e) {
+        for (unsigned int e = first; e < first + count; ++e) {
             acc += row[e] * qrow[e];
         }
-        out[(size_t)t * v_heads * head_dim + (size_t)h * head_dim + d] = acc * scale;
+        acc = barracuda_gdn_group_sum(acc, split, part);
+        if (part == 0u) {
+            out[(size_t)t * v_heads * head_dim + (size_t)h * head_dim + d] = acc * scale;
+        }
     }
 
-    for (unsigned int e = 0; e < head_dim; ++e) {
+    for (unsigned int e = first; e < first + count; ++e) {
         state[base + e] = row[e];
     }
 }
