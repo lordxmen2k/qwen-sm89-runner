@@ -12,9 +12,9 @@ use cudarc::nvrtc::Ptx;
 use quant::GgmlType;
 
 use crate::{
-    download_site, gemm_gather_layout, gemm_layout, gemv_at_layout, weighted_sum_rows_layout,
-    Backend, BackendStats, DownloadSite, KernelError, KvDType, RopeParams, GEMM_MAX_BATCH,
-    UNLABELLED_SITE,
+    download_site, gemm_gather_layout, gemm_layout, gemv_at_layout, upload_site,
+    weighted_sum_rows_layout, Backend, BackendStats, DownloadSite, KernelError, KvDType,
+    RopeParams, UploadSite, GEMM_MAX_BATCH, UNLABELLED_SITE,
 };
 
 /// Every kernel this backend can launch. The list grows as kernels are added;
@@ -318,6 +318,9 @@ struct Measurement {
     /// What the device-to-host copies cost, under the name of the site that
     /// made them.
     downloads_by_site: BTreeMap<&'static str, SiteCount>,
+    /// What the host-to-device copies cost, under the name of the site that
+    /// made them.
+    uploads_by_site: BTreeMap<&'static str, SiteCount>,
 }
 
 /// What the downloads of one site cost.
@@ -350,6 +353,19 @@ impl Measurement {
     fn count_download(&mut self, bytes: u64, nanos: u64) {
         let site = download_site().unwrap_or(UNLABELLED_SITE);
         let count = self.downloads_by_site.entry(site).or_default();
+        count.calls += 1;
+        count.bytes += bytes;
+        count.nanos += nanos;
+    }
+
+    /// Counts one upload of `bytes` bytes that took `nanos`, under the site the
+    /// thread is inside.
+    ///
+    /// The site is read once here, so an upload is counted under one name and
+    /// the counts of the sites add up to the counters of the backend.
+    fn count_upload(&mut self, bytes: u64, nanos: u64) {
+        let site = upload_site().unwrap_or(UNLABELLED_SITE);
+        let count = self.uploads_by_site.entry(site).or_default();
         count.calls += 1;
         count.bytes += bytes;
         count.nanos += nanos;
@@ -861,8 +877,10 @@ impl Backend for CudaBackend {
             .clone_htod(src)
             .map_err(|e| KernelError::Backend(format!("upload {} bytes: {e}", src.len())))?;
         self.measure(|measurement| {
+            let nanos = started.elapsed().as_nanos() as u64;
             measurement.stats.upload_bytes += src.len() as u64;
-            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
+            measurement.stats.upload_nanos += nanos;
+            measurement.count_upload(src.len() as u64, nanos);
         });
         dst.data = fresh;
         dst.bytes = src.len();
@@ -891,8 +909,10 @@ impl Backend for CudaBackend {
             .memcpy_htod(src, &mut dst.data)
             .map_err(|e| KernelError::Backend(format!("upload_into {} bytes: {e}", src.len())))?;
         self.measure(|measurement| {
+            let nanos = started.elapsed().as_nanos() as u64;
             measurement.stats.upload_bytes += src.len() as u64;
-            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
+            measurement.stats.upload_nanos += nanos;
+            measurement.count_upload(src.len() as u64, nanos);
         });
         Ok(())
     }
@@ -924,8 +944,10 @@ impl Backend for CudaBackend {
             KernelError::Backend(format!("upload {} bytes at {offset}: {e}", src.len()))
         })?;
         self.measure(|measurement| {
+            let nanos = started.elapsed().as_nanos() as u64;
             measurement.stats.upload_bytes += src.len() as u64;
-            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
+            measurement.stats.upload_nanos += nanos;
+            measurement.count_upload(src.len() as u64, nanos);
         });
         Ok(())
     }
@@ -1499,6 +1521,22 @@ impl Backend for CudaBackend {
                 .downloads_by_site
                 .iter()
                 .map(|(name, count)| DownloadSite {
+                    name: (*name).to_string(),
+                    calls: count.calls,
+                    bytes: count.bytes,
+                    nanos: count.nanos,
+                })
+                .collect(),
+        )
+    }
+
+    fn upload_sites(&self) -> Option<Vec<UploadSite>> {
+        let measurement = self.stats.lock().ok()?;
+        Some(
+            measurement
+                .uploads_by_site
+                .iter()
+                .map(|(name, count)| UploadSite {
                     name: (*name).to_string(),
                     calls: count.calls,
                     bytes: count.bytes,

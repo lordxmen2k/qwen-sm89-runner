@@ -114,7 +114,12 @@ impl<B: Backend> Residency<B> {
         }
 
         let mut buf = backend.alloc(need)?;
-        backend.upload(&mut buf, host)?;
+        {
+            // The scope names the weights that stream: every tensor a token
+            // reads that is not an expert of a mixture.
+            let _site = kernels::UploadScope::new("weights");
+            backend.upload(&mut buf, host)?;
+        }
         self.used += need;
         self.order.push(name.to_owned());
         self.entries.insert(name.to_owned(), Entry { buf, bytes: need });
@@ -181,7 +186,10 @@ impl<B: Backend> Residency<B> {
         for (name, host) in names {
             if !self.entries.contains_key(*name) {
                 let mut buf = backend.alloc(host.len())?;
-                backend.upload(&mut buf, host)?;
+                {
+                    let _site = kernels::UploadScope::new("weights");
+                    backend.upload(&mut buf, host)?;
+                }
                 self.used += host.len();
                 self.order.push((*name).to_owned());
                 self.entries.insert(

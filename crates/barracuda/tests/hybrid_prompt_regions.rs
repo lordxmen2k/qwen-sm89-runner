@@ -89,6 +89,17 @@ fn the_weights_of_a_layer_are_named() {
         cfg.hc_low_rank,
         cfg.trunk_layers
     );
+    // The mixture of experts is the largest part of the model and the part a
+    // window reads the most: how many experts there are, how many a token uses
+    // and how wide one is decide whether the experts of a window are worth
+    // holding from one window to the next.
+    println!(
+        "experts {} used {} expert_ffn {} shared_expert_ffn {}",
+        cfg.expert_count,
+        cfg.expert_used_count,
+        cfg.expert_ffn_length,
+        cfg.shared_expert_ffn_length
+    );
     let mut names: Vec<String> = Vec::new();
     for (i, layer) in map.layers.iter().enumerate() {
         if i > 1 {
@@ -122,6 +133,25 @@ fn the_weights_of_a_layer_are_named() {
                 names.push(k.clone());
                 names.push(v.clone());
                 names.push(output.clone());
+            }
+        }
+        // The experts of the first layer, so that the bytes of one expert and
+        // the bytes of a whole layer can be read from the shapes.
+        if i == 0 {
+            names.push(layer.moe.router.clone());
+            names.push(layer.moe.gate_experts.clone());
+            names.push(layer.moe.up_experts.clone());
+            names.push(layer.moe.down_experts.clone());
+            for shared in [
+                layer.moe.shared_gate_input.clone(),
+                layer.moe.shared_gate.clone(),
+                layer.moe.shared_up.clone(),
+                layer.moe.shared_down.clone(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                names.push(shared);
             }
         }
     }
@@ -209,13 +239,43 @@ fn the_regions_of_a_prompt_read_in_windows_are_measured() {
     // What the device was asked to do for the whole prompt, whatever the
     // regions measured: a launch the regions do not name is still a launch.
     if let Some(stats) = engine.stats() {
+        // The time of the uploads is printed beside their size, because the
+        // size alone does not say what they cost: a weight that is uploaded
+        // once a prompt is cheap, and the same weight uploaded once a window
+        // is most of the prompt.
+        let upload_ms = stats.upload_nanos as f64 / 1e6;
+        let upload_mib = stats.upload_bytes as f64 / (1024.0 * 1024.0);
         println!(
-            "\nuploads: {} MiB, downloads: {} MiB in {:.1} ms, launches: {}",
+            "\nuploads: {} MiB in {:.1} ms ({:.2} GiB/s), downloads: {} MiB in {:.1} ms, launches: {}",
             stats.upload_bytes / (1024 * 1024),
+            upload_ms,
+            if upload_ms > 0.0 {
+                upload_mib / 1024.0 / (upload_ms / 1e3)
+            } else {
+                0.0
+            },
             stats.download_bytes / (1024 * 1024),
             stats.download_nanos as f64 / 1e6,
             stats.launches
         );
+    }
+    if let Some(mut sites) = engine.backend().upload_sites() {
+        sites.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        println!("upload site | calls | MiB | ms | GiB/s");
+        for site in &sites {
+            let mib = site.bytes as f64 / (1024.0 * 1024.0);
+            let ms = site.nanos as f64 / 1e6;
+            println!(
+                "{} | {} | {mib:.1} | {ms:.1} | {:.2}",
+                site.name,
+                site.calls,
+                if ms > 0.0 {
+                    mib / 1024.0 / (ms / 1e3)
+                } else {
+                    0.0
+                }
+            );
+        }
     }
     if let Some(mut names) = engine.backend().launch_histogram() {
         names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

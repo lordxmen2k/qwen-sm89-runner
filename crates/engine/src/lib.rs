@@ -1529,6 +1529,10 @@ impl<B: Backend> Engine<B> {
             let slot = self
                 .experts
                 .take(backend, layer, *expert, layout.total, |buf, at| {
+                    // The fill runs only when the device does not hold the
+                    // expert, so the scope names exactly the bytes a miss moved
+                    // onto the card.
+                    let _site = kernels::UploadScope::new("experts");
                     backend.upload_at(buf, at + layout.gate, gate)?;
                     backend.upload_at(buf, at + layout.up, up)?;
                     backend.upload_at(buf, at + layout.down, down)?;
@@ -1541,10 +1545,13 @@ impl<B: Backend> Engine<B> {
         let slab = self.experts.slab().ok_or_else(|| {
             EngineError::MissingTensor("the slab of the experts is not there".to_string())
         })?;
-        self.backend.upload(
-            &mut self.scratch.moe_weights,
-            &f32_bytes(&route.weights[..used_count]),
-        )?;
+        {
+            let _site = kernels::UploadScope::new("moe.route");
+            self.backend.upload(
+                &mut self.scratch.moe_weights,
+                &f32_bytes(&route.weights[..used_count]),
+            )?;
+        }
 
         // The gate and the up projection are both computed from the one
         // activation of the token, so every expert reads the same vector. The

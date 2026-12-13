@@ -1231,12 +1231,25 @@ pub trait Backend {
         None
     }
 
+    /// What the host-to-device copies cost, by the site that made them, or
+    /// `None` when this backend does not measure.
+    ///
+    /// The names are the names of the [`UploadScope`]s the copies were made in,
+    /// plus [`UNLABELLED_SITE`] for the copies made outside every scope. A
+    /// backend that does not measure reports nothing at all rather than an
+    /// empty list, so a reader never reads "no upload was made" where no count
+    /// was taken. The bytes and the time of the sites add up to
+    /// [`BackendStats::upload_bytes`] and [`BackendStats::upload_nanos`].
+    fn upload_sites(&self) -> Option<Vec<UploadSite>> {
+        None
+    }
+
     /// Forgets the counters, so a measurement starts from zero.
     fn reset_stats(&self) {}
 }
 
-/// The name the downloads made outside every [`DownloadScope`] are counted
-/// under.
+/// The name the copies made outside every scope are counted under, in either
+/// direction.
 pub const UNLABELLED_SITE: &str = "(no site)";
 
 thread_local! {
@@ -1294,6 +1307,66 @@ pub struct DownloadSite {
     pub bytes: u64,
     /// The nanoseconds those copies took, which includes the work the device
     /// had not finished when the host asked for the bytes.
+    pub nanos: u64,
+}
+
+thread_local! {
+    /// The site the thread is inside, or `None` when it is inside none.
+    static UPLOAD_SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// The site the uploads of this thread are counted under right now, or `None`
+/// when the thread is inside no scope.
+pub fn upload_site() -> Option<&'static str> {
+    UPLOAD_SITE.try_with(|site| site.get()).unwrap_or(None)
+}
+
+/// Names the uploads a thread makes until the scope is dropped.
+///
+/// The counters of a backend add every host-to-device copy into one number, so
+/// a prompt that moves three gigabytes onto the card says nothing about which
+/// weights those were. A scope says which of them a measurement is looking at.
+///
+/// A scope nests: the innermost one names the uploads made inside it, and
+/// dropping it restores the scope around it. A scope is released by a panic as
+/// well, so one failing call site cannot mislabel the uploads that follow it.
+/// A scope names uploads only: the downloads made inside it are counted under
+/// the [`DownloadScope`] they are inside, or under no site at all.
+///
+/// The name is a `&'static str`, so naming a site costs no allocation on the
+/// copies that follow it.
+pub struct UploadScope {
+    /// The site that was named before this one, restored when this one ends.
+    previous: Option<&'static str>,
+}
+
+impl UploadScope {
+    /// Names the uploads of this thread `name` until the returned scope is
+    /// dropped.
+    pub fn new(name: &'static str) -> Self {
+        let previous = upload_site();
+        let _ = UPLOAD_SITE.try_with(|site| site.set(Some(name)));
+        Self { previous }
+    }
+}
+
+impl Drop for UploadScope {
+    fn drop(&mut self) {
+        let _ = UPLOAD_SITE.try_with(|site| site.set(self.previous));
+    }
+}
+
+/// What the uploads of one site cost.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UploadSite {
+    /// The name of the scope the uploads were made in.
+    pub name: String,
+    /// How many copies were made.
+    pub calls: u64,
+    /// The bytes those copies moved.
+    pub bytes: u64,
+    /// The nanoseconds those copies took, which includes allocating the device
+    /// buffer a copy lands in.
     pub nanos: u64,
 }
 

@@ -326,6 +326,9 @@ pub(crate) fn moe_fetch<B: Backend>(
         let down = expert_slice(down_host, *expert, down_bytes, &moe.down_experts)?;
 
         let slot = cache.take(backend, layer, *expert, layout.total, |buf, at| {
+            // The fill runs only when the device does not hold the expert, so
+            // the scope names exactly the bytes a miss moved onto the card.
+            let _site = kernels::UploadScope::new("experts");
             backend.upload_at(buf, at + layout.gate, gate)?;
             backend.upload_at(buf, at + layout.up, up)?;
             backend.upload_at(buf, at + layout.down, down)?;
@@ -337,10 +340,13 @@ pub(crate) fn moe_fetch<B: Backend>(
     }
     // The weights are copied into the buffer the scratch already holds, so the
     // buffer keeps its address.
-    backend.upload_into(
-        &mut scratch.moe_weights,
-        &f32_bytes(&route.weights[..used_count]),
-    )?;
+    {
+        let _site = kernels::UploadScope::new("moe.route");
+        backend.upload_into(
+            &mut scratch.moe_weights,
+            &f32_bytes(&route.weights[..used_count]),
+        )?;
+    }
     Ok(route)
 }
 
@@ -905,6 +911,9 @@ pub(crate) fn moe_window_fetch<B: Backend>(
         let down = expert_slice(down_host, *expert, down_bytes, &moe.down_experts)?;
 
         let slot = cache.take(backend, layer, *expert, layout.total, |buf, at| {
+            // The fill runs only when the device does not hold the expert, so
+            // the scope names exactly the bytes a miss moved onto the card.
+            let _site = kernels::UploadScope::new("experts");
             backend.upload_at(buf, at + layout.gate, gate)?;
             backend.upload_at(buf, at + layout.up, up)?;
             backend.upload_at(buf, at + layout.down, down)?;
@@ -919,7 +928,10 @@ pub(crate) fn moe_window_fetch<B: Backend>(
     // that is shorter than the window, so the list is padded to its size.
     let mut weights = pairs.weight_of.clone();
     weights.resize(scratch.gate_offsets.len(), 0.0);
-    backend.upload_into(&mut scratch.weights, &f32_bytes(&weights))?;
+    {
+        let _site = kernels::UploadScope::new("moe.route");
+        backend.upload_into(&mut scratch.weights, &f32_bytes(&weights))?;
+    }
     Ok(())
 }
 
