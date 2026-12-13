@@ -186,3 +186,31 @@ pub fn hc_combine<B: Backend>(
     backend.stream_axpy(residual, block, &scratch.weights_scaled, hc, n_embd)?;
     Ok(())
 }
+
+/// The scatter of a block output back into the parallel residual streams, for
+/// every row of a window at once.
+///
+/// `residual` holds `rows` wide residuals of `hc * n_embd` floats, `block`
+/// holds `rows` rows of `n_embd` floats and `inject` holds `rows` rows of `hc`
+/// floats. `weights` and `weights_scaled` are the two buffers of `rows * hc`
+/// floats the scatter works through, which the caller keeps for as long as it
+/// reads windows of this shape. The arithmetic of an element is the arithmetic
+/// of [`hc_combine`] on its own row, so a window of rows and a row at a time
+/// agree to the last bit.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_combine_rows<B: Backend>(
+    backend: &B,
+    residual: &mut B::Buf,
+    block: &B::Buf,
+    inject: &B::Buf,
+    weights: &mut B::Buf,
+    weights_scaled: &mut B::Buf,
+    rows: usize,
+    hc: usize,
+    n_embd: usize,
+) -> Result<(), EngineError> {
+    backend.sigmoid(inject, rows * hc, weights)?;
+    backend.scale(2.0, weights, rows * hc, weights_scaled)?;
+    backend.stream_axpy_rows(residual, block, weights_scaled, rows, hc, n_embd)?;
+    Ok(())
+}

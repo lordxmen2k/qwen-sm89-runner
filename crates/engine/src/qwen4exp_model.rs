@@ -32,7 +32,7 @@ use crate::error::EngineError;
 use crate::expert_cache::ExpertCache;
 use crate::graph_plan::{layer_slot, part_of, CapturePlan, GraphPlan, BLOCK, MIX_ATTN, MIX_FFN, TAIL};
 use crate::moe_forward::{moe_compute, moe_fetch, moe_has_shared, moe_prepare, moe_router, moe_shared, moe_shared_window, moe_window_compute, moe_window_fetch, moe_window_router, moe_window_routes, window_pairs, ExpertUse, MoeScratch, MoeShape, WindowMoeScratch};
-use crate::qwen4exp::{hc_combine, HcMixScratch};
+use crate::qwen4exp::{hc_combine, hc_combine_rows, HcMixScratch};
 use crate::residency::Residency;
 use crate::{align_up, expert_layout, f32_bytes, host_bytes, lcm, TensorMeta, WeightIndex};
 
@@ -236,6 +236,10 @@ struct Window<B: Backend> {
     block: B::Buf,
     /// One score per expert, for every token of the window.
     router: B::Buf,
+    /// The scatter weights of the whole window, and the same after the
+    /// doubling: `tokens * hc` floats each.
+    scatter_weights: B::Buf,
+    scatter_scaled: B::Buf,
     /// The buffers the mixture-of-experts layer reads the window with.
     moe: WindowMoeScratch<B>,
     /// How many tokens the buffers hold.
@@ -1372,48 +1376,67 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         // The shared expert runs for every token, and so does the scatter of
         // what the layer wrote back into the streams. A layer whose tokens all
         // routed to an expert reads its shared expert once for the whole
-        // window; the scatter still reads one token, because it writes the
-        // streams of one token.
+        // window, and the window is then scattered in one launch over the
+        // streams of every token: nothing moves a token back into the buffers
+        // of a single token to do it.
         let started = Instant::now();
         let batched = moe_has_shared(&layer.moe) && pairs.count_of.iter().all(|count| *count > 0);
         if batched {
-            let window = self.window.as_mut().ok_or_else(missing)?;
-            moe_shared_window(
-                &self.backend,
-                &self.model,
-                &self.index,
-                &mut self.residency,
-                &layer.moe,
-                &shape,
-                tokens,
-                &window.mixed,
-                &mut window.block,
-                &mut window.moe,
-            )?;
-        }
-        self.mark("window_tail:shared", started);
-        for offset in 0..tokens {
-            let started = Instant::now();
-            if !batched {
-                self.to_scratch(Exchange::Mixed, offset)?;
-            }
-            self.to_scratch(Exchange::Block, offset)?;
-            self.to_scratch(Exchange::Inject, offset)?;
-            if !batched {
-                let accumulated = pairs.count_of[offset] > 0;
-                moe_shared(
+            {
+                let window = self.window.as_mut().ok_or_else(missing)?;
+                moe_shared_window(
                     &self.backend,
                     &self.model,
                     &self.index,
                     &mut self.residency,
                     &layer.moe,
                     &shape,
-                    &self.scratch.mixed,
-                    &mut self.scratch.block,
-                    accumulated,
-                    &mut self.moe,
+                    tokens,
+                    &window.mixed,
+                    &mut window.block,
+                    &mut window.moe,
                 )?;
             }
+            self.mark("window_tail:shared", started);
+            let started = Instant::now();
+            {
+                let hc = self.cfg.hc_count;
+                let h = self.cfg.embedding_length;
+                let window = self.window.as_mut().ok_or_else(missing)?;
+                hc_combine_rows(
+                    &self.backend,
+                    &mut window.residual,
+                    &window.block,
+                    &window.inject,
+                    &mut window.scatter_weights,
+                    &mut window.scatter_scaled,
+                    tokens,
+                    hc,
+                    h,
+                )?;
+            }
+            self.mark("window_tail:scatter", started);
+            return Ok(());
+        }
+        self.mark("window_tail:shared", started);
+        for offset in 0..tokens {
+            let started = Instant::now();
+            self.to_scratch(Exchange::Mixed, offset)?;
+            self.to_scratch(Exchange::Block, offset)?;
+            self.to_scratch(Exchange::Inject, offset)?;
+            let accumulated = pairs.count_of[offset] > 0;
+            moe_shared(
+                &self.backend,
+                &self.model,
+                &self.index,
+                &mut self.residency,
+                &layer.moe,
+                &shape,
+                &self.scratch.mixed,
+                &mut self.scratch.block,
+                accumulated,
+                &mut self.moe,
+            )?;
             self.stage_in(offset)?;
             self.scatter()?;
             self.mark("window_tail:stage", started);
@@ -1450,6 +1473,8 @@ impl<B: Backend> Qwen4ExpEngine<B> {
             inject: self.backend.alloc(tokens * hc * 4)?,
             block: self.backend.alloc(tokens * h * 4)?,
             router: self.backend.alloc(tokens * shape.experts.max(1) * 4)?,
+            scatter_weights: self.backend.alloc(tokens * hc * 4)?,
+            scatter_scaled: self.backend.alloc(tokens * hc * 4)?,
             moe,
             tokens,
         };

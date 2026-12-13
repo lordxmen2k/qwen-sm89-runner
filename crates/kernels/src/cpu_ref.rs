@@ -1078,6 +1078,37 @@ impl Backend for CpuRefBackend {
         Ok(())
     }
 
+    fn stream_axpy_rows(
+        &self,
+        residual: &mut CpuBuf,
+        block: &CpuBuf,
+        w: &CpuBuf,
+        rows: usize,
+        streams: usize,
+        stream_len: usize,
+    ) -> Result<(), KernelError> {
+        let total = rows
+            .checked_mul(streams)
+            .and_then(|n| n.checked_mul(stream_len))
+            .ok_or_else(|| KernelError::Backend("stream_axpy_rows: the sizes overflow".into()))?;
+        residual.need("stream_axpy_rows residual", total * 4)?;
+        block.need("stream_axpy_rows block", rows * stream_len * 4)?;
+        w.need("stream_axpy_rows w", rows * streams * 4)?;
+        for t in 0..rows {
+            for s in 0..streams {
+                let weight = w.f32_at(t * streams + s);
+                let off = (t * streams + s) * stream_len;
+                for i in 0..stream_len {
+                    residual.set_f32(
+                        off + i,
+                        residual.f32_at(off + i) + block.f32_at(t * stream_len + i) * weight,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn copy_range(
         &self,
         src: &CpuBuf,

@@ -143,6 +143,7 @@ const KERNEL_NAMES: &[&str] = &[
     "sigmoid_scale",
     "sigmoid_scale_rows",
     "weighted_sum_rows",
+    "stream_axpy_rows",
     "attention_cells_f32",
 ];
 
@@ -2353,6 +2354,63 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch stream_axpy streams={streams} stream_len={stream_len}: {e}"
+            ))
+        })
+    }
+
+    /// The scatter of every row of a window in one launch: one thread per
+    /// element of one stream of one row.
+    fn stream_axpy_rows(
+        &self,
+        residual: &mut CudaBuf,
+        block: &CudaBuf,
+        w: &CudaBuf,
+        rows: usize,
+        streams: usize,
+        stream_len: usize,
+    ) -> Result<(), KernelError> {
+        let total = rows
+            .checked_mul(streams)
+            .and_then(|n| n.checked_mul(stream_len))
+            .ok_or_else(|| KernelError::Backend("stream_axpy_rows: the sizes overflow".into()))?;
+        need(
+            residual,
+            "stream_axpy_rows residual",
+            byte_count(&[total, 4], "stream_axpy_rows residual")?,
+        )?;
+        need(
+            block,
+            "stream_axpy_rows block",
+            byte_count(&[rows, stream_len, 4], "stream_axpy_rows block")?,
+        )?;
+        need(
+            w,
+            "stream_axpy_rows w",
+            byte_count(&[rows, streams, 4], "stream_axpy_rows w")?,
+        )?;
+        if total == 0 {
+            return Ok(());
+        }
+
+        let f = self.func("stream_axpy_rows")?;
+        let total_u32 = as_u32(total, "stream_axpy_rows element count")?;
+        let rows_u32 = as_u32(rows, "stream_axpy_rows row count")?;
+        let streams_u32 = as_u32(streams, "stream_axpy_rows stream count")?;
+        let stream_len_u32 = as_u32(stream_len, "stream_axpy_rows stream length")?;
+        let cfg = elementwise_launch_config(total_u32);
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&mut residual.data);
+        builder.arg(&block.data);
+        builder.arg(&w.data);
+        builder.arg(&rows_u32);
+        builder.arg(&streams_u32);
+        builder.arg(&stream_len_u32);
+        // SAFETY: residual holds rows * streams * stream_len floats, block
+        // holds rows * stream_len and w holds rows * streams; every thread
+        // owns one element of the residual and reads it before it writes it.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch stream_axpy_rows rows={rows} streams={streams} stream_len={stream_len}: {e}"
             ))
         })
     }

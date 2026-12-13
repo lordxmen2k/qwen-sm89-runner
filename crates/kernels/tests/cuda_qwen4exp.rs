@@ -251,6 +251,82 @@ fn stream_axpy_matches_the_cpu_reference() {
     assert_close("stream_axpy", &cuda_read(&g, &got), &cpu_read(&c, &want));
 }
 
+/// The scatter of a whole window on the card: every row of it is the row
+/// scattered on its own, to the last bit, in one launch.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn stream_axpy_rows_matches_the_rows_on_their_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (rows, streams, stream_len) = (4usize, 3usize, 200usize);
+    let residual = random_f32(rows * streams * stream_len, 1701);
+    let block = random_f32(rows * stream_len, 1702);
+    let w = random_f32(rows * streams, 1703);
+
+    let mut want = cpu_f32(&c, &residual);
+    c.stream_axpy_rows(
+        &mut want,
+        &cpu_f32(&c, &block),
+        &cpu_f32(&c, &w),
+        rows,
+        streams,
+        stream_len,
+    )
+    .unwrap();
+
+    let mut got = g.upload_bytes(&f32_bytes(&residual)).unwrap();
+    g.reset_stats();
+    g.stream_axpy_rows(
+        &mut got,
+        &g.upload_bytes(&f32_bytes(&block)).unwrap(),
+        &g.upload_bytes(&f32_bytes(&w)).unwrap(),
+        rows,
+        streams,
+        stream_len,
+    )
+    .unwrap();
+    g.sync_stream().unwrap();
+    assert_close(
+        "stream_axpy_rows",
+        &cuda_read(&g, &got),
+        &cpu_read(&c, &want),
+    );
+
+    let names = g
+        .launch_histogram()
+        .expect("the card backend counts its launches by name");
+    let launches: u64 = names.iter().map(|(_, count)| *count).sum();
+    assert_eq!(
+        launches, 1,
+        "the scatter of a window is one launch: {names:?}"
+    );
+
+    // A row of the window is that row scattered alone, to the last bit.
+    let whole = cuda_read(&g, &got);
+    for t in 0..rows {
+        let mut alone = g
+            .upload_bytes(&f32_bytes(
+                &residual[t * streams * stream_len..(t + 1) * streams * stream_len],
+            ))
+            .unwrap();
+        g.stream_axpy(
+            &mut alone,
+            &g.upload_bytes(&f32_bytes(&block[t * stream_len..(t + 1) * stream_len]))
+                .unwrap(),
+            &g.upload_bytes(&f32_bytes(&w[t * streams..(t + 1) * streams]))
+                .unwrap(),
+            streams,
+            stream_len,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[t * streams * stream_len..(t + 1) * streams * stream_len],
+            &cuda_read(&g, &alone)[..],
+            "row {t} of the window is that row on its own"
+        );
+    }
+}
+
 /// A range copy moves exactly the elements it names, in both directions: the
 /// device copies the source range into a scratch buffer and the scratch into
 /// the destination, which is how the host reference keeps the semantics of a

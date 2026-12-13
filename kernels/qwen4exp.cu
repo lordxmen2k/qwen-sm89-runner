@@ -191,6 +191,34 @@ extern "C" __global__ void stream_axpy(
     residual[(size_t)s * stream_len + i] += block[i] * w[s];
 }
 
+// The same scatter for every row of a window at once: row `t` owns the streams
+// `t * streams .. (t + 1) * streams` of `residual`, the `stream_len` elements
+// of `block` that start at `t * stream_len`, and the weights that start at
+// `t * streams`.
+//
+// One thread owns one element of one stream of one row and reads it before it
+// writes it, so the arithmetic of an element is the arithmetic of `stream_axpy`
+// on that row and a window of rows and a row at a time agree to the last bit.
+extern "C" __global__ void stream_axpy_rows(
+    float* __restrict__ residual,
+    const float* __restrict__ block,
+    const float* __restrict__ w,
+    unsigned int rows,
+    unsigned int streams,
+    unsigned int stream_len)
+{
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * streams * stream_len) {
+        return;
+    }
+    const unsigned int t = idx / (streams * stream_len);
+    const unsigned int rest = idx - t * streams * stream_len;
+    const unsigned int s = rest / stream_len;
+    const unsigned int i = rest % stream_len;
+    residual[(size_t)t * streams * stream_len + (size_t)s * stream_len + i] +=
+        block[(size_t)t * stream_len + i] * w[(size_t)t * streams + s];
+}
+
 // ------------------------------------------------------------------ copy_range
 
 // A copy of a range of one buffer into a range of another. The two buffers

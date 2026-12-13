@@ -142,9 +142,66 @@ fn the_combine_adds_the_block_output_to_every_stream() {
     close(&read_f32(&b, &residual), &[1.0 + 5.0, 2.0 + 10.0, 3.0, 4.0]);
 }
 
-/// Splitting the merged projection of a gated delta net is a copy of a range
-/// of the buffer, and a range that runs past the end is refused.
+/// The combine of a window of rows is the combine of every row on its own, to
+/// the last bit: the streams of a row are scaled by the weights of that row and
+/// nothing else.
 #[test]
+fn the_combine_of_a_window_is_the_combine_of_every_row() {
+    let b = CpuRefBackend::new();
+    let (rows, streams, len) = (3usize, 2usize, 2usize);
+    let residual: Vec<f32> = (0..rows * streams * len).map(|i| i as f32).collect();
+    let block: Vec<f32> = (0..rows * len).map(|i| 10.0 * (i as f32 + 1.0)).collect();
+    let w: Vec<f32> = vec![0.5, 0.0, 2.0, -1.0, 1.0, 0.25];
+
+    let mut got = f32_buf(&b, &residual);
+    b.stream_axpy_rows(
+        &mut got,
+        &f32_buf(&b, &block),
+        &f32_buf(&b, &w),
+        rows,
+        streams,
+        len,
+    )
+    .unwrap();
+    let got = read_f32(&b, &got);
+
+    let mut want = Vec::new();
+    for t in 0..rows {
+        let mut row = f32_buf(&b, &residual[t * streams * len..(t + 1) * streams * len]);
+        let row_block = f32_buf(&b, &block[t * len..(t + 1) * len]);
+        let row_w = f32_buf(&b, &w[t * streams..(t + 1) * streams]);
+        b.stream_axpy(&mut row, &row_block, &row_w, streams, len)
+            .unwrap();
+        want.extend(read_f32(&b, &row));
+    }
+
+    assert_eq!(got.len(), want.len());
+    for (i, (a, c)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            c.to_bits(),
+            "element {i}: the window gave {a}, the row on its own gave {c}"
+        );
+    }
+}
+
+/// A window that does not hold the streams of every row is refused rather than
+/// read past its end.
+#[test]
+fn the_combine_of_a_window_refuses_a_row_it_does_not_hold() {
+    let b = CpuRefBackend::new();
+    let mut residual = f32_buf(&b, &[0.0; 4]);
+    let block = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0]);
+    let w = f32_buf(&b, &[1.0, 1.0, 1.0, 1.0]);
+    assert!(
+        b.stream_axpy_rows(&mut residual, &block, &w, 2, 2, 2)
+            .is_err(),
+        "two rows of two streams of two are asked of a residual of four"
+    );
+}
+
+/// Splitting the merged projection of a gated delta net is a copy of a range
+/// of the buffer, and a range that runs past the end is refused.#[test]
 fn a_range_copy_moves_exactly_the_elements_it_names() {
     let b = CpuRefBackend::new();
     let src = f32_buf(&b, &[1.0, 2.0, 3.0, 4.0, 5.0]);

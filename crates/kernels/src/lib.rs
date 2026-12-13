@@ -663,6 +663,27 @@ pub trait Backend {
         Err(Self::unimplemented("stream_axpy"))
     }
 
+    /// The same scatter for every row of a window at once:
+    /// `residual[t * streams * stream_len + s * stream_len + i] +=
+    /// block[t * stream_len + i] * w[t * streams + s]`.
+    ///
+    /// `residual` holds `rows * streams * stream_len` elements, `block` holds
+    /// `rows * stream_len` and `w` holds `rows * streams`. The arithmetic of
+    /// an element is the arithmetic of [`Self::stream_axpy`] on its own row,
+    /// so a window of rows and a row at a time agree to the last bit. A buffer
+    /// that is too small for its part is refused and nothing is written.
+    fn stream_axpy_rows(
+        &self,
+        _residual: &mut Self::Buf,
+        _block: &Self::Buf,
+        _w: &Self::Buf,
+        _rows: usize,
+        _streams: usize,
+        _stream_len: usize,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("stream_axpy_rows"))
+    }
+
     /// Copy `len` f32 elements from `src` starting at element `src_start` to
     /// `dst` starting at element `dst_start`.
     ///
