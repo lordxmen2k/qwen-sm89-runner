@@ -362,6 +362,52 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         );
     }
 
+    // The uploads of one token, by the site that made them, and what the slab
+    // of experts holds at the end of the run. The upload columns of the table
+    // above say how many bytes a token moved onto the card; this says whose
+    // they were, which is the difference between a cache of experts that
+    // stopped converging and a cache of dense weights that never held.
+    if let Some(mut sites) = engine.backend().upload_sites() {
+        sites.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        println!("\nthe uploads of one token, by the site that made them:");
+        println!(
+            "{:>20}  {:>9}  {:>10}  {:>10}  {:>7}",
+            "site", "copies", "ms", "KiB", "share"
+        );
+        for site in &sites {
+            println!(
+                "{:>20}  {:>9.2}  {:>10.3}  {:>10.1}  {:>6.2}%",
+                site.name,
+                site.calls as f64 / total.tokens.max(1) as f64,
+                site.nanos as f64 / total.tokens.max(1) as f64 / 1_000_000.0,
+                site.bytes as f64 / total.tokens.max(1) as f64 / 1024.0,
+                100.0 * site.bytes as f64 / total.upload_bytes.max(1) as f64,
+            );
+        }
+        let bytes: u64 = sites.iter().map(|site| site.bytes).sum();
+        let nanos: u64 = sites.iter().map(|site| site.nanos).sum();
+        // The sites do not add up to the counter, and the difference is not
+        // noise: `upload_bytes` adds to the totals without naming a site, so
+        // every upload made through it is counted and attributed to nobody.
+        // The downloads above do add up, because nothing makes a download
+        // without naming its site.
+        println!(
+            "the sites add up to {bytes} bytes and {:.1} ms, and the counter of the tokens holds \
+             {} bytes and {:.1} ms: {} bytes a token were counted and attributed to no site",
+            nanos as f64 / 1e6,
+            total.upload_bytes,
+            total.upload_nanos as f64 / 1e6,
+            total.upload_bytes.saturating_sub(bytes) / total.tokens.max(1),
+        );
+    }
+    println!(
+        "\nexpert cache: {} slots of {} bytes, holding {} experts, {} in use",
+        engine.expert_slots(),
+        engine.expert_slot_bytes(),
+        engine.resident_experts(),
+        engine.experts_in_use(),
+    );
+
     // What one token spends in each region of the engine, when the regions were
     // measured. A device region is the work the device did, with the device idle
     // before it and waited for after it; a host region is whatever the host

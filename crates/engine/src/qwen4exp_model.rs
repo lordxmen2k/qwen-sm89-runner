@@ -1119,6 +1119,12 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         self.experts.used()
     }
 
+    /// How many experts a fetch is holding right now: the ones whose slot may
+    /// not be given away, because the launches that follow read them there.
+    pub fn experts_in_use(&self) -> usize {
+        self.experts.in_use()
+    }
+
     /// The budget of expert bytes this engine was given, when it has one.
     pub fn expert_budget(&self) -> Option<usize> {
         self.experts.budget()
