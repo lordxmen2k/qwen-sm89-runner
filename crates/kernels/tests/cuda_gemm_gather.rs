@@ -241,7 +241,7 @@ fn a_group_longer_than_one_slice_is_split_and_still_bit_identical() {
     let ty = GgmlType::Q4K;
     let (w, offsets) = matrices(ty, rows, cols, 2, &[0, 2], 91);
 
-    for batch in [17usize, 40] {
+    for batch in [17usize, 20, 40, 45] {
         // The first matrix takes all the tokens but the last three, the second
         // takes those, so both a long group and a short one are covered.
         let first: Vec<u32> = (0..batch as u32 - 3).collect();

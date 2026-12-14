@@ -317,6 +317,81 @@ fn the_regions_of_a_prompt_read_in_windows_are_measured() {
             "the prompt touched {distinct} distinct experts of the {} layers, at most {widest} in one layer",
             cfg.trunk_layers
         );
+
+        // What the gather of the experts streams. A kernel reads a matrix once
+        // for every slice of tokens routed to it, so the bytes are the passes
+        // times the size of the matrix and not the distinct experts times it: a
+        // group of seventeen tokens is one pass of twenty and three of eight.
+        // The width of a slice belongs to the kernel, and it is not the same
+        // for every matrix of an expert.
+        let tensors = model.tensors().expect("the tensors are listed");
+        let mut matrices: Vec<(usize, usize)> = Vec::new();
+        for name in [
+            &map.layers[0].moe.gate_experts,
+            &map.layers[0].moe.up_experts,
+            &map.layers[0].moe.down_experts,
+        ] {
+            let tensor = tensors
+                .iter()
+                .find(|t| t.info.name == *name)
+                .expect("the tensor of the experts is there");
+            let cols = tensor.info.dims[0] as u64;
+            let rows = tensor.info.dims[1] as usize;
+            let bytes = rows
+                * quant::byte_len(tensor.info.ggml_type, cols)
+                    .expect("the type of the experts has a size") as usize;
+            let ty = quant::GgmlType::from_id(tensor.info.ggml_type)
+                .expect("the type of the experts is known");
+            matrices.push((bytes, kernels::cuda::gather_vectors_per_pass(ty)));
+        }
+        let one_expert: usize = matrices.iter().map(|(bytes, _)| *bytes).sum();
+        let mut passes_of = vec![0usize; matrices.len()];
+        for layer in 0..cfg.trunk_layers {
+            for chunk in record.layer(layer).chunks(window.max(1)) {
+                let mut tokens_of = std::collections::BTreeMap::new();
+                for experts in chunk {
+                    for expert in experts {
+                        *tokens_of.entry(*expert).or_insert(0usize) += 1;
+                    }
+                }
+                for (at, (_, per_pass)) in matrices.iter().enumerate() {
+                    passes_of[at] += tokens_of
+                        .values()
+                        .map(|n| n.div_ceil(*per_pass))
+                        .sum::<usize>();
+                }
+            }
+        }
+        let streamed: usize = matrices
+            .iter()
+            .zip(passes_of.iter())
+            .map(|((bytes, _), passes)| bytes * passes)
+            .sum();
+        let experts_ms = regions
+            .iter()
+            .find(|(name, _, _)| name == "window_tail:experts")
+            .map(|(_, _, nanos)| *nanos as f64 / 1e6)
+            .unwrap_or(0.0);
+        println!(
+            "the gather streamed {} MiB of weights, {:.1} GB/s over {experts_ms:.1} ms, of {one_expert} bytes an expert",
+            streamed / (1024 * 1024),
+            if experts_ms > 0.0 {
+                streamed as f64 / 1e9 / (experts_ms / 1e3)
+            } else {
+                0.0
+            }
+        );
+        println!(
+            "  passes: {}",
+            matrices
+                .iter()
+                .zip(passes_of.iter())
+                .map(|((bytes, per_pass), passes)| format!(
+                    "{passes} of {bytes} bytes in slices of {per_pass}"
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     engine.record_expert_use(false);
 

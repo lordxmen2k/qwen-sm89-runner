@@ -834,15 +834,154 @@ extern "C" __global__ __launch_bounds__(256, 2) void NAME(                     \
     }                                                                          \
 }
 
+// The gather of the types a mixture-of-experts layer is made of: a decoder that
+// reads the eight elements of a lane at once, several rows a warp, and more
+// vectors a pass.
+//
+// Measured at the shape of one expert of the 35B, 512 x 2048 of IQ4_XS, with
+// the routing the model produces for a window of 256 tokens: 117 experts, 17.5
+// tokens an expert, 2.6 passes over the weights. `gemm_gather_speed` prints it.
+//
+//   rows a warp  vectors  registers  spill  ms a launch
+//        1          8        128       0       1.907   the kernel above
+//        1          8        128       0       1.697   + the decoder below
+//        2          8         80       0       1.603
+//        2         16        124       0       1.399
+//        2         24        118       0       1.228   this one
+//        4         16        128      40       1.335
+//        4         20        128      48       1.049
+//        4         24        128     128       1.118
+//
+// The table is the kernel read back to back on the same 62 MB of weights, which
+// is not what a prompt does: a prompt streams 7.9 GB of experts, and the last
+// two rows are the fastest in the table and the slowest in the product. Four
+// rows a warp with twenty vectors took the experts of a 256-token prompt from
+// 267 ms to 1631 ms, because a kernel that spills 48 bytes and touches twenty
+// token rows for every row it owns cannot keep the cold weights in flight. Two
+// rows a warp with twenty-four vectors is the fastest point that does not spill,
+// and it takes the prompt from 170.0 to 183.6 tokens a second, measured with
+// the two builds interleaved six times so that both saw the same machine.
+//
+// The weights are read once for every slice of vectors, so a wider slice reads
+// them less often and decodes them less often; rows a warp share the activation
+// between the rows, which is what a wider slice has to pay for in registers.
+// Three rows a warp measured 1.123 with 24 vectors, but on 510 of the 512 rows,
+// which is not a shape this model has.
+//
+// Two ablations say what this kernel is not bound by. With the decoding of the
+// weights replaced by a read of the same bytes, it takes 1.323 ms: decoding is
+// 31% of it, which is what the decoder below is for. With every activation read
+// made a broadcast of one address, it takes 1.723 ms against 1.697 for the
+// addresses it really reads: the spread of the activation is not the cost.
+//
+// The host launches this only when the row count divides by RPW. A warp that
+// owned a part of the last rows would need a count of its own in the inner loop,
+// and that measured 1.647 ms against 1.049 ms at four rows a warp: the guard
+// costs more than the rows it saves. A row count that does not divide is read by
+// the kernel above, which the same file instantiates for these two types under a
+// `_rows` name.
+#define BARRACUDA_GEMM_GATHER_WIDE(NAME, LANE8, BLOCK, TYPESIZE, RPW, BATCH)     \
+extern "C" __global__ __launch_bounds__(256, 2) void NAME(                     \
+    const unsigned char* __restrict__ w,                                       \
+    const unsigned long long* __restrict__ offsets,                            \
+    const unsigned int* __restrict__ starts,                                   \
+    const unsigned int* __restrict__ xtokens,                                  \
+    const unsigned int* __restrict__ ytokens,                                  \
+    const float* __restrict__ x,                                               \
+    float* __restrict__ y,                                                     \
+    unsigned int rows,                                                         \
+    unsigned int cols,                                                         \
+    unsigned int count)                                                        \
+{                                                                              \
+    const unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;    \
+    const unsigned int lane = threadIdx.x & 31u;                               \
+    const unsigned int matrix = blockIdx.y;                                    \
+    const unsigned int row = warp * (RPW);                                     \
+    if (row + (RPW) > rows || matrix >= count) {                               \
+        return;                                                                \
+    }                                                                          \
+    const unsigned int first_token = starts[matrix];                           \
+    const unsigned int end_token = starts[matrix + 1u];                        \
+    if (first_token >= end_token) {                                            \
+        return;                                                                \
+    }                                                                          \
+    const unsigned int nblocks = cols / BLOCK;                                 \
+    const unsigned int per_lane = BLOCK / 32u;                                 \
+    const unsigned int first = lane * per_lane;                                \
+    const unsigned char* weights =                                             \
+        w + offsets[matrix] + (size_t)row * nblocks * TYPESIZE;                \
+    const size_t row_stride = (size_t)nblocks * TYPESIZE;                      \
+    for (unsigned int chunk = first_token; chunk < end_token;                  \
+         chunk += (unsigned int)(BATCH)) {                                     \
+        const unsigned int rest = end_token - chunk;                           \
+        const unsigned int n = rest < (BATCH) ? rest : (BATCH);                \
+        unsigned int tok[BATCH];                                               \
+        float acc[RPW][BATCH];                                                 \
+        for (unsigned int b = 0; b < (BATCH); ++b) {                           \
+            tok[b] = (b < n) ? xtokens[chunk + b] : 0u;                        \
+        }                                                                      \
+        for (unsigned int r = 0; r < (RPW); ++r) {                             \
+            for (unsigned int b = 0; b < (BATCH); ++b) {                       \
+                acc[r][b] = 0.0f;                                              \
+            }                                                                  \
+        }                                                                      \
+        for (unsigned int i = 0; i < nblocks; ++i) {                           \
+            const unsigned int base = i * BLOCK + first;                       \
+            float lw[RPW][8];                                                  \
+            for (unsigned int r = 0; r < (RPW); ++r) {                         \
+                LANE8(weights + (size_t)r * row_stride                         \
+                      + (size_t)i * TYPESIZE, first, lw[r]);                   \
+            }                                                                  \
+            for (unsigned int b = 0; b < (BATCH); ++b) {                       \
+                if (b < n) {                                                   \
+                    const float4 v0 = *(const float4*)(                        \
+                        x + (size_t)tok[b] * cols + base);                     \
+                    const float4 v1 = *(const float4*)(                        \
+                        x + (size_t)tok[b] * cols + base + 4u);                \
+                    for (unsigned int r = 0; r < (RPW); ++r) {                 \
+                        /* The order of the accessor: eight products into a    \
+                           part of the block, then the block into the row. */  \
+                        float p = 0.0f;                                        \
+                        p += lw[r][0] * v0.x;                                  \
+                        p += lw[r][1] * v0.y;                                  \
+                        p += lw[r][2] * v0.z;                                  \
+                        p += lw[r][3] * v0.w;                                  \
+                        p += lw[r][4] * v1.x;                                  \
+                        p += lw[r][5] * v1.y;                                  \
+                        p += lw[r][6] * v1.z;                                  \
+                        p += lw[r][7] * v1.w;                                  \
+                        acc[r][b] += p;                                        \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        for (unsigned int b = 0; b < (BATCH); ++b) {                           \
+            if (b < n) {                                                       \
+                const unsigned int ytok = ytokens[chunk + b];                  \
+                for (unsigned int r = 0; r < (RPW); ++r) {                     \
+                    const float sum = barracuda_warp_sum(acc[r][b]);           \
+                    if (lane == 0) {                                           \
+                        y[(size_t)ytok * rows + row + r] = sum;                \
+                    }                                                          \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+}
+
 BARRACUDA_GEMM_GATHER(gemm_gather_q4_0, q4_0_elem, 32, 18, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q4_1, q4_1_elem, 32, 20, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q5_0, q5_0_elem, 32, 22, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q5_1, q5_1_elem, 32, 24, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q8_0, q8_0_elem, 32, 34, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_iq4_nl, iq4nl_elem, 32, 18, 0)
-BARRACUDA_GEMM_GATHER(gemm_gather_q4_k, q4k_elem, QK_K, 144, 0)
+BARRACUDA_GEMM_GATHER_WIDE(gemm_gather_q4_k, q4k_lane8, QK_K, 144, 2, 24)
 BARRACUDA_GEMM_GATHER(gemm_gather_q6_k, q6k_elem, QK_K, 210, 0)
-BARRACUDA_GEMM_GATHER(gemm_gather_iq4_xs, iq4xs_elem, QK_K, 136, 0)
+BARRACUDA_GEMM_GATHER_WIDE(gemm_gather_iq4_xs, iq4xs_lane8, QK_K, 136, 2, 24)
+// The same two types for a row count the wide kernels cannot read, which is
+// what the host launches when the rows do not divide by four.
+BARRACUDA_GEMM_GATHER(gemm_gather_q4_k_rows, q4k_elem, QK_K, 144, 0)
+BARRACUDA_GEMM_GATHER(gemm_gather_iq4_xs_rows, iq4xs_elem, QK_K, 136, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q2_k, q2k_elem, QK_K, 84, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q3_k, q3k_elem, QK_K, 110, 0)
 BARRACUDA_GEMM_GATHER(gemm_gather_q5_k, q5k_elem, QK_K, 176, 0)

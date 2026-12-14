@@ -86,10 +86,12 @@ const KERNEL_NAMES: &[&str] = &[
     "gemm_gather_q2_k",
     "gemm_gather_q3_k",
     "gemm_gather_q4_k",
+    "gemm_gather_q4_k_rows",
     "gemm_gather_q5_k",
     "gemm_gather_q6_k",
     "gemm_gather_iq4_nl",
     "gemm_gather_iq4_xs",
+    "gemm_gather_iq4_xs_rows",
     "gemm_gather_iq3_xxs",
     "gemm_gather_iq3_s",
     "gather_f32",
@@ -880,26 +882,55 @@ fn gemm_kernel(ty: GgmlType) -> &'static str {
 }
 
 /// The committed kernel that computes the gathered batched form for one weight
-/// type.
-fn gemm_gather_kernel(ty: GgmlType) -> &'static str {
+/// type and one row count, and how many rows of the matrix one of its warps
+/// owns.
+///
+/// Two types have a wide form that gives a warp four rows and reads twenty
+/// vectors a pass. It needs the row count to divide by four, because a warp
+/// that owned a part of the last rows would have to carry a count through the
+/// inner loop, and that was measured at 1.647 ms against 1.049 ms for the form
+/// that does not: the guard costs more than the rows it saves. A row count that
+/// does not divide reads the same weights with the kernel beside it.
+fn gemm_gather_kernel(ty: GgmlType, rows: usize) -> (&'static str, u32) {
+    let wide = rows % WIDE_GATHER_ROWS == 0;
     match ty {
-        GgmlType::F32 => "gemm_gather_f32",
-        GgmlType::F16 => "gemm_gather_f16",
-        GgmlType::Bf16 => "gemm_gather_bf16",
-        GgmlType::Q4_0 => "gemm_gather_q4_0",
-        GgmlType::Q4_1 => "gemm_gather_q4_1",
-        GgmlType::Q5_0 => "gemm_gather_q5_0",
-        GgmlType::Q5_1 => "gemm_gather_q5_1",
-        GgmlType::Q8_0 => "gemm_gather_q8_0",
-        GgmlType::Q2K => "gemm_gather_q2_k",
-        GgmlType::Q3K => "gemm_gather_q3_k",
-        GgmlType::Q4K => "gemm_gather_q4_k",
-        GgmlType::Q5K => "gemm_gather_q5_k",
-        GgmlType::Q6K => "gemm_gather_q6_k",
-        GgmlType::Iq4Nl => "gemm_gather_iq4_nl",
-        GgmlType::Iq4Xs => "gemm_gather_iq4_xs",
-        GgmlType::Iq3Xxs => "gemm_gather_iq3_xxs",
-        GgmlType::Iq3S => "gemm_gather_iq3_s",
+        GgmlType::F32 => ("gemm_gather_f32", 1),
+        GgmlType::F16 => ("gemm_gather_f16", 1),
+        GgmlType::Bf16 => ("gemm_gather_bf16", 1),
+        GgmlType::Q4_0 => ("gemm_gather_q4_0", 1),
+        GgmlType::Q4_1 => ("gemm_gather_q4_1", 1),
+        GgmlType::Q5_0 => ("gemm_gather_q5_0", 1),
+        GgmlType::Q5_1 => ("gemm_gather_q5_1", 1),
+        GgmlType::Q8_0 => ("gemm_gather_q8_0", 1),
+        GgmlType::Q2K => ("gemm_gather_q2_k", 1),
+        GgmlType::Q3K => ("gemm_gather_q3_k", 1),
+        GgmlType::Q4K if wide => ("gemm_gather_q4_k", WIDE_GATHER_ROWS as u32),
+        GgmlType::Q4K => ("gemm_gather_q4_k_rows", 1),
+        GgmlType::Q5K => ("gemm_gather_q5_k", 1),
+        GgmlType::Q6K => ("gemm_gather_q6_k", 1),
+        GgmlType::Iq4Nl => ("gemm_gather_iq4_nl", 1),
+        GgmlType::Iq4Xs if wide => ("gemm_gather_iq4_xs", WIDE_GATHER_ROWS as u32),
+        GgmlType::Iq4Xs => ("gemm_gather_iq4_xs_rows", 1),
+        GgmlType::Iq3Xxs => ("gemm_gather_iq3_xxs", 1),
+        GgmlType::Iq3S => ("gemm_gather_iq3_s", 1),
+    }
+}
+
+/// The rows a warp of the wide gathered kernel owns: the `RPW` of its
+/// instantiation in `kernels/gemv.cu`.
+const WIDE_GATHER_ROWS: usize = 2;
+
+/// The vectors one pass of the gathered kernel carries for one weight type: the
+/// `BATCH` of its instantiation in `kernels/gemv.cu`.
+///
+/// A reader who wants the bytes a gather streams needs this, because the kernel
+/// reads a matrix once for every slice of this many tokens. A kernel that
+/// changed it without this changing would make that count wrong and not the
+/// answer, so the two are named in the same place.
+pub fn gather_vectors_per_pass(ty: GgmlType) -> usize {
+    match ty {
+        GgmlType::Iq4Xs | GgmlType::Q4K => 24,
+        _ => 8,
     }
 }
 
@@ -4901,11 +4932,11 @@ impl CudaBackend {
             KernelError::Backend("gemm_gather: the y row window is missing".into())
         })?;
 
-        let name = gemm_gather_kernel(ty);
+        let (name, rows_per_warp) = gemm_gather_kernel(ty, rows);
         let rows_u32 = as_u32(rows, "gemm_gather rows")?;
         let cols_u32 = as_u32(cols, "gemm_gather cols")?;
         let count_u32 = as_u32(count, "gemm_gather count")?;
-        let rows_per_block = GEMV_THREADS / 32;
+        let rows_per_block = (GEMV_THREADS / 32) * rows_per_warp;
         let cfg = LaunchConfig {
             grid_dim: (rows_u32.div_ceil(rows_per_block).max(1), count_u32, 1),
             block_dim: (GEMV_THREADS, 1, 1),

@@ -63,6 +63,64 @@ __device__ __forceinline__ float q4k_elem(const unsigned char* blk, int j) {
     return d * (float)sc * (float)nib - dmin * (float)m;
 }
 
+// The codebook as floats in constant memory, for the decoders below that read a
+// whole run of elements at once. The accessor converts a signed char to a float
+// for every element it decodes; these do not, and the values are the same
+// integers, which are exact in an f32.
+static __constant__ float kvalues_iq4nl_f[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+    1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
+};
+
+// The eight elements a lane owns of a block, decoded at once.
+//
+// A lane of a 256-wide block owns eight consecutive elements, and eight
+// consecutive elements never straddle a group of 32, so the scale, the fp16
+// exponents and the nibble half are the same for all eight. The accessor above
+// reads them eight times for the same answer; these read them once and read the
+// codes as the eight consecutive bytes they are. The arithmetic is the
+// arithmetic of the accessor, in the same order, so a value here and a value
+// there are the same bits.
+__device__ __forceinline__ void iq4xs_lane8(const unsigned char* blk, unsigned int first, float* out) {
+    const unsigned int ib = first >> 5;           // one scale per 32 weights
+    const float d = fp16_to_f32(blk);
+    const unsigned int scales_h = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
+    const unsigned int sl = blk[4u + (ib >> 1)];
+    const int ls = (int)((sl >> (4u * (ib & 1u))) & 0xFu)
+                 | (int)(((scales_h >> (2u * ib)) & 3u) << 4);
+    const float dl = d * (float)(ls - 32);
+    // The eight codes are eight consecutive bytes of the sixteen a scale group
+    // owns, and whether they are the low or the high nibble depends only on the
+    // lane: bit 3 of the first element says which half of the sixteen, bit 4
+    // says which nibble.
+    const unsigned int byte_at = ((first & 8u) >> 3) * 8u;
+    const unsigned int shift = ((first & 16u) >> 4) * 4u;
+    const unsigned char* qs = blk + 8u + ib * 16u + byte_at;
+#pragma unroll
+    for (unsigned int k = 0; k < 8u; ++k) {
+        const unsigned int code = ((unsigned int)qs[k] >> shift) & 0xFu;
+        out[k] = dl * kvalues_iq4nl_f[code];
+    }
+}
+
+__device__ __forceinline__ void q4k_lane8(const unsigned char* blk, unsigned int first, float* out) {
+    const float d = fp16_to_f32(blk);
+    const float dmin = fp16_to_f32(blk + 2);
+    const unsigned int group = first >> 6;        // one per 64 weights
+    const unsigned int sub = (first >> 5) & 1u;   // one per 32 weights
+    int sc, m;
+    q4k_scale_min(blk + 4, (int)(group * 2u + sub), &sc, &m);
+    const float dsc = d * (float)sc;
+    const float dmm = dmin * (float)m;
+    const unsigned char* q = blk + 16u + group * 32u + (first & 31u);
+    const unsigned int shift = sub ? 4u : 0u;
+#pragma unroll
+    for (unsigned int k = 0; k < 8u; ++k) {
+        const float nib = (float)(((unsigned int)q[k] >> shift) & 0xFu);
+        out[k] = dsc * nib - dmm;
+    }
+}
+
 // block_q6_K: { u8 ql[128]; u8 qh[64]; i8 scales[16]; fp16 d } = 210 bytes.
 __device__ __forceinline__ float q6k_elem(const unsigned char* blk, int j) {
     const unsigned char* ql = blk;
