@@ -50,10 +50,10 @@ impl RunMode {
     ///
     /// A share of what the machine has, never below the floor of the mode. A
     /// total that could not be measured leaves the floor, which is a policy
-    /// and not a measurement. The card is left what it needs to keep a large
-    /// allocation resident on top of that, whatever the mode asks for: a mode
-    /// that leaves less does not get a faster token, it gets a token the
-    /// driver pages.
+    /// and not a measurement. The card is left a headroom on top of that,
+    /// whatever the mode asks for: on the card that was measured a token got
+    /// slower once less was left free, and no mode was measured to gain
+    /// anything by leaving less.
     pub fn reserve(self, vram_total_bytes: Option<u64>, ram_total_bytes: Option<u64>) -> Reserve {
         let (vram_share, vram_floor, ram_share, ram_floor) = match self {
             RunMode::Normal => (10u64, GIB, 25u64, 4 * GIB),
@@ -62,7 +62,7 @@ impl RunMode {
         };
         Reserve {
             vram_bytes: reserve_bytes(vram_total_bytes, vram_share, vram_floor)
-                .max(resident_vram_bytes(vram_total_bytes)),
+                .max(card_headroom_bytes(vram_total_bytes)),
             ram_bytes: reserve_bytes(ram_total_bytes, ram_share, ram_floor),
         }
     }
@@ -85,24 +85,25 @@ fn reserve_bytes(total: Option<u64>, share: u64, floor: u64) -> usize {
     from_share.max(floor) as usize
 }
 
-/// The share of a card that has to stay free for a large allocation to stay
-/// resident, in percent.
+/// The share of a card that is left free, in percent.
 ///
 /// Measured on a 12,282 MiB card with one build and one model: a token took
 /// 21.8 ms with 1,442 MiB left free (11.7% of the card), 38.3 ms with 1,307 MiB
 /// (10.6%), 60.3 ms with 1,129 MiB (9.2%) and 82.2 ms with 788 MiB (6.4%).
-/// The edge was found on one card, so the share is set above what was seen.
-const RESIDENT_VRAM_SHARE: u64 = 15;
+/// What made the token slower was not established, and a later run with 861 MiB
+/// free was not slow, so the share is a margin above the worst that was seen
+/// and not a threshold that was proved.
+const CARD_HEADROOM_SHARE: u64 = 15;
 
 /// What a card is left when its size could not be read.
-const RESIDENT_VRAM_FLOOR: u64 = GIB;
+const CARD_HEADROOM_FLOOR: u64 = GIB;
 
-/// What a card needs left free to keep a large allocation resident.
-fn resident_vram_bytes(vram_total_bytes: Option<u64>) -> usize {
+/// What a card is left free, whatever the mode asks for.
+fn card_headroom_bytes(vram_total_bytes: Option<u64>) -> usize {
     let share = vram_total_bytes
-        .map(|total| total / 100 * RESIDENT_VRAM_SHARE)
+        .map(|total| total / 100 * CARD_HEADROOM_SHARE)
         .unwrap_or(0);
-    share.max(RESIDENT_VRAM_FLOOR) as usize
+    share.max(CARD_HEADROOM_FLOOR) as usize
 }
 
 /// What the operating system keeps, as the user and the mode between them
