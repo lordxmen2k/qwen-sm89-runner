@@ -24,23 +24,32 @@
 //! never leaves. A fetch that needs more experts at once than the slab has
 //! slots is refused by name rather than answered with another expert's weights.
 //!
-//! Of the experts nobody is reading, the one asked for last is the one that
-//! leaves. A forward pass reads the experts of a layer together and reads the
-//! layers in the same order in every window, so the expert it read longest ago
-//! is the one the next window asks for first, and a cache that gave its slot to
-//! that one would miss on every ask as soon as it was full. The expert read
-//! last is not asked for again until the next window reaches its layer, which
-//! is the farthest away of all of them. That is worth a great deal when the
-//! slab is a little smaller than the experts a whole prompt touches, which is
-//! what a budget leaves on a card that cannot hold the model: the misses are
-//! then the few experts that do not fit, and not every expert of every layer.
+//! Of the experts nobody is reading, the one asked for longest ago is the one
+//! that leaves. A slab larger than the experts a run touches can do better by
+//! leaving the one asked for *last*: a forward pass reads its layers in the
+//! same order every token, so the expert it read last is the farthest from
+//! being asked for again. That is not the slab this model has. The budget of
+//! this card leaves 4,650 slots and a run of 2,500 tokens touches 6,257
+//! experts, so the slab is always smaller than the working set, and the expert
+//! asked for last is then one of the busiest there is: leaving it misses on
+//! the asks that follow.
+//!
+//! Which of the two is right is a question about the run and not about the
+//! cache, so it was measured rather than argued. `cargo test -p barracuda
+//! --test expert_policy -- --ignored --nocapture` replays the routing of a run
+//! against both choices at the size of the real slab: leaving the one asked
+//! for last uploads 40.4 experts a token, leaving the one asked for longest ago
+//! uploads 3.2, and the best a policy that knows the whole run could do is 2.7.
+//! A second sequence of tokens whose ids have nothing to do with the first
+//! gives 45.8, 3.6 and 2.7, so the difference belongs to the model and not to
+//! the tokens the profile happens to feed it.
 //!
 //! Nothing here changes what a forward pass computes: the same bytes reach the
 //! same kernels whether an expert was held or freshly uploaded, which the
 //! engine's tests pin by comparing the logits of a run with a cache and a run
 //! without one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use kernels::Backend;
 
@@ -62,7 +71,7 @@ pub struct ExpertCache<B: Backend> {
     /// The slot of every expert the device holds.
     entries: HashMap<ExpertKey, usize>,
     /// The keys the device holds, least recent first.
-    order: Vec<ExpertKey>,
+    order: VecDeque<ExpertKey>,
     /// The keys a fetch has taken and the launches after it have yet to read.
     /// None of them may give its slot away.
     pinned: HashSet<ExpertKey>,
@@ -90,7 +99,7 @@ impl<B: Backend> ExpertCache<B> {
             slots,
             slab: None,
             entries: HashMap::new(),
-            order: Vec::new(),
+            order: VecDeque::new(),
             pinned: HashSet::new(),
             used: 0,
         }
@@ -195,7 +204,7 @@ impl<B: Backend> ExpertCache<B> {
         } else {
             self.order.len()
         };
-        self.order.push(key);
+        self.order.push_back(key);
         self.entries.insert(key, slot);
         self.pinned.insert(key);
         self.used += self.slot_bytes;
@@ -227,17 +236,15 @@ impl<B: Backend> ExpertCache<B> {
     /// The experts in use are passed over: the launches that follow the fetch
     /// that took them read them where they are, and a slot given away would
     /// hand those launches the bytes of another expert. Of the others, the one
-    /// asked for last leaves. A forward pass reads the experts of a layer
-    /// together and reads the layers in the same order in every window, so the
-    /// expert it read longest ago is the one the next window asks for first: a
-    /// slab that gave its slot to that expert misses on every ask once it is
-    /// full, where the expert read last is not asked for again until the next
-    /// window reaches its layer.
+    /// asked for longest ago leaves, which is the front of the list: a fetch
+    /// reads its experts together and touches them as it takes them, so the
+    /// experts in use are the last ones in the list and the front is free
+    /// unless the slab is smaller than a fetch.
     fn evict(&mut self, layer: usize) -> Result<usize, EngineError> {
         let in_use = self.pinned.len();
         let mut passed_over: Vec<ExpertKey> = Vec::new();
         let leaving = loop {
-            match self.order.pop() {
+            match self.order.pop_front() {
                 Some(key) if self.pinned.contains(&key) => passed_over.push(key),
                 Some(key) => break key,
                 None => {
@@ -245,7 +252,7 @@ impl<B: Backend> ExpertCache<B> {
                     // handing the launches that are about to run the bytes of
                     // another expert, so the fetch is refused by name.
                     while let Some(key) = passed_over.pop() {
-                        self.order.push(key);
+                        self.order.push_front(key);
                     }
                     return Err(EngineError::WeightTooLarge {
                         name: format!("the {in_use} experts of layer {layer} read at once"),
@@ -257,7 +264,7 @@ impl<B: Backend> ExpertCache<B> {
         };
         // The experts passed over go back in the order they were in.
         while let Some(key) = passed_over.pop() {
-            self.order.push(key);
+            self.order.push_front(key);
         }
         let slot = self.entries.remove(&leaving).ok_or_else(|| {
             EngineError::MissingTensor(format!("expert {} of layer {}", leaving.1, leaving.0))
@@ -285,7 +292,7 @@ impl<B: Backend> ExpertCache<B> {
     fn touch(&mut self, key: ExpertKey) {
         if let Some(at) = self.order.iter().position(|held| *held == key) {
             self.order.remove(at);
-            self.order.push(key);
+            self.order.push_back(key);
         }
     }
 }
@@ -335,13 +342,11 @@ mod tests {
         assert_eq!(cache.used(), 16);
     }
 
-    /// Of the experts nobody is reading, the one asked for last is the one that
-    /// leaves. A run reads the experts of a layer together and reads the layers
-    /// in the same order every window, so the expert it read longest ago is the
-    /// one the next window asks for first, and a slab that gave its slot to
-    /// that expert would miss on every ask as soon as it was full.
+    /// Of the experts nobody is reading, the one asked for longest ago is the
+    /// one that leaves. This is the choice the measurements in the module
+    /// documentation are about, so it is pinned here as well.
     #[test]
-    fn the_expert_read_last_is_the_one_that_leaves_when_the_slab_is_full() {
+    fn the_expert_read_longest_ago_is_the_one_that_leaves_when_the_slab_is_full() {
         let b = backend();
         let mut cache = cache(2);
         cache.take(&b, 0, 0, 16, put!(b, 1)).unwrap();
@@ -352,8 +357,8 @@ mod tests {
         cache.release();
         cache.take(&b, 0, 2, 16, put!(b, 3)).unwrap();
 
-        assert!(!cache.holds(0, 0), "the expert read last leaves");
-        assert!(cache.holds(0, 1), "the expert read longest ago stays");
+        assert!(cache.holds(0, 0), "the expert read last stays");
+        assert!(!cache.holds(0, 1), "the expert read longest ago leaves");
         assert!(cache.holds(0, 2));
         assert_eq!(cache.used(), 32);
     }
@@ -449,43 +454,48 @@ mod tests {
         assert_eq!(&out[at..at + 16], &[7u8; 16]);
     }
 
-    /// The reason for the choice of the expert that leaves: a run that reads three
-    /// layers of three experts each, over and over, with a slab that holds two
-    /// of the three layers. Every round reads the layers in the same order and
-    /// reads the experts of a layer together, so the experts of the layer read
-    /// longest ago are the ones the next round asks for first. A slab that gave
-    /// its slot to those would ask for every expert of every round; a slab that
-    /// gives it to the layer read last asks for one layer a round.
+    /// The reason for the choice of the expert that leaves, in the regime this
+    /// model is in: a run whose working set is larger than the slab, and whose
+    /// reads are skewed, so a few experts are asked for over and over and the
+    /// rest are asked for once.
+    ///
+    /// The first round reads eight experts of a layer, four at a time, and the
+    /// slab holds four, so it ends the round holding the last four. Every round
+    /// after it reads the first four, which the slab no longer holds. The
+    /// second round uploads them and gives the four slots to them, because the
+    /// experts they replace are the ones asked for longest ago, and after that
+    /// round nothing misses: twelve uploads over the five rounds.
     #[test]
-    fn a_run_that_reads_its_layers_in_the_same_order_misses_on_one_layer_a_round() {
+    fn a_run_that_reads_a_few_experts_often_uploads_them_once() {
         let b = backend();
-        let mut cache = cache(6);
+        let mut cache = cache(4);
         let fills = std::cell::Cell::new(0usize);
         let mut fill = |buf: &mut CpuBuf, at: usize| {
             fills.set(fills.get() + 1);
             b.upload_at(buf, at, &[1u8; 16])
                 .map_err(EngineError::Kernel)
         };
-        for _round in 0..5 {
-            for layer in 0..3 {
-                for expert in 0..3 {
-                    cache.take(&b, layer, expert, 16, &mut fill).unwrap();
-                }
-                cache.release();
+        for half in 0..2 {
+            for expert in half * 4..half * 4 + 4 {
+                cache.take(&b, 0, expert, 16, &mut fill).unwrap();
             }
+            cache.release();
         }
-        // Nine asks a round, and the slab holds six of them. The first round
-        // asks for all nine; after it this run asks for three a round, and six
-        // every other round, because a fetch holds its own experts and the
-        // eviction has to reach past them: twenty-seven over the five rounds. A
-        // slab that gave its slot to the expert read longest ago asks for all
-        // nine every round, which is forty-five.
-        assert!(
-            fills.get() <= 30,
-            "the repeating run uploaded {} times",
-            fills.get()
+        assert_eq!(fills.get(), 8, "the first round reads eight experts");
+        assert!(cache.holds(0, 7) && !cache.holds(0, 3));
+
+        for _round in 0..4 {
+            for expert in 0..4 {
+                cache.take(&b, 0, expert, 16, &mut fill).unwrap();
+            }
+            cache.release();
+        }
+        assert_eq!(
+            fills.get(),
+            12,
+            "the four experts read over and over are uploaded once each"
         );
-        assert_eq!(cache.len(), 6, "the slab holds what it was built for");
+        assert_eq!(cache.len(), 4, "the slab holds what it was built for");
     }
 
     /// The slot an expert leaves is the slot the next one takes, so the slab
