@@ -208,14 +208,19 @@ fn a_context_that_was_asked_for_is_offered_on_the_host_alone_without_a_card() {
 fn the_budget_is_the_free_memory_minus_what_the_system_keeps() {
     let list = candidates(&machine(), balanced(), &|_, _| fitting_plan());
     // The card has 12 GiB in all and 8 GiB free. Balanced keeps 5% of the
-    // total, which is under the floor of 768 MiB, so the floor is kept.
-    assert_eq!(list[0].vram_budget_bytes, 8 * GIB - 768 * MIB);
+    // total, which is under its floor of 768 MiB, and a card has to keep 15%
+    // of itself free for a large allocation to stay resident, which is more
+    // than both: the 15% is what is kept.
+    assert_eq!(list[0].vram_budget_bytes, 8 * GIB - 12 * GIB / 100 * 15);
     // The host has 32 GiB in all and 16 GiB free. Balanced keeps 15% of the
     // total, which is above the floor of 3 GiB, so the share is kept.
     assert_eq!(list[6].vram_budget_bytes, 16 * GIB - 32 * GIB / 100 * 15);
 }
 
-/// A mode that leaves the system less gives the model more.
+/// A mode that leaves the system less gives the model more of the host, and
+/// nothing more of the card: every mode leaves a card what it needs to keep a
+/// large allocation resident, because a mode that leaves less does not get a
+/// faster token.
 #[test]
 fn performance_leaves_the_system_less_than_normal() {
     let normal = candidates(
@@ -228,11 +233,9 @@ fn performance_leaves_the_system_less_than_normal() {
         OsReserve::for_mode(RunMode::Performance),
         &|_, _| fitting_plan(),
     );
-    assert!(
-        performance[0].vram_budget_bytes > normal[0].vram_budget_bytes,
-        "the card: {} against {}",
-        performance[0].vram_budget_bytes,
-        normal[0].vram_budget_bytes
+    assert_eq!(
+        performance[0].vram_budget_bytes, normal[0].vram_budget_bytes,
+        "the card is left what it needs whatever the mode asks for"
     );
     assert!(
         performance[6].vram_budget_bytes > normal[6].vram_budget_bytes,

@@ -102,6 +102,45 @@ fn an_unmeasured_machine_gets_the_floor_of_the_mode() {
     }
 }
 
+/// A card has to keep memory free for a large allocation to stay resident, and
+/// no mode may leave it less than that.
+///
+/// Measured on a 12,282 MiB card, one build and one model: a token took 21.8 ms
+/// with 1,442 MiB left free, 38.3 ms with 1,307 MiB, 60.3 ms with 1,129 MiB and
+/// 82.2 ms with 788 MiB. Below about a tenth of the card the driver stops
+/// keeping the allocation resident and the token pays for it, so the mode a
+/// user picks is not a say in how little the card is left.
+#[test]
+fn every_mode_keeps_what_a_card_needs_to_keep_an_allocation_resident() {
+    for mode in RunMode::ALL {
+        let reserve = mode.reserve(Some(12 * GIB), Some(64 * GIB));
+        assert!(
+            reserve.vram_bytes as u64 >= 12 * GIB / 100 * 15,
+            "{mode:?} keeps {} bytes of a 12 GiB card",
+            reserve.vram_bytes
+        );
+    }
+}
+
+/// What a card keeps is a share of the card, so a bigger card keeps more.
+#[test]
+fn a_bigger_card_keeps_more_of_itself_free() {
+    let small = RunMode::Balanced.reserve(Some(8 * GIB), None).vram_bytes as u64;
+    let large = RunMode::Balanced.reserve(Some(24 * GIB), None).vram_bytes as u64;
+    assert_eq!(small, 8 * GIB / 100 * 15);
+    assert_eq!(large, 24 * GIB / 100 * 15);
+}
+
+/// A card whose size could not be read keeps the least that keeps an
+/// allocation resident, which is a policy and not a guess at the card.
+#[test]
+fn a_card_of_unknown_size_keeps_the_least_that_keeps_an_allocation_resident() {
+    for mode in RunMode::ALL {
+        let reserve = mode.reserve(None, None);
+        assert!(reserve.vram_bytes as u64 >= GIB, "{mode:?}");
+    }
+}
+
 #[test]
 fn the_note_names_what_is_needed_and_what_the_machine_has() {
     let machine = MachineMemory {
@@ -265,8 +304,11 @@ fn the_reserve_note_names_the_mode_and_what_the_system_keeps() {
     let note = reserve_note(OsReserve::for_mode(RunMode::Performance), &machine);
     assert!(note.contains("mode performance"), "the mode is named: {note}");
     assert!(
-        note.contains("the system keeps 512 MiB of the card"),
-        "the floor of the mode is what is kept: {note}"
+        note.contains(&format!(
+            "the system keeps {} MiB of the card",
+            12 * GIB / 100 * 15 / MIB
+        )),
+        "what a card needs to keep an allocation resident is what is kept: {note}"
     );
     assert!(
         note.contains(&format!(
