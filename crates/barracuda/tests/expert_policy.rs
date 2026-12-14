@@ -3,9 +3,9 @@
 //! A token of the 35B moves 65.6 MiB of experts onto the card and spends about
 //! 8 ms of its 30 ms doing it, and every byte of that is a miss: an expert the
 //! routing asked for that the slab did not hold. Which expert leaves when the
-//! slab is full decides how many of those there are, and the engine leaves the
-//! one asked for last, because a forward pass reads its layers in the same
-//! order every token.
+//! slab is full decides how many of those there are. Those figures were
+//! measured when the engine left the one asked for last; it now leaves the one
+//! asked for longest ago, which uploads 7.6 MiB a token in 2.29 ms.
 //!
 //! That reasoning is about a slab larger than the experts a run touches. It is
 //! not about this card: the slab holds 4,650 experts and a run of 2,500 tokens
@@ -19,9 +19,9 @@
 //! token computes. The trace is the same whichever policy is replayed, so the
 //! policies are compared on the same run.
 //!
-//! The policy the engine uses is replayed first, and its misses are printed
-//! beside the misses the card measured: a simulation that does not reproduce
-//! the engine it models says nothing about a policy the engine does not use.
+//! The policy the engine uses is replayed beside the misses the card measured:
+//! a simulation that does not reproduce the engine it models says nothing
+//! about a policy the engine does not use.
 //!
 //! It is ignored because it needs the model of this machine and a free NVIDIA
 //! GPU:
@@ -79,7 +79,7 @@ type Ask = (usize, Vec<usize>);
 /// What a policy leaves when the slab is full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Policy {
-    /// The one asked for last, which is what the engine does.
+    /// The one asked for last.
     MostRecent,
     /// The one asked for longest ago.
     LeastRecent,
@@ -96,7 +96,7 @@ enum Policy {
 impl Policy {
     fn name(self) -> &'static str {
         match self {
-            Policy::MostRecent => "the one asked for last (the engine)",
+            Policy::MostRecent => "the one asked for last",
             Policy::LeastRecent => "the one asked for longest ago",
             Policy::LeastOften => "the one asked for least often",
             Policy::LeastOftenAged => "the one asked for least often, aged",
@@ -354,7 +354,96 @@ fn what_each_choice_of_the_expert_that_leaves_would_upload() {
         );
     }
     println!(
-        "\nthe engine measured {:.1} misses a token; the replay of its own policy is the first row",
+        "\nthe engine measured {:.1} misses a token; it leaves the one asked for longest ago, \
+         which is the second row",
         measured_misses / tokens as f64
     );
+
+    // What a cache of the bytes on the host could answer. An upload whose
+    // expert was uploaded before is answered by a host cache that still holds
+    // it, and the distance says how large that cache has to be; an upload of an
+    // expert the run never uploaded before is answered by nothing, because the
+    // bytes have to come from the file whatever the host holds.
+    println!("\nwhat a cache of the bytes on the host could answer:");
+    for policy in [Policy::MostRecent, Policy::LeastRecent] {
+        let distances = upload_distances(policy, slots, &trace);
+        let first = distances.iter().filter(|at| **at == usize::MAX).count();
+        println!(
+            "\n{}: {} uploads, {} of them the first time the run asked for that expert",
+            policy.name(),
+            distances.len(),
+            first
+        );
+        for held in [256usize, 512, 1024, 2048, 4096, 8192] {
+            let served = distances.iter().filter(|at| **at < held).count();
+            println!(
+                "  a host cache of {:>5} experts ({:>5.1} GiB) answers {:>5.1}% of the uploads",
+                held,
+                held as f64 * slot_bytes as f64 / 1073741824.0,
+                100.0 * served as f64 / distances.len() as f64
+            );
+        }
+    }
+}
+
+/// For every expert a replay had to upload, how many uploads came between it
+/// and the last upload of the same expert, or `usize::MAX` when the run had
+/// never uploaded that expert before.
+///
+/// The distance is what a cache of the bytes on the host has to span: a cache
+/// that keeps the last `h` uploaded experts answers an upload whose distance is
+/// under `h`, and answers none of the first uploads.
+fn upload_distances(policy: Policy, slots: usize, trace: &[Ask]) -> Vec<usize> {
+    let next = next_reads(trace);
+    let mut order = Order::new();
+    let mut counts: HashMap<Key, u64> = HashMap::new();
+    let mut ticks: HashMap<Key, u64> = HashMap::new();
+    let mut pinned: HashSet<Key> = HashSet::new();
+    let mut uploaded_at: HashMap<Key, usize> = HashMap::new();
+    let mut uploads = 0usize;
+    let mut tick = 0u64;
+    let mut read = 0usize;
+    let mut distances = Vec::new();
+
+    for (layer, experts) in trace {
+        for expert in experts {
+            let key = (*layer, *expert);
+            tick += 1;
+            *counts.entry(key).or_insert(0) += 1;
+            ticks.insert(key, tick);
+
+            let rank = match policy {
+                Policy::MostRecent => (u64::MAX - tick, 0),
+                Policy::LeastRecent => (tick, 0),
+                Policy::LeastOften | Policy::LeastOftenAged => (counts[&key], ticks[&key]),
+                Policy::FarthestAway => (u64::MAX - next[read] as u64, 0),
+            };
+            read += 1;
+
+            if order.holds(key) {
+                pinned.insert(key);
+                order.set(key, rank);
+                continue;
+            }
+
+            distances.push(
+                uploaded_at
+                    .get(&key)
+                    .map_or(usize::MAX, |seen| uploads - *seen),
+            );
+            uploaded_at.insert(key, uploads);
+            uploads += 1;
+
+            if order.len() >= slots {
+                let leaving = order.victim(&pinned);
+                order.remove(leaving);
+                counts.remove(&leaving);
+                ticks.remove(&leaving);
+            }
+            pinned.insert(key);
+            order.set(key, rank);
+        }
+        pinned.clear();
+    }
+    distances
 }
