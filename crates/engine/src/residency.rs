@@ -10,8 +10,16 @@
 //! used is the first to leave. Nothing here changes what a forward pass
 //! computes: the same bytes reach the same kernels in the same order whether
 //! a tensor was resident or freshly uploaded.
+//!
+//! The list is keyed by the moment of the last ask rather than kept as a
+//! vector in order, because a vector pays for the ask it is given: finding the
+//! name in it is a scan of every name before it, and moving it to the end
+//! moves every name after it. A token of the 35B asks for hundreds of tensors,
+//! and the device is idle while the host answers, so that scan was 0.674 ms of
+//! a token. `cargo test -p engine --test cache_cost -- --nocapture` measures
+//! what the list costs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use kernels::Backend;
 
@@ -20,6 +28,9 @@ use crate::error::EngineError;
 struct Entry<B: Backend> {
     buf: B::Buf,
     bytes: usize,
+    /// The moment this tensor was last asked for, which is its place in the
+    /// list.
+    tick: u64,
 }
 
 /// The device buffers of the weights, under a budget.
@@ -27,8 +38,11 @@ pub struct Residency<B: Backend> {
     budget: Option<usize>,
     used: usize,
     entries: HashMap<String, Entry<B>>,
-    /// The names in use, least recent first.
-    order: Vec<String>,
+    /// The names in use, least recent first: the moment each was last asked
+    /// for. A moment is never given twice, so the order is total.
+    order: BTreeMap<u64, String>,
+    /// The moment of the last ask, which the next ask is later than.
+    tick: u64,
     /// How many tensors have been given back since the cache was made.
     ///
     /// A recording of a sequence of launches holds the addresses of the weights
@@ -46,7 +60,8 @@ impl<B: Backend> Residency<B> {
             budget,
             used: 0,
             entries: HashMap::new(),
-            order: Vec::new(),
+            order: BTreeMap::new(),
+            tick: 0,
             generation: 0,
         }
     }
@@ -121,8 +136,11 @@ impl<B: Backend> Residency<B> {
             backend.upload(&mut buf, host)?;
         }
         self.used += need;
-        self.order.push(name.to_owned());
-        self.entries.insert(name.to_owned(), Entry { buf, bytes: need });
+        self.tick += 1;
+        let tick = self.tick;
+        self.order.insert(tick, name.to_owned());
+        self.entries
+            .insert(name.to_owned(), Entry { buf, bytes: need, tick });
         let entry = self
             .entries
             .get(name)
@@ -132,9 +150,18 @@ impl<B: Backend> Residency<B> {
 
     /// Marks a tensor as used now.
     fn touch(&mut self, name: &str) {
-        if let Some(at) = self.order.iter().position(|held| held == name) {
-            let name = self.order.remove(at);
-            self.order.push(name);
+        let Some(was) = self.entries.get(name).map(|entry| entry.tick) else {
+            return;
+        };
+        self.tick += 1;
+        let now = self.tick;
+        // The name is taken out of the list and put back, so no copy of it is
+        // made: an ask is paid for by the map, not by the allocator.
+        if let Some(key) = self.order.remove(&was) {
+            self.order.insert(now, key);
+        }
+        if let Some(entry) = self.entries.get_mut(name) {
+            entry.tick = now;
         }
     }
 
@@ -191,12 +218,15 @@ impl<B: Backend> Residency<B> {
                     backend.upload(&mut buf, host)?;
                 }
                 self.used += host.len();
-                self.order.push((*name).to_owned());
+                self.tick += 1;
+                let tick = self.tick;
+                self.order.insert(tick, (*name).to_owned());
                 self.entries.insert(
                     (*name).to_owned(),
                     Entry {
                         buf,
                         bytes: host.len(),
+                        tick,
                     },
                 );
             }
@@ -228,10 +258,9 @@ impl<B: Backend> Residency<B> {
     /// inside `budget`.
     fn evict_until_fits(&mut self, budget: usize, need: usize) {
         while self.used + need > budget {
-            let Some(oldest) = self.order.first().cloned() else {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 return;
             };
-            self.order.remove(0);
             if let Some(entry) = self.entries.remove(&oldest) {
                 self.used -= entry.bytes;
                 self.generation += 1;

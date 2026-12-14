@@ -49,7 +49,7 @@
 //! engine's tests pin by comparing the logits of a run with a cache and a run
 //! without one.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use kernels::Backend;
 
@@ -57,6 +57,15 @@ use crate::error::EngineError;
 
 /// One expert of one layer, as a key.
 pub type ExpertKey = (usize, usize);
+
+/// Where one expert the device holds is, and when it was last asked for.
+struct Held {
+    /// The slot of the slab the bytes are in.
+    slot: usize,
+    /// The moment of the last ask, which is the place of the expert in the
+    /// list.
+    tick: u64,
+}
 
 /// The device slab of the experts, under a budget.
 pub struct ExpertCache<B: Backend> {
@@ -69,14 +78,17 @@ pub struct ExpertCache<B: Backend> {
     /// model whose experts never reach the device never pays for it.
     slab: Option<B::Buf>,
     /// The slot of every expert the device holds.
-    entries: HashMap<ExpertKey, usize>,
-    /// The keys the device holds, least recent first.
-    order: VecDeque<ExpertKey>,
+    entries: HashMap<ExpertKey, Held>,
+    /// The keys the device holds, least recent first: the moment each was last
+    /// asked for. A moment is never given twice, so the order is total.
+    order: BTreeMap<u64, ExpertKey>,
     /// The keys a fetch has taken and the launches after it have yet to read.
     /// None of them may give its slot away.
     pinned: HashSet<ExpertKey>,
     /// The bytes of the slab the held experts take.
     used: usize,
+    /// The moment of the last ask, which the next ask is later than.
+    tick: u64,
 }
 
 impl<B: Backend> ExpertCache<B> {
@@ -99,9 +111,10 @@ impl<B: Backend> ExpertCache<B> {
             slots,
             slab: None,
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
             pinned: HashSet::new(),
             used: 0,
+            tick: 0,
         }
     }
 
@@ -174,7 +187,7 @@ impl<B: Backend> ExpertCache<B> {
         fill: impl FnOnce(&mut B::Buf, usize) -> Result<(), EngineError>,
     ) -> Result<usize, EngineError> {
         let key = (layer, expert);
-        if let Some(slot) = self.entries.get(&key).copied() {
+        if let Some(slot) = self.entries.get(&key).map(|held| held.slot) {
             self.touch(key);
             self.pinned.insert(key);
             return Ok(slot * self.slot_bytes);
@@ -204,8 +217,10 @@ impl<B: Backend> ExpertCache<B> {
         } else {
             self.order.len()
         };
-        self.order.push_back(key);
-        self.entries.insert(key, slot);
+        self.tick += 1;
+        let tick = self.tick;
+        self.order.insert(tick, key);
+        self.entries.insert(key, Held { slot, tick });
         self.pinned.insert(key);
         self.used += self.slot_bytes;
 
@@ -222,9 +237,7 @@ impl<B: Backend> ExpertCache<B> {
             // launches would read whatever the failed upload left behind.
             self.entries.remove(&key);
             self.pinned.remove(&key);
-            if let Some(at) = self.order.iter().position(|held| *held == key) {
-                self.order.remove(at);
-            }
+            self.order.remove(&tick);
             self.used -= self.slot_bytes;
             return Err(err);
         }
@@ -242,17 +255,17 @@ impl<B: Backend> ExpertCache<B> {
     /// unless the slab is smaller than a fetch.
     fn evict(&mut self, layer: usize) -> Result<usize, EngineError> {
         let in_use = self.pinned.len();
-        let mut passed_over: Vec<ExpertKey> = Vec::new();
+        let mut passed_over: Vec<(u64, ExpertKey)> = Vec::new();
         let leaving = loop {
-            match self.order.pop_front() {
-                Some(key) if self.pinned.contains(&key) => passed_over.push(key),
-                Some(key) => break key,
+            match self.order.pop_first() {
+                Some((tick, key)) if self.pinned.contains(&key) => passed_over.push((tick, key)),
+                Some((_, key)) => break key,
                 None => {
                     // Every slot is in use. Nothing can be given away without
                     // handing the launches that are about to run the bytes of
                     // another expert, so the fetch is refused by name.
-                    while let Some(key) = passed_over.pop() {
-                        self.order.push_front(key);
+                    for (tick, key) in passed_over {
+                        self.order.insert(tick, key);
                     }
                     return Err(EngineError::WeightTooLarge {
                         name: format!("the {in_use} experts of layer {layer} read at once"),
@@ -262,15 +275,17 @@ impl<B: Backend> ExpertCache<B> {
                 }
             }
         };
-        // The experts passed over go back in the order they were in.
-        while let Some(key) = passed_over.pop() {
-            self.order.push_front(key);
+        // The experts passed over go back where they were, which their moment
+        // says: the list is ordered by it, so nothing has to be remembered
+        // about the order they were taken out in.
+        for (tick, key) in passed_over {
+            self.order.insert(tick, key);
         }
         let slot = self.entries.remove(&leaving).ok_or_else(|| {
             EngineError::MissingTensor(format!("expert {} of layer {}", leaving.1, leaving.0))
         })?;
         self.used -= self.slot_bytes;
-        Ok(slot)
+        Ok(slot.slot)
     }
 
     /// Lets go of every expert in use: the launches that read the experts of a
@@ -290,9 +305,15 @@ impl<B: Backend> ExpertCache<B> {
 
     /// Marks an expert as used now.
     fn touch(&mut self, key: ExpertKey) {
-        if let Some(at) = self.order.iter().position(|held| *held == key) {
-            self.order.remove(at);
-            self.order.push_back(key);
+        let Some(was) = self.entries.get(&key).map(|held| held.tick) else {
+            return;
+        };
+        self.tick += 1;
+        let now = self.tick;
+        self.order.remove(&was);
+        self.order.insert(now, key);
+        if let Some(held) = self.entries.get_mut(&key) {
+            held.tick = now;
         }
     }
 }
