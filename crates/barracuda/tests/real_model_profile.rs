@@ -26,6 +26,7 @@
 //! | `BARRACUDA_PROFILE_CTX` | `65536` | the window the engine is built at |
 //! | `BARRACUDA_PROFILE_BUDGET_MIB` | `9913` | the bytes of weights the device may hold |
 //! | `BARRACUDA_PROFILE_RECORDING` | `all` | which sequences are recorded: `none`, `tail`, `block+tail`, `all` |
+//! | `BARRACUDA_PROFILE_EACH` | unset | print one line a token: where a slow token went |
 //!
 //! A name that is not a plan stops the run: a measurement of one configuration
 //! that quietly ran another is a number that says nothing.
@@ -222,6 +223,20 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         );
     }
 
+    // One line a token, when it is asked for: the table below adds a bucket up,
+    // and a bucket cannot say which of its tokens was the slow one.
+    let each = std::env::var("BARRACUDA_PROFILE_EACH").is_ok();
+    if each {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        println!(
+            "one line a token: its position, then total, upload, download, sync and host in ms, \
+             then the launches it made"
+        );
+        println!("the sequence starts at epoch {epoch:.3} seconds");
+    }
+
     // Every bucket is printed the moment it is complete, so a sequence that is
     // stopped before its end still leaves the rows it did reach.
     let header = || {
@@ -287,6 +302,27 @@ fn the_time_of_one_token_is_split_into_what_it_is_made_of() {
         }
         bucket.add(nanos, before, after);
         total.add(nanos, before, after);
+        if each {
+            // One line a token, so a token that stalls says where it stalled.
+            // The host column is what is left of the token once the copies and
+            // the waits are taken out, which is the same number the table adds
+            // up over a bucket.
+            let up = after.upload_nanos - before.upload_nanos;
+            let down = after.download_nanos - before.download_nanos;
+            let sync = after.sync_nanos - before.sync_nanos;
+            let host = nanos.saturating_sub(up + down + sync);
+            println!(
+                "tok {:>6}  at {:>9.3}  total {:>9.2}  up {:>9.2}  down {:>9.2}  sync {:>9.2}  host {:>9.2}  launches {:>5}",
+                pos,
+                sequence.elapsed().as_secs_f64(),
+                nanos as f64 / 1_000_000.0,
+                up as f64 / 1_000_000.0,
+                down as f64 / 1_000_000.0,
+                sync as f64 / 1_000_000.0,
+                host as f64 / 1_000_000.0,
+                after.launches - before.launches,
+            );
+        }
         if pos % 500 == 499 {
             println!(
                 "  ... {pos} tokens in {:.0} s, the last one took {:.1} ms",
