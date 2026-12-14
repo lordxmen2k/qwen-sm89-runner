@@ -453,19 +453,34 @@ fit the card, so both read from the file on every token.
 
 | | Barracuda | llama.cpp |
 |---|---|---|
-| decode at 2048 and deeper | 40.9 t/s (24.46 ms a token) | 45.4-45.7 t/s, median 45.5 |
-| decode at 512..1024 | 45.3 t/s (22.09 ms a token) | not measured at that depth |
-| prompt processing | 218.4 / 218.1 t/s (256 tokens, windows of 512) | 413-491 t/s at 2048, 361-404 at 512 |
+| decode, median token of 2500 | 30.7 ms (32.6 t/s) | 45.4-45.7 t/s, median 45.5 |
+| decode at 2048 and deeper | 43.5 ms a token | 45.4-45.7 t/s, median 45.5 |
+| prompt processing | 230.5 / 229.2 t/s (256 tokens, windows of 512) | 413-491 t/s at 2048, 361-404 at 512 |
 | launches a token, decode | 248 | — |
 | launches a token, prompt | 60 (15 343 for 256 tokens) | — |
 
-The Barracuda prompt row and the launch counts were measured again on the
-current build; the decode rows and the whole llama.cpp column are the record
-of 2026-12-12 and have not been measured again.
+The Barracuda prompt and decode rows were measured again on the current
+build; the llama.cpp column is the record of 2026-12-12 and has not been
+measured again.
 
-Decode is 11% behind llama.cpp at depth, and the spread of llama.cpp's own
-three runs — 45.38 to 45.74 t/s — is far narrower than that gap. Prompt
-processing is 1.7 to 2.2 times behind on these numbers, which are not like
+**The decode figure of 2026-12-12 — 40.9 t/s at depth, 41.4 t/s over 2500
+tokens — is not a number to compare against, and this file no longer carries
+it.** That run reported 2.1 MiB of uploads a token, about 1.3 expert misses.
+A 2500-token sequence touches 6257 distinct experts and the slab of the card
+holds 4650, so a correct cache cannot get near that: the slab ends the run
+full, holding 4650 experts, and the run now uploads 65.6 MiB a token, 98.46% of
+it expert misses. The policy that changed between the two runs, `b129c2a`,
+says in its own message that the old one evicted an expert a fetch was about
+to read and answered with another expert's weights. The old figure was fast
+because it was reading the wrong experts. What the two runs agree on is the
+work itself: 16.55 ms of device time a token then, 16.54 ms now.
+
+The median token is the number to read, not the mean: two runs of the same
+command gave medians of 30.67 and 30.71 ms, while their means were 30.86 and
+41.22 ms, because a token occasionally stalls for over a second.
+
+Decode is 1.4 times behind llama.cpp at the median token. Prompt
+processing is 1.6 to 2.1 times behind on these numbers, which are not like
 for like: the Barracuda row is 256 tokens and the llama.cpp rows are 512 and
 2048. It was 3 to 4 times behind before the gather and the attention below
 were measured. Of the
@@ -511,7 +526,7 @@ for the last token of the window alone, the two mixers of a layer are two
 batched passes over their weights for the whole window instead of one pass
 a token, the scatter of a window is one launch, and a gated delta net reads
 its projections once for the window and scans the recurrence over it in a
-single launch. The 218.1 t/s in the table above is the engine's prompt path,
+single launch. The 230.5 t/s in the table above is the engine's prompt path,
 one call for the whole prompt, which is how the runtime reads a prompt of
 the hybrid.
 
@@ -689,7 +704,7 @@ cargo test --release -p barracuda --test real_model_profile the_time_of_one_toke
   the n-gram embedding, which reads the host for every token and costs 6.2%
   of a prompt. The mixture of experts is 19.5%, the two mixers of a layer
   17.2% and the 30 linear layers 25.1%, and the prompt of the hybrid costs
-  218 tokens a second at 256 tokens against the 361 to 491 llama.cpp
+  230 tokens a second at 256 tokens against the 361 to 491 llama.cpp
   measured on the same file at 512 and at 2048 tokens.
 - **The first call after a load is several times slower than the ones after
   it.** In the window of the product, on the 35B at a context of 32768 tokens,
