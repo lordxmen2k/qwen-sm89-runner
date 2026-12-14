@@ -198,8 +198,8 @@ fn the_dense_products_of_the_model_are_measured_at_their_shapes() {
     ];
 
     println!(
-        "{:<22} {:<7} {:>12} {:>10} {:>10} {:>10} {:>11}",
-        "tensor", "type", "shape", "ms", "TFLOP/s", "GB/s", "shuf/FMA"
+        "{:<22} {:<7} {:>12} {:>10} {:>10} {:>10} {:>11} {:>9} {:>9}",
+        "tensor", "type", "shape", "ms", "TFLOP/s", "GB/s", "shuf/FMA", "gemv ms", "gemv GB/s"
     );
     for (label, ty, rows, cols) in shapes.iter().copied() {
         let batch = 16usize;
@@ -242,6 +242,23 @@ fn the_dense_products_of_the_model_are_measured_at_their_shapes() {
         }
         let each = started.elapsed().as_secs_f64() / rounds as f64;
 
+        // The same weights against one vector, which is what a token of the
+        // decode path asks for. A decode token reads every weight once and does
+        // a sixteenth of the arithmetic, so this is the column that says what
+        // a token pays for the tensor and not what a prompt pays.
+        backend
+            .gemv(ty, &w, rows, cols, &x_one, &mut y_one)
+            .expect("the kernel");
+        backend.sync().expect("the wait");
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            backend
+                .gemv(ty, &w, rows, cols, &x_one, &mut y_one)
+                .expect("the kernel");
+            backend.sync().expect("the wait");
+        }
+        let one_each = started.elapsed().as_secs_f64() / rounds as f64;
+
         // A warp owns one row, so it does `cols * batch` multiply-adds for it:
         // every element of the row against every vector of the batch. It closes
         // the row with a butterfly over its 32 lanes, and that is five shuffles
@@ -250,7 +267,7 @@ fn the_dense_products_of_the_model_are_measured_at_their_shapes() {
         let shuffles_a_warp = 5.0 * batch as f64;
 
         println!(
-            "{:<22} {:<7} {:>12} {:>10.4} {:>10.2} {:>10.1} {:>11.4}",
+            "{:<22} {:<7} {:>12} {:>10.4} {:>10.2} {:>10.1} {:>11.4} {:>9.4} {:>9.1}",
             label,
             format!("{ty:?}"),
             format!("{rows}x{cols}"),
@@ -258,6 +275,8 @@ fn the_dense_products_of_the_model_are_measured_at_their_shapes() {
             2.0 * batch as f64 * rows as f64 * cols as f64 / each / 1e12,
             bytes as f64 / each / 1e9,
             shuffles_a_warp / fma_a_warp,
+            one_each * 1e3,
+            bytes as f64 / one_each / 1e9,
         );
 
         backend
