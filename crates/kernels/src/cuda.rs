@@ -148,6 +148,7 @@ const KERNEL_NAMES: &[&str] = &[
     "weighted_sum_rows",
     "stream_axpy_rows",
     "attention_cells_f32",
+    "attention_cells_f32_rows",
     "rmsnorm_grouped_rows",
     "mix_split_silu_rows",
     "mix_gate_mean_rows",
@@ -317,6 +318,10 @@ pub struct CudaBackend {
     /// The buffer the cells of a sparse attention are copied into and the
     /// buffer its scores are kept in, kept between calls.
     attention_scratch: Mutex<Option<(CudaBuf, CudaBuf)>>,
+    /// The buffer the cells of a window of tokens are copied into and the
+    /// buffer that says where the list of each token starts, kept between
+    /// calls.
+    attention_rows_scratch: Mutex<Option<(CudaBuf, CudaBuf)>>,
     /// The number handed to the next allocation, so that no two buffers ever
     /// carry the same one.
     next_allocation: AtomicU64,
@@ -508,6 +513,7 @@ impl CudaBackend {
             mask_scratch: Mutex::new(None),
             copy_scratch: Mutex::new(None),
             attention_scratch: Mutex::new(None),
+            attention_rows_scratch: Mutex::new(None),
             next_allocation: AtomicU64::new(0),
             stats: Mutex::new(Measurement::default()),
             graphs: Mutex::new(HashMap::new()),
@@ -3246,6 +3252,234 @@ impl Backend for CudaBackend {
         unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
             KernelError::Backend(format!(
                 "launch attention_cells_f32 cells={n_cells} heads={q_heads}: {e}"
+            ))
+        })
+    }
+
+    fn attention_cells_rows(
+        &self,
+        q: &CudaBuf,
+        k_cache: &CudaBuf,
+        v_cache: &CudaBuf,
+        cells: &[u32],
+        offsets: &[u32],
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        out: &mut CudaBuf,
+    ) -> Result<(), KernelError> {
+        if q_heads == 0 || kv_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: an attention needs heads, key heads and a head width, and \
+                 this one states {q_heads} heads, {kv_heads} key heads and a width of {head_dim}"
+            )));
+        }
+        // A head reads the key head `head / group`, so a head count that does
+        // not divide into whole groups would read a key head that is not there.
+        let group = (q_heads / kv_heads).max(1);
+        if q_heads > group * kv_heads {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: {q_heads} heads do not share {kv_heads} key heads evenly, \
+                 so a head would read a key head that is not there"
+            )));
+        }
+        let tokens = offsets.len().saturating_sub(1);
+        if tokens == 0 {
+            return Ok(());
+        }
+        let row = q_heads * head_dim;
+        need(
+            q,
+            "attention_cells_rows q",
+            byte_count(&[tokens, row, 4], "attention_cells_rows q")?,
+        )?;
+        need(
+            out,
+            "attention_cells_rows out",
+            byte_count(&[tokens, row, 4], "attention_cells_rows out")?,
+        )?;
+        let row_bytes = byte_count(&[kv_heads, head_dim, 4], "attention_cells_rows row")?;
+        if k_cache.len() != v_cache.len() || k_cache.len() % row_bytes != 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: the cache holds {} key bytes and {} value bytes, and a \
+                 row of {row_bytes} bytes needs both to be the same whole number of rows",
+                k_cache.len(),
+                v_cache.len()
+            )));
+        }
+        let cache_rows = k_cache.len() / row_bytes;
+
+        // The offsets are the shape of the window. A list that does not start
+        // at nothing, or that ends somewhere other than the end of the cells,
+        // or that goes down, would hand a token cells that are not its own, so
+        // it is refused before anything is launched.
+        if offsets.is_empty() || offsets[0] != 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: a window needs its first offset to be 0 and this one \
+                 starts at {:?}",
+                offsets.first()
+            )));
+        }
+        let last = offsets.last().map(|value| *value as usize).unwrap_or(0);
+        if last != cells.len() {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: the last offset is {last} and the list holds {} cells",
+                cells.len()
+            )));
+        }
+        if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(KernelError::Backend(
+                "attention_cells_rows: an offset goes down, so a token would read a list that \
+                 ends before it starts"
+                    .into(),
+            ));
+        }
+        // The cells are host values, so every one of them is checked here
+        // rather than read out of bounds by a kernel.
+        if let Some(cell) = cells.iter().find(|cell| **cell as usize >= cache_rows) {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: cell {cell} is not inside a cache of {cache_rows} rows"
+            )));
+        }
+
+        // The scores of the cells of one token live in the shared memory of the
+        // block of that token, so the longest list of the window is what the
+        // launch has to be given. A list that does not fit is refused, and the
+        // caller answers the window a token at a time instead.
+        let longest = offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]) as usize)
+            .max()
+            .unwrap_or(0);
+        let shared = byte_count(&[longest, 4], "attention_cells_rows scores")?;
+        if shared > MAX_SHARED_BYTES {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: the longest list of the window holds {longest} cells, \
+                 whose scores need {shared} bytes of shared memory, and a block may ask for \
+                 {MAX_SHARED_BYTES}; answer this window a token at a time"
+            )));
+        }
+
+        let cells_bytes = byte_count(&[cells.len(), 4], "attention_cells_rows cells")?.max(4);
+        let offsets_bytes = byte_count(&[offsets.len(), 4], "attention_cells_rows offsets")?.max(4);
+        let mut guard = self.attention_rows_scratch.lock().map_err(|_| {
+            KernelError::Backend("attention_cells_rows: the scratch lock is poisoned".into())
+        })?;
+        let grows = match guard.as_ref() {
+            Some((held_cells, held_offsets)) => {
+                held_cells.len() < cells_bytes || held_offsets.len() < offsets_bytes
+            }
+            None => true,
+        };
+        if grows {
+            // An allocation made while the stream is recording becomes part of
+            // the recording, and a recording that allocates replays once and
+            // then fails.
+            let status = self.stream.capture_status().map_err(|e| {
+                KernelError::Backend(format!("attention_cells_rows: capture status: {e}"))
+            })?;
+            if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(KernelError::Backend(format!(
+                    "attention_cells_rows: the scratch for {} cells and {tokens} tokens does not \
+                     exist and cannot be allocated while the stream is recording",
+                    cells.len()
+                )));
+            }
+            *guard = Some((
+                self.alloc_bytes(cells_bytes)?,
+                self.alloc_bytes(offsets_bytes)?,
+            ));
+        }
+        let (cells_buf, offsets_buf) = guard.as_mut().ok_or_else(|| {
+            KernelError::Backend("attention_cells_rows: the scratch buffer is missing".into())
+        })?;
+
+        // The copies read the memory of the caller's lists, not copies of them:
+        // a sequence of launches that was recorded once reads these bytes again
+        // when it replays, and the caller is the one that keeps them alive. A
+        // list that keeps no cell has no bytes to copy, and the kernel writes
+        // the answer of a token that reads nothing without reading the list.
+        let started = Instant::now();
+        if !cells.is_empty() {
+            // SAFETY: the cells are plain 32-bit integers, which have no
+            // padding and no invalid bit patterns, so the `cells.len() * 4`
+            // bytes that follow the first cell are exactly the bytes the kernel
+            // reads, in the order the kernel reads them on a little-endian
+            // target; the slice is only read, never written.
+            let raw: &[u8] =
+                unsafe { std::slice::from_raw_parts(cells.as_ptr().cast(), cells.len() * 4) };
+            let mut view = cells_buf
+                .data
+                .try_slice_mut(0..cells.len() * 4)
+                .ok_or_else(|| {
+                    KernelError::Backend(
+                        "attention_cells_rows: the cell scratch is too small".into(),
+                    )
+                })?;
+            self.stream
+                .memcpy_htod(raw, &mut view)
+                .map_err(|e| KernelError::Backend(format!("attention_cells_rows cells: {e}")))?;
+        }
+        {
+            // SAFETY: the offsets are plain 32-bit integers, which have no
+            // padding and no invalid bit patterns, so the `offsets.len() * 4`
+            // bytes that follow the first offset are exactly the bytes the
+            // kernel reads, in the order the kernel reads them on a
+            // little-endian target; the slice is only read, never written.
+            let raw: &[u8] =
+                unsafe { std::slice::from_raw_parts(offsets.as_ptr().cast(), offsets.len() * 4) };
+            let mut view = offsets_buf
+                .data
+                .try_slice_mut(0..offsets.len() * 4)
+                .ok_or_else(|| {
+                    KernelError::Backend(
+                        "attention_cells_rows: the offset scratch is too small".into(),
+                    )
+                })?;
+            self.stream
+                .memcpy_htod(raw, &mut view)
+                .map_err(|e| KernelError::Backend(format!("attention_cells_rows offsets: {e}")))?;
+        }
+        let uploaded = (cells.len() + offsets.len()) * 4;
+        self.measure(|measurement| {
+            measurement.stats.upload_bytes += uploaded as u64;
+            measurement.stats.upload_nanos += started.elapsed().as_nanos() as u64;
+        });
+
+        let f = self.func("attention_cells_f32_rows")?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                as_u32(q_heads, "attention_cells_rows query head count")?,
+                as_u32(tokens, "attention_cells_rows token count")?,
+                1,
+            ),
+            block_dim: (REDUCE_BLOCK, 1, 1),
+            shared_mem_bytes: shared as u32,
+        };
+        let q_heads_u32 = as_u32(q_heads, "attention_cells_rows query head count")?;
+        let kv_heads_u32 = as_u32(kv_heads, "attention_cells_rows key value head count")?;
+        let head_dim_u32 = as_u32(head_dim, "attention_cells_rows head dimension")?;
+        let mut builder = self.stream.launch_builder(f);
+        builder.arg(&q.data);
+        builder.arg(&k_cache.data);
+        builder.arg(&v_cache.data);
+        builder.arg(&cells_buf.data);
+        builder.arg(&offsets_buf.data);
+        builder.arg(&mut out.data);
+        builder.arg(&q_heads_u32);
+        builder.arg(&kv_heads_u32);
+        builder.arg(&head_dim_u32);
+        // SAFETY: the host checked that every cell is inside a cache of
+        // `kv_heads * head_dim` floats per row, that the offsets start at 0, end
+        // at the length of the cells and never go down, that q and out hold
+        // `tokens * q_heads * head_dim` floats, and that the shared memory of a
+        // block holds as many floats as the longest list of the window; a block
+        // reads the list of its own token, and the tokens of a window are
+        // disjoint, so no two blocks write the same element of `out`.
+        unsafe { builder.launch(cfg) }.map(|_| ()).map_err(|e| {
+            KernelError::Backend(format!(
+                "launch attention_cells_f32_rows tokens={tokens} cells={} heads={q_heads}: {e}",
+                cells.len()
             ))
         })
     }

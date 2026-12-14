@@ -1228,6 +1228,42 @@ pub trait Backend {
         Err(Self::unimplemented("attention_cells"))
     }
 
+    /// The attention of a window of tokens, over the cells each token keeps, in
+    /// one call.
+    ///
+    /// `cells` is the list of every token of the window, one token after the
+    /// other, and `offsets` says where each of them starts: `offsets` holds one
+    /// more number than the window has tokens, its first number is 0, its last
+    /// number is the length of `cells`, and it never goes down. The token `t`
+    /// reads `cells[offsets[t]..offsets[t + 1]]`, in that order, and a cell named
+    /// twice in the list of a token is read twice.
+    ///
+    /// `q` holds `tokens * q_heads * head_dim` floats, the query of a token
+    /// after the query of the token before it, and `out` receives as many in the
+    /// same order. The cache and the heads are those of
+    /// [`attention_cells`](Self::attention_cells), and the answer of a token is
+    /// the answer that kernel gives for that token.
+    ///
+    /// A backend keeps the scores of one token in the shared memory of a block,
+    /// so it refuses a window whose longest list does not fit rather than
+    /// reading memory that is not there. A caller that is refused answers the
+    /// window a token at a time instead, and says so rather than failing.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_cells_rows(
+        &self,
+        _q: &Self::Buf,
+        _k_cache: &Self::Buf,
+        _v_cache: &Self::Buf,
+        _cells: &[u32],
+        _offsets: &[u32],
+        _q_heads: usize,
+        _kv_heads: usize,
+        _head_dim: usize,
+        _out: &mut Self::Buf,
+    ) -> Result<(), KernelError> {
+        Err(Self::unimplemented("attention_cells_rows"))
+    }
+
     /// Makes sure the scratch an attention over `cells` cells of `q_heads` heads
     /// needs exists.
     ///

@@ -414,6 +414,96 @@ extern "C" __global__ void attention_cells_f32(
     }
 }
 
+// The attention of a window of tokens, over the cells each token keeps: one
+// block per head of one token, so a window costs one launch where a token at a
+// time costs a launch and two copies a token. The cells of the window are one
+// list, and `offsets` says where the list of each token starts and where the
+// last one ends, so a token keeps the cells it kept and no two tokens share a
+// block.
+//
+// The scores of the cells of one token live in the shared memory of its block,
+// so the host refuses a list that would not fit rather than reading memory
+// that is not there; a token whose list is too long is answered by the token at
+// a time kernel instead.
+//
+// The arithmetic is the arithmetic of `attention_cells_f32` over one token, in
+// the same order and with the same barriers, so the answer of a token of the
+// window is the answer of that token on its own, to the last bit.
+extern "C" __global__ void attention_cells_f32_rows(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    const unsigned int* __restrict__ cells,
+    const unsigned int* __restrict__ offsets,
+    float* __restrict__ out,
+    unsigned int q_heads,
+    unsigned int kv_heads,
+    unsigned int head_dim)
+{
+    extern __shared__ float sc[];
+    const unsigned int h = blockIdx.x;
+    const unsigned int r = blockIdx.y;
+    if (h >= q_heads) {
+        return;
+    }
+    const unsigned int first = offsets[r];
+    const unsigned int n = offsets[r + 1] - first;
+    const unsigned int* list = cells + first;
+    const unsigned int group = q_heads / kv_heads;
+    const unsigned int kv_h = h / (group == 0u ? 1u : group);
+    const unsigned int kv_stride = kv_heads * head_dim;
+    const float* qh = q + ((size_t)r * q_heads + h) * head_dim;
+    float* oh = out + ((size_t)r * q_heads + h) * head_dim;
+
+    // A token that keeps no cell has no weights to divide by, and the answer of
+    // a head that reads nothing is nothing.
+    if (n == 0u) {
+        for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            oh[d] = 0.0f;
+        }
+        return;
+    }
+
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
+        const float* krow = k_cache + (size_t)list[t] * kv_stride + (size_t)kv_h * head_dim;
+        float dot = 0.0f;
+        for (unsigned int d = 0; d < head_dim; ++d) {
+            dot += qh[d] * krow[d];
+        }
+        sc[t] = dot * scale;
+    }
+    __syncthreads();
+
+    // The largest score is taken out first so the exponentials cannot overflow.
+    float mx = -CUDART_INF_F;
+    for (unsigned int t = 0; t < n; ++t) {
+        mx = fmaxf(mx, sc[t]);
+    }
+    // The barrier between reading every score and writing one of them is the
+    // barrier of `attention_cells_f32`, and it is needed for the same reason.
+    __syncthreads();
+    for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
+        sc[t] = expf(sc[t] - mx);
+    }
+    __syncthreads();
+
+    float sum = 0.0f;
+    for (unsigned int t = 0; t < n; ++t) {
+        sum += sc[t];
+    }
+    const float inv = 1.0f / sum;
+
+    for (unsigned int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (unsigned int t = 0; t < n; ++t) {
+            const float* vrow = v_cache + (size_t)list[t] * kv_stride + (size_t)kv_h * head_dim;
+            acc += sc[t] * vrow[d];
+        }
+        oh[d] = acc * inv;
+    }
+}
+
 // ------------------------------------------------------------------ softmax
 
 extern "C" __global__ void softmax_inplace(float* __restrict__ x, unsigned int len) {

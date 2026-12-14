@@ -3441,13 +3441,16 @@ impl<B: Backend> Qwen4ExpEngine<B> {
         };
 
         // What a token decides: the cells it reads, and the attention over
-        // them. The attention reads the query of a token from the start of a
-        // buffer, so the row of the token is moved into one first.
+        // them. The cells of the whole window are gathered here, one list after
+        // the other, and the attention of every token is one launch over that
+        // list: a token at a time cost a launch and two copies a token.
         let started = self.mark_start();
+        let mut all_cells: Vec<u32> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(tokens + 1);
+        offsets.push(0);
         for offset in 0..tokens {
             let pos = start + offset;
             let pools_at = (pos + 1) / kpool.max(1);
-            let mut cells: Vec<u32> = Vec::new();
             if pools_at > 0 && kpool > 1 {
                 let all = scores.as_ref().ok_or_else(|| {
                     EngineError::MissingTensor(format!(
@@ -3458,51 +3461,81 @@ impl<B: Backend> Qwen4ExpEngine<B> {
                 let n_top = pools_at.min(self.cfg.indexer_top_k / kpool);
                 for pool in best_pools(row, pools_at, n_top) {
                     for cell in pool * kpool..(pool + 1) * kpool {
-                        cells.push(cell as u32);
+                        all_cells.push(cell as u32);
                     }
                 }
                 for cell in pools_at * kpool..=pos {
-                    cells.push(cell as u32);
+                    all_cells.push(cell as u32);
                 }
             } else {
                 for cell in 0..=pos {
-                    cells.push(cell as u32);
+                    all_cells.push(cell as u32);
                 }
             }
-            {
-                let window = self.window.as_ref().ok_or_else(missing)?;
-                self.backend.copy_range(
-                    &window.attn.q,
-                    offset * q_dim,
-                    &mut self.scratch.q,
-                    0,
-                    q_dim,
-                )?;
-            }
-            {
-                let cache = self.kv[index_of_layer].as_ref().ok_or_else(|| {
-                    EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
-                })?;
-                self.backend.attention_cells(
-                    &self.scratch.q,
-                    &cache.keys,
-                    &cache.values,
-                    &cells,
-                    heads,
-                    kv_heads,
-                    head_dim,
-                    &mut self.scratch.attn_out,
-                )?;
-            }
-            {
-                let window = self.window.as_mut().ok_or_else(missing)?;
-                self.backend.copy_range(
-                    &self.scratch.attn_out,
-                    0,
-                    &mut window.attn.attn_out,
-                    offset * q_dim,
-                    q_dim,
-                )?;
+            offsets.push(all_cells.len() as u32);
+        }
+
+        let batched = {
+            let window = self.window.as_mut().ok_or_else(missing)?;
+            let cache = self.kv[index_of_layer].as_ref().ok_or_else(|| {
+                EngineError::MissingTensor(format!("the key cache of layer {index_of_layer}"))
+            })?;
+            self.backend.attention_cells_rows(
+                &window.attn.q,
+                &cache.keys,
+                &cache.values,
+                &all_cells,
+                &offsets,
+                heads,
+                kv_heads,
+                head_dim,
+                &mut window.attn.attn_out,
+            )
+        };
+        if batched.is_err() {
+            // A list too long for the shared memory of a block is refused by the
+            // backend rather than read out of bounds, and a window like that is
+            // answered a token at a time: the query of the token is moved to
+            // the start of a buffer, and the answer is moved back.
+            for offset in 0..tokens {
+                let cells = &all_cells[offsets[offset] as usize..offsets[offset + 1] as usize];
+                {
+                    let window = self.window.as_ref().ok_or_else(missing)?;
+                    self.backend.copy_range(
+                        &window.attn.q,
+                        offset * q_dim,
+                        &mut self.scratch.q,
+                        0,
+                        q_dim,
+                    )?;
+                }
+                {
+                    let cache = self.kv[index_of_layer].as_ref().ok_or_else(|| {
+                        EngineError::MissingTensor(format!(
+                            "the key cache of layer {index_of_layer}"
+                        ))
+                    })?;
+                    self.backend.attention_cells(
+                        &self.scratch.q,
+                        &cache.keys,
+                        &cache.values,
+                        cells,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        &mut self.scratch.attn_out,
+                    )?;
+                }
+                {
+                    let window = self.window.as_mut().ok_or_else(missing)?;
+                    self.backend.copy_range(
+                        &self.scratch.attn_out,
+                        0,
+                        &mut window.attn.attn_out,
+                        offset * q_dim,
+                        q_dim,
+                    )?;
+                }
             }
         }
         self.mark("attention_full:cells", started);

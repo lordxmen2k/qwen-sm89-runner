@@ -393,6 +393,300 @@ fn the_scratch_can_be_asked_for_before_the_attention_runs() {
     );
 }
 
+/// A window of tokens is one launch, and every token of it is the answer that
+/// token gets on its own, to the last bit.
+///
+/// The lists differ in length, one of them is empty and one of them names a
+/// cell twice, so no token can borrow the answer of another and a list that
+/// keeps nothing is answered with nothing.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_window_of_tokens_answers_what_each_token_answers_on_its_own() {
+    let g = CudaBackend::new().unwrap();
+    let c = CpuRefBackend::new();
+    let (q_heads, kv_heads, head_dim) = (4usize, 2usize, 32usize);
+    let rows = 40usize;
+    let tokens = 7usize;
+    let row = q_heads * head_dim;
+    let q = random_f32(tokens * row, 211);
+    let keys = random_f32(rows * kv_heads * head_dim, 223);
+    let values = random_f32(rows * kv_heads * head_dim, 227);
+
+    let lists: Vec<Vec<u32>> = vec![
+        vec![],
+        vec![3],
+        vec![1, 1, 7],
+        vec![
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38,
+        ],
+        vec![39],
+        vec![5, 6],
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    ];
+    assert_eq!(
+        lists.len(),
+        tokens,
+        "the lists are the tokens of the window"
+    );
+    let mut cells: Vec<u32> = Vec::new();
+    let mut offsets: Vec<u32> = vec![0];
+    for list in &lists {
+        cells.extend_from_slice(list);
+        offsets.push(cells.len() as u32);
+    }
+
+    let cq = cpu_f32(&c, &q);
+    let ck = cpu_f32(&c, &keys);
+    let cv = cpu_f32(&c, &values);
+    let mut want = c.alloc(tokens * row * 4).unwrap();
+    c.attention_cells_rows(
+        &cq, &ck, &cv, &cells, &offsets, q_heads, kv_heads, head_dim, &mut want,
+    )
+    .unwrap();
+
+    let mut gq = g.alloc(q.len() * 4).unwrap();
+    g.upload(&mut gq, &f32_bytes(&q)).unwrap();
+    let mut gk = g.alloc(keys.len() * 4).unwrap();
+    g.upload(&mut gk, &f32_bytes(&keys)).unwrap();
+    let mut gv = g.alloc(values.len() * 4).unwrap();
+    g.upload(&mut gv, &f32_bytes(&values)).unwrap();
+    let mut got = g.alloc(tokens * row * 4).unwrap();
+    g.attention_cells_rows(
+        &gq, &gk, &gv, &cells, &offsets, q_heads, kv_heads, head_dim, &mut got,
+    )
+    .unwrap();
+    let whole = cuda_read(&g, &got);
+    assert_close("a window of tokens", &whole, &cpu_read(&c, &want));
+
+    for token in 0..tokens {
+        let mut one_q = g.alloc(row * 4).unwrap();
+        g.upload(&mut one_q, &f32_bytes(&q[token * row..(token + 1) * row]))
+            .unwrap();
+        let mut one = g.alloc(row * 4).unwrap();
+        g.attention_cells(
+            &one_q,
+            &gk,
+            &gv,
+            &lists[token],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut one,
+        )
+        .unwrap();
+        assert_eq!(
+            &whole[token * row..(token + 1) * row],
+            &cuda_read(&g, &one)[..],
+            "token {token} of the window is not that token on its own"
+        );
+    }
+}
+
+/// The scores of the cells of one token live in the shared memory of the block
+/// of that token, so a list that does not fit is refused rather than read out
+/// of bounds, and the caller answers the window a token at a time instead.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn a_list_too_long_for_the_shared_memory_of_a_block_is_refused() {
+    let g = CudaBackend::new().unwrap();
+    let (q_heads, kv_heads, head_dim) = (1usize, 1usize, 8usize);
+    let rows = 16_384usize;
+    let q = random_f32(q_heads * head_dim, 307);
+    let keys = random_f32(rows * kv_heads * head_dim, 311);
+    let values = random_f32(rows * kv_heads * head_dim, 313);
+
+    let mut gq = g.alloc(q.len() * 4).unwrap();
+    g.upload(&mut gq, &f32_bytes(&q)).unwrap();
+    let mut gk = g.alloc(keys.len() * 4).unwrap();
+    g.upload(&mut gk, &f32_bytes(&keys)).unwrap();
+    let mut gv = g.alloc(values.len() * 4).unwrap();
+    g.upload(&mut gv, &f32_bytes(&values)).unwrap();
+    let mut got = g.alloc(q_heads * head_dim * 4).unwrap();
+
+    // The scores of 12288 cells are 49152 bytes, which is the most a block may
+    // ask for without an opt-in, so a list of that length is answered.
+    let fits: Vec<u32> = (0..12_288u32).collect();
+    assert!(g
+        .attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &fits,
+            &[0, 12_288],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        )
+        .is_ok());
+
+    // One cell more needs more than a block may ask for.
+    let too_long: Vec<u32> = (0..12_289u32).collect();
+    refuses(
+        "a list of 12289 cells",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &too_long,
+            &[0, 12_289],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        ),
+    );
+}
+
+/// The offsets are the shape of the window, so a window whose offsets do not
+/// describe the cells it was given is refused before anything is launched.
+#[test]
+#[ignore = "requires an NVIDIA GPU and the NVIDIA driver"]
+fn offsets_that_do_not_describe_the_window_are_refused() {
+    let g = CudaBackend::new().unwrap();
+    let (q_heads, kv_heads, head_dim) = (2usize, 1usize, 16usize);
+    let rows = 8usize;
+    let row = q_heads * head_dim;
+    let q = random_f32(2 * row, 401);
+    let keys = random_f32(rows * kv_heads * head_dim, 409);
+    let values = random_f32(rows * kv_heads * head_dim, 419);
+
+    let mut gq = g.alloc(q.len() * 4).unwrap();
+    g.upload(&mut gq, &f32_bytes(&q)).unwrap();
+    let mut gk = g.alloc(keys.len() * 4).unwrap();
+    g.upload(&mut gk, &f32_bytes(&keys)).unwrap();
+    let mut gv = g.alloc(values.len() * 4).unwrap();
+    g.upload(&mut gv, &f32_bytes(&values)).unwrap();
+    let mut got = g.alloc(2 * row * 4).unwrap();
+    let cells = [0u32, 1, 2, 3];
+
+    // The window this describes is the window that is answered.
+    assert!(g
+        .attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &cells,
+            &[0, 2, 4],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        )
+        .is_ok());
+
+    // A window whose first token does not start at the start of the list.
+    refuses(
+        "offsets that do not start at nothing",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &cells,
+            &[1, 2, 4],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        ),
+    );
+    // A window that ends before the list does.
+    refuses(
+        "offsets that end before the list",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &cells,
+            &[0, 2, 3],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        ),
+    );
+    // A window whose second token starts before its first.
+    refuses(
+        "offsets that go down",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &cells,
+            &[0, 3, 2, 4],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        ),
+    );
+    // A cell that is not inside the cache.
+    refuses(
+        "a cell past the cache",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &[0, 1, 2, 9],
+            &[0, 2, 4],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut got,
+        ),
+    );
+    // A width of nothing.
+    refuses(
+        "a width of nothing",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &cells,
+            &[0, 2, 4],
+            q_heads,
+            kv_heads,
+            0,
+            &mut got,
+        ),
+    );
+    // More heads than the key heads can serve.
+    let mut five = g.alloc(5 * head_dim * 4).unwrap();
+    g.upload(&mut five, &f32_bytes(&random_f32(5 * head_dim, 431)))
+        .unwrap();
+    let mut five_out = g.alloc(2 * 5 * head_dim * 4).unwrap();
+    refuses(
+        "five heads over one key head",
+        g.attention_cells_rows(
+            &five,
+            &gk,
+            &gv,
+            &cells,
+            &[0, 2, 4],
+            5,
+            kv_heads,
+            head_dim,
+            &mut five_out,
+        ),
+    );
+    // An answer buffer that cannot hold the answer of the window.
+    let mut small_out = g.alloc(row * 4).unwrap();
+    refuses(
+        "an answer buffer of one token",
+        g.attention_cells_rows(
+            &gq,
+            &gk,
+            &gv,
+            &cells,
+            &[0, 2, 4],
+            q_heads,
+            kv_heads,
+            head_dim,
+            &mut small_out,
+        ),
+    );
+}
+
 /// The same cells answer the same thing every time.
 ///
 /// The kernel takes the largest score over every cell and then writes the

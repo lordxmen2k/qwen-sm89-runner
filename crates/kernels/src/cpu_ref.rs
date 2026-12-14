@@ -117,6 +117,57 @@ impl Default for CpuRefBackend {
     }
 }
 
+/// The attention of one token: the query of that token is the row of `q` that
+/// starts at `q_at`, and the answer is written into the row of `out` that
+/// starts at `out_at`.
+#[allow(clippy::too_many_arguments)]
+fn attention_cells_at(
+    q: &CpuBuf,
+    q_at: usize,
+    k_cache: &CpuBuf,
+    v_cache: &CpuBuf,
+    list: &[usize],
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    out: &mut CpuBuf,
+    out_at: usize,
+) {
+    let kv_dim = kv_heads * head_dim;
+    let group = (q_heads / kv_heads).max(1);
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    for h in 0..q_heads {
+        let kv_h = h / group;
+        let mut weights = Vec::with_capacity(list.len());
+        for cell in list {
+            let at = cell * kv_dim + kv_h * head_dim;
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q.f32_at(q_at + h * head_dim + d) * k_cache.f32_at(at + d);
+            }
+            weights.push(dot * scale);
+        }
+
+        // The softmax is over the kept cells alone, and the largest score is
+        // taken out first so the exponentials cannot overflow.
+        let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for weight in weights.iter_mut() {
+            *weight = (*weight - max).exp();
+            sum += *weight;
+        }
+
+        for d in 0..head_dim {
+            let mut acc = 0.0f32;
+            for (weight, cell) in weights.iter().zip(list.iter()) {
+                let at = cell * kv_dim + kv_h * head_dim + d;
+                acc += weight / sum * v_cache.f32_at(at);
+            }
+            out.set_f32(out_at + h * head_dim + d, acc);
+        }
+    }
+}
+
 impl Backend for CpuRefBackend {
     type Buf = CpuBuf;
 
@@ -740,36 +791,102 @@ impl Backend for CpuRefBackend {
             )));
         }
 
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        for h in 0..q_heads {
-            let kv_h = h / group;
-            let mut weights = Vec::with_capacity(list.len());
-            for cell in &list {
-                let at = cell * kv_dim + kv_h * head_dim;
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q.f32_at(h * head_dim + d) * k_cache.f32_at(at + d);
-                }
-                weights.push(dot * scale);
-            }
+        attention_cells_at(
+            q, 0, k_cache, v_cache, &list, q_heads, kv_heads, head_dim, out, 0,
+        );
+        Ok(())
+    }
 
-            // The softmax is over the kept cells alone, and the largest score
-            // is taken out first so the exponentials cannot overflow.
-            let max = weights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0f32;
-            for weight in weights.iter_mut() {
-                *weight = (*weight - max).exp();
-                sum += *weight;
-            }
+    fn attention_cells_rows(
+        &self,
+        q: &CpuBuf,
+        k_cache: &CpuBuf,
+        v_cache: &CpuBuf,
+        cells: &[u32],
+        offsets: &[u32],
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        out: &mut CpuBuf,
+    ) -> Result<(), KernelError> {
+        if q_heads == 0 || kv_heads == 0 || head_dim == 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: an attention needs heads, key heads and a head width, and \
+                 this one states {q_heads} heads, {kv_heads} key heads and a width of {head_dim}"
+            )));
+        }
+        let group = (q_heads / kv_heads).max(1);
+        if q_heads > group * kv_heads {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: {q_heads} heads do not share {kv_heads} key heads evenly, \
+                 so a head would read a key head that is not there"
+            )));
+        }
+        let tokens = offsets.len().saturating_sub(1);
+        let row = q_heads * head_dim;
+        q.need("attention_cells_rows q", tokens * row * 4)?;
+        out.need("attention_cells_rows out", tokens * row * 4)?;
 
-            for d in 0..head_dim {
-                let mut acc = 0.0f32;
-                for (weight, cell) in weights.iter().zip(list.iter()) {
-                    let at = cell * kv_dim + kv_h * head_dim + d;
-                    acc += weight / sum * v_cache.f32_at(at);
-                }
-                out.set_f32(h * head_dim + d, acc);
+        let kv_dim = kv_heads * head_dim;
+        let row_bytes = kv_dim * 4;
+        if k_cache.len() != v_cache.len() || k_cache.len() % row_bytes != 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: the cache holds {} key bytes and {} value bytes, and a row \
+                 of {row_bytes} bytes needs both to be the same whole number of rows",
+                k_cache.len(),
+                v_cache.len()
+            )));
+        }
+        let cache_rows = k_cache.len() / row_bytes;
+
+        // The offsets are the shape of the window, so a list that does not
+        // start at nothing, or that ends somewhere other than the end of the
+        // cells, or that goes down, is refused before a row is read.
+        if offsets.is_empty() || offsets[0] != 0 {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: a window of {tokens} tokens needs its first offset to be \
+                 0 and this one starts at {:?}",
+                offsets.first()
+            )));
+        }
+        let last = *offsets.last().unwrap_or(&0) as usize;
+        if last != cells.len() {
+            return Err(KernelError::Backend(format!(
+                "attention_cells_rows: the last offset is {last} and the list holds {} cells",
+                cells.len()
+            )));
+        }
+        if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(KernelError::Backend(
+                "attention_cells_rows: an offset goes down, so a token would read a list that \
+                 ends before it starts"
+                    .into(),
+            ));
+        }
+
+        for token in 0..tokens {
+            let list: Vec<usize> = cells[offsets[token] as usize..offsets[token + 1] as usize]
+                .iter()
+                .map(|cell| *cell as usize)
+                .collect();
+            if let Some(cell) = list.iter().find(|cell| **cell >= cache_rows) {
+                return Err(KernelError::Backend(format!(
+                    "attention_cells_rows: cell {cell} of token {token} is not inside a cache of \
+                     {cache_rows} rows"
+                )));
             }
+            attention_cells_at(
+                q,
+                token * row,
+                k_cache,
+                v_cache,
+                &list,
+                q_heads,
+                kv_heads,
+                head_dim,
+                out,
+                token * row,
+            );
         }
         Ok(())
     }
